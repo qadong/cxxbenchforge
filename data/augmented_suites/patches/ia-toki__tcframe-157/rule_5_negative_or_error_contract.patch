@@ -1,0 +1,806 @@
+--- a/brata_corpus/gen_corpus.py
++++ b/brata_corpus/gen_corpus.py
+@@ -0,0 +1,296 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for jagged-vector LINES segment testing.
++
++Each case specifies:
++  - case_id: unique identifier
++  - variables: list of variable descriptors
++    Each descriptor: {"type": "vector"|"jagged_vector", "name": "X", "data": [values...]}
++    For vector: data is a list of ints (one per row)
++    For jagged_vector: data is a list of lists of ints
++  - has_size: whether the segment has an explicit size
++  - size_value: the explicit size value (if has_size is true)
++  - expected_output: the expected printed output string
++  - expect_exception: if true, the case expects a runtime_error during print
++  - exception_msg_substr: substring expected in the exception message
++
++Boundary families covered:
++  - Jagged vector only (single variable) - tests the original bug
++  - Vector + Jagged vector (two variables) - distinguishes golden from mutant
++  - First row empty, one element, multiple elements
++  - Single row, two rows, three+ rows
++  - Varying column counts
++  - With and without explicit size
++  - Size mismatch (expect exception)
++"""
++
++import json
++import os
++
++
++def generate_expected_output(variables, has_size, size_value):
++    """Generate the expected printed output for a LINES segment.
++    
++    The correct behavior (after fix):
++    - For each row j:
++      - For each variable i:
++        - If vector: if i > 0, print space, then print element
++        - If jagged_vector: if i > 0 and columns(j) > 0, print space, then print row
++      - Print newline
++    """
++    lines = []
++    
++    # Determine number of rows
++    if has_size:
++        num_rows = size_value
++    else:
++        # Infer from first variable
++        first = variables[0]
++        if first["type"] == "vector":
++            num_rows = len(first["data"])
++        else:
++            num_rows = len(first["data"])
++    
++    for j in range(num_rows):
++        parts = []
++        for i, var in enumerate(variables):
++            if var["type"] == "vector":
++                if i > 0:
++                    parts.append(" ")
++                parts.append(str(var["data"][j]))
++            else:  # jagged_vector
++                row_data = var["data"][j] if j < len(var["data"]) else []
++                if i > 0 and len(row_data) > 0:
++                    parts.append(" ")
++                if row_data:
++                    parts.append(" ".join(str(x) for x in row_data))
++        lines.append("".join(parts))
++    
++    return "\n".join(lines) + "\n"
++
++
++def make_case(case_id, variables, has_size=True, size_value=None, 
++              expect_exception=False, exception_msg_substr=None):
++    """Create a corpus case entry."""
++    if has_size and size_value is None:
++        # Infer from first variable
++        first = variables[0]
++        size_value = len(first["data"])
++    
++    if expect_exception:
++        expected_output = None
++    else:
++        expected_output = generate_expected_output(variables, has_size, size_value)
++    
++    case = {
++        "case_id": case_id,
++        "variables": variables,
++        "has_size": has_size,
++        "size_value": size_value,
++        "expected_output": expected_output,
++        "expect_exception": expect_exception,
++        "exception_msg_substr": exception_msg_substr
++    }
++    return case
++
++
++def main():
++    cases = []
++    
++    # ============================================================
++    # SECTION 1: Jagged vector only (single variable)
++    # These test the original bug: no leading space on first row
++    # ============================================================
++    
++    # Boundary: First row empty
++    cases.append(make_case(
++        "jv_only_first_row_empty",
++        [{"type": "jagged_vector", "name": "Z", "data": [[], [1], [2, 3]]}],
++        has_size=True, size_value=3
++    ))
++    
++    # Boundary: First row has one element
++    cases.append(make_case(
++        "jv_only_first_row_one",
++        [{"type": "jagged_vector", "name": "Z", "data": [[10], [20], [30]]}],
++        has_size=True, size_value=3
++    ))
++    
++    # Boundary: First row has multiple elements
++    cases.append(make_case(
++        "jv_only_first_row_multi",
++        [{"type": "jagged_vector", "name": "Z", "data": [[1, 2, 3], [4, 5], [6]]}],
++        has_size=True, size_value=3
++    ))
++    
++    # Boundary: Single row
++    cases.append(make_case(
++        "jv_only_single_row",
++        [{"type": "jagged_vector", "name": "Z", "data": [[42]]}],
++        has_size=True, size_value=1
++    ))
++    
++    # Boundary: Single row empty
++    cases.append(make_case(
++        "jv_only_single_row_empty",
++        [{"type": "jagged_vector", "name": "Z", "data": [[]]}],
++        has_size=True, size_value=1
++    ))
++    
++    # Boundary: Two rows
++    cases.append(make_case(
++        "jv_only_two_rows",
++        [{"type": "jagged_vector", "name": "Z", "data": [[10], [20, 30]]}],
++        has_size=True, size_value=2
++    ))
++    
++    # Boundary: Three rows (the original issue example)
++    cases.append(make_case(
++        "jv_only_three_rows",
++        [{"type": "jagged_vector", "name": "Z", "data": [[10], [], [20, 30]]}],
++        has_size=True, size_value=3
++    ))
++    
++    # Boundary: Varying column counts
++    cases.append(make_case(
++        "jv_only_varying",
++        [{"type": "jagged_vector", "name": "Z", "data": [[1], [], [2, 3, 4], [], [5]]}],
++        has_size=True, size_value=5
++    ))
++    
++    # Boundary: All rows empty
++    cases.append(make_case(
++        "jv_only_all_empty",
++        [{"type": "jagged_vector", "name": "Z", "data": [[], [], []]}],
++        has_size=True, size_value=3
++    ))
++    
++    # Without explicit size
++    cases.append(make_case(
++        "jv_only_no_size",
++        [{"type": "jagged_vector", "name": "Z", "data": [[10], [], [20, 30]]}],
++        has_size=False
++    ))
++    
++    # ============================================================
++    # SECTION 2: Vector + Jagged vector (two variables)
++    # These distinguish golden (i > 0) from mutant (i > 1)
++    # Golden: space before jagged vector row (i=1 > 0)
++    # Mutant: NO space before jagged vector row (i=1, but i > 1 is false)
++    # ============================================================
++    
++    # Basic case
++    cases.append(make_case(
++        "vec_jv_basic",
++        [
++            {"type": "vector", "name": "X", "data": [1, 3, 5]},
++            {"type": "jagged_vector", "name": "Z", "data": [[10], [], [20, 30]]}
++        ],
++        has_size=True, size_value=3
++    ))
++    
++    # First jagged row empty
++    cases.append(make_case(
++        "vec_jv_first_empty",
++        [
++            {"type": "vector", "name": "X", "data": [1, 3, 5]},
++            {"type": "jagged_vector", "name": "Z", "data": [[], [10], [20, 30]]}
++        ],
++        has_size=True, size_value=3
++    ))
++    
++    # Single row
++    cases.append(make_case(
++        "vec_jv_single_row",
++        [
++            {"type": "vector", "name": "X", "data": [42]},
++            {"type": "jagged_vector", "name": "Z", "data": [[99]]}
++        ],
++        has_size=True, size_value=1
++    ))
++    
++    # Two rows
++    cases.append(make_case(
++        "vec_jv_two_rows",
++        [
++            {"type": "vector", "name": "X", "data": [1, 2]},
++            {"type": "jagged_vector", "name": "Z", "data": [[10], [20, 30]]}
++        ],
++        has_size=True, size_value=2
++    ))
++    
++    # Without explicit size
++    cases.append(make_case(
++        "vec_jv_no_size",
++        [
++            {"type": "vector", "name": "X", "data": [1, 3, 5]},
++            {"type": "jagged_vector", "name": "Z", "data": [[10], [], [20, 30]]}
++        ],
++        has_size=False
++    ))
++    
++    # ============================================================
++    # SECTION 3: Size mismatch (expect exception)
++    # ============================================================
++    
++    cases.append(make_case(
++        "size_mismatch_too_few",
++        [{"type": "jagged_vector", "name": "Z", "data": [[10], [20]]}],
++        has_size=True, size_value=3,
++        expect_exception=True,
++        exception_msg_substr="unsatisfied"
++    ))
++    
++    cases.append(make_case(
++        "size_mismatch_too_many",
++        [{"type": "jagged_vector", "name": "Z", "data": [[10], [20], [30], [40]]}],
++        has_size=True, size_value=3,
++        expect_exception=True,
++        exception_msg_substr="unsatisfied"
++    ))
++    
++    cases.append(make_case(
++        "vec_jv_size_mismatch",
++        [
++            {"type": "vector", "name": "X", "data": [1, 3, 5]},
++            {"type": "jagged_vector", "name": "Z", "data": [[10], [20]]}
++        ],
++        has_size=True, size_value=3,
++        expect_exception=True,
++        exception_msg_substr="unsatisfied"
++    ))
++    
++    # ============================================================
++    # SECTION 4: Large / stress cases
++    # ============================================================
++    
++    # 10 rows jagged vector only
++    large_jv = [[i * 10 + j for j in range(i + 1)] for i in range(10)]
++    cases.append(make_case(
++        "jv_only_ten_rows",
++        [{"type": "jagged_vector", "name": "Z", "data": large_jv}],
++        has_size=True, size_value=10
++    ))
++    
++    # 7 rows with vector + jagged vector
++    vec_data = list(range(7))
++    jv_data = [[i] for i in range(7)]
++    cases.append(make_case(
++        "vec_jv_seven_rows",
++        [
++            {"type": "vector", "name": "X", "data": vec_data},
++            {"type": "jagged_vector", "name": "Z", "data": jv_data}
++        ],
++        has_size=True, size_value=7
++    ))
++    
++    # Write corpus
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    
++    print(f"Generated {len(cases)} corpus cases to brata_corpus/corpus.jsonl")
++
++
++if __name__ == "__main__":
++    main()
+--- a/brata_corpus/replay.cpp
++++ b/brata_corpus/replay.cpp
+@@ -0,0 +1,431 @@
++/**
++ * brata_corpus/replay.cpp
++ * 
++ * Replay harness for jagged-vector LINES segment testing.
++ * Reads corpus.jsonl, runs LinesIOSegmentManipulator::print() for each case,
++ * and writes case_results.jsonl.
++ * 
++ * Build: g++ -std=c++11 -I include -o brata_corpus/replay brata_corpus/replay.cpp
++ */
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cstring>
++
++#include "tcframe/spec/io/LinesIOSegmentManipulator.hpp"
++
++using namespace tcframe;
++using namespace std;
++
++// Simple JSON string escape
++string json_escape(const string& s) {
++    string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++// Simple JSON writer helper
++struct JsonWriter {
++    ostringstream& out;
++    bool needComma = false;
++    
++    JsonWriter(ostringstream& o) : out(o) {}
++    
++    void field(const string& key, const string& value) {
++        if (needComma) out << ",";
++        out << "\"" << json_escape(key) << "\":\"" << json_escape(value) << "\"";
++        needComma = true;
++    }
++    
++    void field_bool(const string& key, bool value) {
++        if (needComma) out << ",";
++        out << "\"" << json_escape(key) << "\":" << (value ? "true" : "false");
++        needComma = true;
++    }
++    
++    void field_int(const string& key, int value) {
++        if (needComma) out << ",";
++        out << "\"" << json_escape(key) << "\":" << value;
++        needComma = true;
++    }
++};
++
++// ========== Minimal JSON parser ==========
++
++void skip_ws(const string& s, size_t& pos) {
++    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r'))
++        pos++;
++}
++
++void expect_char(const string& s, size_t& pos, char c) {
++    skip_ws(s, pos);
++    if (pos < s.size() && s[pos] == c) { pos++; return; }
++    // silently skip on mismatch
++}
++
++string parse_json_string(const string& s, size_t& pos) {
++    skip_ws(s, pos);
++    if (pos >= s.size() || s[pos] != '"') return "";
++    pos++;
++    string val;
++    while (pos < s.size() && s[pos] != '"') {
++        if (s[pos] == '\\' && pos + 1 < s.size()) {
++            char next = s[pos + 1];
++            switch (next) {
++                case '"': val += '"'; break;
++                case '\\': val += '\\'; break;
++                case '/': val += '/'; break;
++                case 'n': val += '\n'; break;
++                case 'r': val += '\r'; break;
++                case 't': val += '\t'; break;
++                default: val += next; break;
++            }
++            pos += 2;
++        } else {
++            val += s[pos];
++            pos++;
++        }
++    }
++    if (pos < s.size()) pos++;
++    return val;
++}
++
++int parse_json_int(const string& s, size_t& pos) {
++    skip_ws(s, pos);
++    bool neg = false;
++    if (pos < s.size() && s[pos] == '-') { neg = true; pos++; }
++    int val = 0;
++    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
++        val = val * 10 + (s[pos] - '0');
++        pos++;
++    }
++    return neg ? -val : val;
++}
++
++bool parse_json_bool(const string& s, size_t& pos) {
++    skip_ws(s, pos);
++    if (s.substr(pos, 4) == "true") { pos += 4; return true; }
++    if (s.substr(pos, 5) == "false") { pos += 5; return false; }
++    return false;
++}
++
++void parse_json_null(const string& s, size_t& pos) {
++    skip_ws(s, pos);
++    if (s.substr(pos, 4) == "null") pos += 4;
++}
++
++vector<int> parse_json_int_array(const string& s, size_t& pos) {
++    vector<int> result;
++    skip_ws(s, pos);
++    if (pos < s.size() && s[pos] == '[') pos++; else return result;
++    skip_ws(s, pos);
++    if (pos < s.size() && s[pos] == ']') { pos++; return result; }
++    while (true) {
++        result.push_back(parse_json_int(s, pos));
++        skip_ws(s, pos);
++        if (pos < s.size() && s[pos] == ',') { pos++; skip_ws(s, pos); }
++        if (pos < s.size() && s[pos] == ']') { pos++; break; }
++    }
++    return result;
++}
++
++vector<vector<int>> parse_json_jagged_array(const string& s, size_t& pos) {
++    vector<vector<int>> result;
++    skip_ws(s, pos);
++    if (pos < s.size() && s[pos] == '[') pos++; else return result;
++    skip_ws(s, pos);
++    if (pos < s.size() && s[pos] == ']') { pos++; return result; }
++    while (true) {
++        result.push_back(parse_json_int_array(s, pos));
++        skip_ws(s, pos);
++        if (pos < s.size() && s[pos] == ',') { pos++; skip_ws(s, pos); }
++        if (pos < s.size() && s[pos] == ']') { pos++; break; }
++    }
++    return result;
++}
++
++// ========== Data structures ==========
++
++struct VariableDesc {
++    string type;      // "vector" or "jagged_vector"
++    string name;
++    vector<int> vectorData;       // for vector type
++    vector<vector<int>> matrixData; // for jagged_vector type
++};
++
++struct CorpusCase {
++    string case_id;
++    vector<VariableDesc> variables;
++    bool has_size;
++    int size_value;
++    string expected_output;
++    bool expect_exception;
++    string exception_msg_substr;
++};
++
++// ========== Parse a variable object ==========
++
++VariableDesc parse_variable(const string& s, size_t& pos) {
++    VariableDesc v;
++    skip_ws(s, pos);
++    if (pos < s.size() && s[pos] == '{') pos++;
++    
++    while (pos < s.size() && s[pos] != '}') {
++        string key = parse_json_string(s, pos);
++        skip_ws(s, pos);
++        if (pos < s.size() && s[pos] == ':') pos++;
++        skip_ws(s, pos);
++        
++        if (key == "type") {
++            v.type = parse_json_string(s, pos);
++        } else if (key == "name") {
++            v.name = parse_json_string(s, pos);
++        } else if (key == "data") {
++            if (pos < s.size() && s[pos] == '[') {
++                // Could be array of ints or array of arrays
++                // Peek ahead to determine
++                size_t peek = pos + 1;
++                skip_ws(s, peek);
++                if (peek < s.size() && s[peek] == '[') {
++                    v.matrixData = parse_json_jagged_array(s, pos);
++                } else {
++                    v.vectorData = parse_json_int_array(s, pos);
++                }
++            }
++        } else {
++            // Skip unknown value
++            if (pos < s.size() && s[pos] == '"') parse_json_string(s, pos);
++            else if (s.substr(pos, 4) == "true" || s.substr(pos, 5) == "false") parse_json_bool(s, pos);
++            else if (s.substr(pos, 4) == "null") parse_json_null(s, pos);
++            else if (s[pos] == '[') parse_json_jagged_array(s, pos);
++            else parse_json_int(s, pos);
++        }
++        
++        skip_ws(s, pos);
++        if (pos < s.size() && s[pos] == ',') pos++;
++    }
++    if (pos < s.size() && s[pos] == '}') pos++;
++    
++    return v;
++}
++
++// ========== Parse variables array ==========
++
++vector<VariableDesc> parse_variables_array(const string& s, size_t& pos) {
++    vector<VariableDesc> result;
++    skip_ws(s, pos);
++    if (pos < s.size() && s[pos] == '[') pos++;
++    skip_ws(s, pos);
++    if (pos < s.size() && s[pos] == ']') { pos++; return result; }
++    
++    while (true) {
++        result.push_back(parse_variable(s, pos));
++        skip_ws(s, pos);
++        if (pos < s.size() && s[pos] == ',') { pos++; skip_ws(s, pos); }
++        if (pos < s.size() && s[pos] == ']') { pos++; break; }
++    }
++    return result;
++}
++
++// ========== Parse a corpus case ==========
++
++CorpusCase parse_case(const string& line) {
++    CorpusCase c;
++    size_t pos = 0;
++    
++    skip_ws(line, pos);
++    if (pos < line.size() && line[pos] == '{') pos++;
++    
++    while (pos < line.size() && line[pos] != '}') {
++        string key = parse_json_string(line, pos);
++        skip_ws(line, pos);
++        if (pos < line.size() && line[pos] == ':') pos++;
++        skip_ws(line, pos);
++        
++        if (key == "case_id") {
++            c.case_id = parse_json_string(line, pos);
++        } else if (key == "variables") {
++            c.variables = parse_variables_array(line, pos);
++        } else if (key == "has_size") {
++            c.has_size = parse_json_bool(line, pos);
++        } else if (key == "size_value") {
++            if (pos < line.size() && line.substr(pos, 4) == "null") {
++                parse_json_null(line, pos);
++            } else {
++                c.size_value = parse_json_int(line, pos);
++            }
++        } else if (key == "expected_output") {
++            if (pos < line.size() && line.substr(pos, 4) == "null") {
++                parse_json_null(line, pos);
++            } else {
++                c.expected_output = parse_json_string(line, pos);
++            }
++        } else if (key == "expect_exception") {
++            c.expect_exception = parse_json_bool(line, pos);
++        } else if (key == "exception_msg_substr") {
++            if (pos < line.size() && line.substr(pos, 4) == "null") {
++                parse_json_null(line, pos);
++            } else {
++                c.exception_msg_substr = parse_json_string(line, pos);
++            }
++        } else {
++            // Skip unknown value
++            if (pos < line.size() && line[pos] == '"') parse_json_string(line, pos);
++            else if (line.substr(pos, 4) == "true" || line.substr(pos, 5) == "false") parse_json_bool(line, pos);
++            else if (line.substr(pos, 4) == "null") parse_json_null(line, pos);
++            else if (line[pos] == '[') parse_json_jagged_array(line, pos);
++            else parse_json_int(line, pos);
++        }
++        
++        skip_ws(line, pos);
++        if (pos < line.size() && line[pos] == ',') pos++;
++    }
++    
++    return c;
++}
++
++// ========== Run a single case ==========
++
++string run_case(const CorpusCase& c) {
++    ostringstream result;
++    JsonWriter jw(result);
++    
++    result << "{";
++    jw.field("case_id", c.case_id);
++    
++    try {
++        // Create variables and build segment
++        vector<int> vecVars[10];  // max 10 vector variables
++        vector<vector<int>> matVars[10];  // max 10 matrix variables
++        vector<Variable*> varPtrs;
++        
++        LinesIOSegmentBuilder builder;
++        
++        for (size_t vi = 0; vi < c.variables.size(); vi++) {
++            const auto& vd = c.variables[vi];
++            if (vd.type == "vector") {
++                vecVars[vi] = vd.vectorData;
++                varPtrs.push_back(Vector::create(vecVars[vi], vd.name));
++                builder.addVectorVariable((Vector*)varPtrs.back());
++            } else {
++                matVars[vi] = vd.matrixData;
++                varPtrs.push_back(Matrix::create(matVars[vi], vd.name));
++                builder.addJaggedVectorVariable((Matrix*)varPtrs.back());
++            }
++        }
++        
++        if (c.has_size) {
++            int sizeVal = c.size_value;
++            builder.setSize([sizeVal] { return sizeVal; });
++        }
++        
++        LinesIOSegment* segment = builder.build();
++        
++        // Print
++        ostringstream out;
++        LinesIOSegmentManipulator manipulator;
++        manipulator.print(segment, &out);
++        string printed = out.str();
++        
++        if (c.expect_exception) {
++            jw.field_bool("ok", false);
++            jw.field_int("exit_code", 1);
++            jw.field("status", "fail");
++            jw.field("exception_type", "none");
++            jw.field("exception_msg", "Expected exception but none was thrown");
++            jw.field("printed_output", printed);
++        } else {
++            bool match = (printed == c.expected_output);
++            jw.field_bool("ok", match);
++            jw.field_int("exit_code", 0);
++            jw.field("status", match ? "pass" : "fail");
++            jw.field("printed_output", printed);
++            jw.field("expected_output", c.expected_output);
++        }
++        
++        delete segment;
++        for (auto* p : varPtrs) {
++            delete p;
++        }
++    } catch (runtime_error& e) {
++        string what = e.what();
++        if (c.expect_exception) {
++            bool match = c.exception_msg_substr.empty() || 
++                         what.find(c.exception_msg_substr) != string::npos;
++            jw.field_bool("ok", match);
++            jw.field_int("exit_code", 0);
++            jw.field("status", match ? "pass" : "fail");
++            jw.field("exception_type", "runtime_error");
++            jw.field("exception_msg", what);
++        } else {
++            jw.field_bool("ok", false);
++            jw.field_int("exit_code", 1);
++            jw.field("status", "error");
++            jw.field("exception_type", "runtime_error");
++            jw.field("exception_msg", what);
++        }
++    } catch (exception& e) {
++        jw.field_bool("ok", false);
++        jw.field_int("exit_code", 1);
++        jw.field("status", "error");
++        jw.field("exception_type", "exception");
++        jw.field("exception_msg", e.what());
++    }
++    
++    result << "}";
++    return result.str();
++}
++
++int main() {
++    ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << endl;
++        return 1;
++    }
++    
++    ofstream results("brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        cerr << "ERROR: Could not open brata_results/case_results.jsonl" << endl;
++        return 1;
++    }
++    
++    string line;
++    int case_count = 0;
++    int pass_count = 0;
++    
++    while (getline(corpus, line)) {
++        if (line.empty()) continue;
++        
++        CorpusCase c = parse_case(line);
++        string result_line = run_case(c);
++        results << result_line << "\n";
++        
++        if (result_line.find("\"status\":\"pass\"") != string::npos) {
++            pass_count++;
++        }
++        case_count++;
++    }
++    
++    cerr << "Processed " << case_count << " cases, " << pass_count << " passed." << endl;
++    
++    if (case_count == 0) {
++        cerr << "ERROR: No cases processed!" << endl;
++        return 1;
++    }
++    
++    return 0;
++}
+--- a/brata_corpus/replay.py
++++ b/brata_corpus/replay.py
+@@ -0,0 +1,70 @@
++#!/usr/bin/env python3
++"""
++Replay harness wrapper.
++Compiles the C++ replay binary if needed, then runs it.
++"""
++import os
++import subprocess
++import sys
++
++def main():
++    os.makedirs("brata_results", exist_ok=True)
++    
++    # Compile the C++ replay harness
++    compile_cmd = [
++        "g++", "-std=c++11",
++        "-I", "include",
++        "-o", "brata_corpus/replay",
++        "brata_corpus/replay.cpp"
++    ]
++    
++    result = subprocess.run(compile_cmd, capture_output=True, text=True)
++    if result.returncode != 0:
++        print("Compilation failed:", file=sys.stderr)
++        print(result.stderr, file=sys.stderr)
++        print(result.stdout, file=sys.stderr)
++        sys.exit(1)
++    
++    # Run the replay binary
++    result = subprocess.run(["./brata_corpus/replay"], capture_output=True, text=True)
++    print(result.stdout)
++    if result.stderr:
++        print(result.stderr, file=sys.stderr)
++    
++    # Check that results file exists and is non-empty
++    if not os.path.exists("brata_results/case_results.jsonl"):
++        print("ERROR: case_results.jsonl was not created!", file=sys.stderr)
++        sys.exit(1)
++    
++    with open("brata_results/case_results.jsonl") as f:
++        content = f.read().strip()
++    
++    if not content:
++        print("ERROR: case_results.jsonl is empty!", file=sys.stderr)
++        sys.exit(1)
++    
++    # Validate JSONL
++    import json
++    lines = content.split('\n')
++    for i, line in enumerate(lines):
++        try:
++            obj = json.loads(line)
++            if "case_id" not in obj or "ok" not in obj or "status" not in obj:
++                print(f"ERROR: Line {i+1} missing required fields: {line[:100]}", file=sys.stderr)
++                sys.exit(1)
++        except json.JSONDecodeError as e:
++            print(f"ERROR: Line {i+1} is not valid JSON: {e}", file=sys.stderr)
++            print(f"  Content: {line[:200]}", file=sys.stderr)
++            sys.exit(1)
++    
++    print(f"SUCCESS: {len(lines)} valid case results written.")
++    
++    # Count passes
++    passes = sum(1 for line in lines if json.loads(line).get("status") == "pass")
++    print(f"Passed: {passes}/{len(lines)}")
++    
++    if passes < len(lines):
++        print("WARNING: Some cases failed!")
++
++if __name__ == "__main__":
++    main()

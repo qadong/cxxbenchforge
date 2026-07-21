@@ -1,0 +1,561 @@
+--- a/symengine/tests/basic/CMakeLists.txt
++++ b/symengine/tests/basic/CMakeLists.txt
+@@ -101,3 +101,8 @@
+ add_executable(test_cse test_cse.cpp)
+ target_link_libraries(test_cse symengine catch)
+ add_test(test_cse ${PROJECT_BINARY_DIR}/test_cse)
++
++add_executable(brata_harness ../../../tests/brata_harness.cpp)
++target_link_libraries(brata_harness symengine)
++add_test(brata_harness ${PROJECT_BINARY_DIR}/brata_harness)
++
+--- a/tests/brata_debug.cpp
++++ b/tests/brata_debug.cpp
+@@ -0,0 +1,100 @@
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/functions.h>
++#include <symengine/integer.h>
++#include <symengine/rational.h>
++#include <symengine/symbol.h>
++#include <symengine/constants.h>
++#include <symengine/printer.h>
++#include <iostream>
++
++using namespace SymEngine;
++
++int main() {
++    auto x = symbol("x");
++    StrPrinter printer;
++    
++    // Test sin(x + pi)
++    auto arg1 = add(x, pi);
++    auto r1 = sin(arg1);
++    std::cout << "sin(x + pi) = " << printer.apply(r1) << std::endl;
++    
++    // Test sin(x + 2*pi)
++    auto arg2 = add(x, mul(integer(2), pi));
++    auto r2 = sin(arg2);
++    std::cout << "sin(x + 2*pi) = " << printer.apply(r2) << std::endl;
++    
++    // Test sin(x + 3*pi)
++    auto arg3 = add(x, mul(integer(3), pi));
++    auto r3 = sin(arg3);
++    std::cout << "sin(x + 3*pi) = " << printer.apply(r3) << std::endl;
++    
++    // Test sin(x + 4*pi)
++    auto arg4 = add(x, mul(integer(4), pi));
++    auto r4 = sin(arg4);
++    std::cout << "sin(x + 4*pi) = " << printer.apply(r4) << std::endl;
++    
++    // Test sin(x + 5*pi)
++    auto arg5 = add(x, mul(integer(5), pi));
++    auto r5 = sin(arg5);
++    std::cout << "sin(x + 5*pi) = " << printer.apply(r5) << std::endl;
++    
++    // Test sin(x + 6*pi)
++    auto arg6 = add(x, mul(integer(6), pi));
++    auto r6 = sin(arg6);
++    std::cout << "sin(x + 6*pi) = " << printer.apply(r6) << std::endl;
++    
++    // Test sin(x + 7*pi)
++    auto arg7 = add(x, mul(integer(7), pi));
++    auto r7 = sin(arg7);
++    std::cout << "sin(x + 7*pi) = " << printer.apply(r7) << std::endl;
++    
++    // Test sin(x + 8*pi)
++    auto arg8 = add(x, mul(integer(8), pi));
++    auto r8 = sin(arg8);
++    std::cout << "sin(x + 8*pi) = " << printer.apply(r8) << std::endl;
++    
++    // Test cos(x + pi)
++    auto argc1 = add(x, pi);
++    auto rc1 = cos(argc1);
++    std::cout << "cos(x + pi) = " << printer.apply(rc1) << std::endl;
++    
++    // Test cos(x + 2*pi)
++    auto argc2 = add(x, mul(integer(2), pi));
++    auto rc2 = cos(argc2);
++    std::cout << "cos(x + 2*pi) = " << printer.apply(rc2) << std::endl;
++    
++    // Test cos(x + 3*pi)
++    auto argc3 = add(x, mul(integer(3), pi));
++    auto rc3 = cos(argc3);
++    std::cout << "cos(x + 3*pi) = " << printer.apply(rc3) << std::endl;
++    
++    // Test cos(x + 4*pi)
++    auto argc4 = add(x, mul(integer(4), pi));
++    auto rc4 = cos(argc4);
++    std::cout << "cos(x + 4*pi) = " << printer.apply(rc4) << std::endl;
++    
++    // Test sin(x - pi)
++    auto argm1 = sub(x, pi);
++    auto rm1 = sin(argm1);
++    std::cout << "sin(x - pi) = " << printer.apply(rm1) << std::endl;
++    
++    // Test sin(x - 2*pi)
++    auto argm2 = sub(x, mul(integer(2), pi));
++    auto rm2 = sin(argm2);
++    std::cout << "sin(x - 2*pi) = " << printer.apply(rm2) << std::endl;
++    
++    // Test sin(x - 3*pi)
++    auto argm3 = sub(x, mul(integer(3), pi));
++    auto rm3 = sin(argm3);
++    std::cout << "sin(x - 3*pi) = " << printer.apply(rm3) << std::endl;
++    
++    // Test sin(x - 7*pi)
++    auto argm7 = sub(x, mul(integer(7), pi));
++    auto rm7 = sin(argm7);
++    std::cout << "sin(x - 7*pi) = " << printer.apply(rm7) << std::endl;
++    
++    return 0;
++}
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,162 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for trig_simplify semantic differential evaluation.
++
++Generation mode: grammar_based with seed_mutation
++We generate test cases for sin/cos with arguments of the form:
++  x + k*pi/2   and   -x + k*pi/2   (Rational n branch)
++  x + n*pi     and   -x + n*pi     (Integer n branch)
++where k ranges over negative odd integers (the bug case), positive integers,
++zero, and boundary values.
++
++Each case specifies:
++  - case_id
++  - func: "sin" or "cos"
++  - arg_expr: string representation of the argument expression
++  - k: the integer coefficient (for pi/2 cases) or n (for pi cases)
++  - x_sign: "+x" or "-x"
++  - arg_type: "pi_over_2" or "pi" to distinguish the two forms
++"""
++
++import json
++import os
++
++def generate_cases():
++    cases = []
++    case_id = 0
++
++    funcs = ["sin", "cos"]
++    x_signs = ["x", "-x"]
++
++    # =========================================================
++    # Type 1: x + k*pi/2  (Rational n branch in trig_simplify)
++    # =========================================================
++    # Negative odd values (the bug case)
++    negative_odd = [k for k in range(-15, 0) if k % 2 != 0]
++    # Other values
++    other_values = [0] + list(range(1, 16))
++    all_k = negative_odd + other_values
++
++    for k in all_k:
++        for func in funcs:
++            for x_sign in x_signs:
++                if k == 0:
++                    arg_str = f"{x_sign}"
++                elif k == 1:
++                    arg_str = f"{x_sign} + pi/2"
++                elif k == -1:
++                    arg_str = f"{x_sign} - pi/2"
++                else:
++                    if k > 0:
++                        arg_str = f"{x_sign} + {k}*pi/2"
++                    else:
++                        arg_str = f"{x_sign} - {abs(k)}*pi/2"
++
++                n = k
++                n_mod_4 = n % 4
++                if n_mod_4 < 0:
++                    n_mod_4 += 4
++
++                if func == "sin":
++                    if n_mod_4 == 0:
++                        expected = f"sin({x_sign})"
++                    elif n_mod_4 == 1:
++                        expected = f"cos({x_sign})"
++                    elif n_mod_4 == 2:
++                        expected = f"-sin({x_sign})"
++                    else:
++                        expected = f"-cos({x_sign})"
++                else:
++                    if n_mod_4 == 0:
++                        expected = f"cos({x_sign})"
++                    elif n_mod_4 == 1:
++                        expected = f"-sin({x_sign})"
++                    elif n_mod_4 == 2:
++                        expected = f"-cos({x_sign})"
++                    else:
++                        expected = f"sin({x_sign})"
++
++                case = {
++                    "case_id": f"case_{case_id}",
++                    "func": func,
++                    "arg_expr": arg_str,
++                    "k": k,
++                    "x_sign": x_sign,
++                    "expected": expected,
++                    "n_mod_4": n_mod_4,
++                    "is_negative_odd": k < 0 and k % 2 != 0,
++                    "arg_type": "pi_over_2"
++                }
++                cases.append(case)
++                case_id += 1
++
++    # =========================================================
++    # Type 2: x + n*pi  (Integer n branch in trig_simplify)
++    # This is the branch where the mutant operates.
++    # sin(x + n*pi) = (-1)^n * sin(x)
++    # cos(x + n*pi) = (-1)^n * cos(x)
++    # =========================================================
++    # n values: negative odd, negative even, zero, positive
++    n_values = list(range(-10, 11))  # -10 to 10
++
++    for n in n_values:
++        for func in funcs:
++            for x_sign in x_signs:
++                if n == 0:
++                    arg_str = f"{x_sign}"
++                elif n == 1:
++                    arg_str = f"{x_sign} + pi"
++                elif n == -1:
++                    arg_str = f"{x_sign} - pi"
++                else:
++                    if n > 0:
++                        arg_str = f"{x_sign} + {n}*pi"
++                    else:
++                        arg_str = f"{x_sign} - {abs(n)}*pi"
++
++                # sin(x + n*pi) = (-1)^n * sin(x)
++                # cos(x + n*pi) = (-1)^n * cos(x)
++                sign = 1 if n % 2 == 0 else -1
++                if func == "sin":
++                    if sign == 1:
++                        expected = f"sin({x_sign})"
++                    else:
++                        expected = f"-sin({x_sign})"
++                else:
++                    if sign == 1:
++                        expected = f"cos({x_sign})"
++                    else:
++                        expected = f"-cos({x_sign})"
++
++                case = {
++                    "case_id": f"case_{case_id}",
++                    "func": func,
++                    "arg_expr": arg_str,
++                    "k": n,
++                    "x_sign": x_sign,
++                    "expected": expected,
++                    "n_mod_4": n % 4,
++                    "is_negative_odd": n < 0 and n % 2 != 0,
++                    "arg_type": "pi"
++                }
++                cases.append(case)
++                case_id += 1
++
++    return cases
++
++
++def main():
++    cases = generate_cases()
++
++    corpus_dir = "/home/symengine/brata_corpus"
++    os.makedirs(corpus_dir, exist_ok=True)
++    corpus_path = os.path.join(corpus_dir, "corpus.jsonl")
++
++    with open(corpus_path, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} test cases to {corpus_path}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,279 @@
++// BRATA Harness for trig_simplify semantic differential evaluation.
++//
++// Reads corpus.jsonl, evaluates sin/cos expressions, and writes
++// case_results.jsonl with string representations of the simplified results.
++//
++// Uses metamorphic relations to verify trig_simplify correctness:
++//   sin(x + n*pi) = (-1)^n * sin(x)   for integer n
++//   cos(x + n*pi) = (-1)^n * cos(x)   for integer n
++//   sin(x + k*pi/2) depends on k mod 4
++//   cos(x + k*pi/2) depends on k mod 4
++
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/functions.h>
++#include <symengine/integer.h>
++#include <symengine/rational.h>
++#include <symengine/symbol.h>
++#include <symengine/constants.h>
++#include <symengine/printer.h>
++
++#include <iostream>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <iomanip>
++
++using namespace SymEngine;
++
++std::string json_escape(const std::string &s) {
++    std::ostringstream o;
++    for (auto c = s.cbegin(); c != s.cend(); c++) {
++        switch (*c) {
++            case '"':  o << "\\\""; break;
++            case '\\': o << "\\\\"; break;
++            case '\b': o << "\\b"; break;
++            case '\f': o << "\\f"; break;
++            case '\n': o << "\\n"; break;
++            case '\r': o << "\\r"; break;
++            case '\t': o << "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(*c) < 0x20) {
++                    o << "\\u" << std::hex << std::setw(4) << std::setfill('0')
++                      << static_cast<int>(static_cast<unsigned char>(*c));
++                } else {
++                    o << *c;
++                }
++        }
++    }
++    return o.str();
++}
++
++// Build the argument expression
++RCP<const Basic> build_arg(int k, const std::string &x_sign,
++                           const std::string &arg_type) {
++    RCP<const Basic> x = symbol("x");
++    RCP<const Basic> x_term = (x_sign == "x") ? x : neg(x);
++
++    if (k == 0) {
++        return x_term;
++    }
++
++    RCP<const Basic> shift;
++    if (arg_type == "pi") {
++        shift = mul(integer(std::abs(k)), pi);
++    } else {
++        shift = mul(integer(std::abs(k)), div(pi, integer(2)));
++    }
++
++    if (k > 0) {
++        return add(x_term, shift);
++    } else {
++        return sub(x_term, shift);
++    }
++}
++
++// Verify sin/cos(x_sign + k*pi) using metamorphic relation:
++// sin(x + n*pi) = (-1)^n * sin(x)
++// cos(x + n*pi) = (-1)^n * cos(x)
++bool verify_pi_case(const std::string &func, int k, const std::string &x_sign,
++                    const RCP<const Basic> &result, std::string &result_str,
++                    std::string &expected_str) {
++    RCP<const Basic> x = symbol("x");
++    RCP<const Basic> x_term = (x_sign == "x") ? x : neg(x);
++    StrPrinter printer;
++
++    // Compute (-1)^k * f(x)
++    RCP<const Basic> expected;
++    if (k % 2 == 0) {
++        expected = (func == "sin") ? sin(x_term) : cos(x_term);
++    } else {
++        expected = (func == "sin") ? neg(sin(x_term)) : neg(cos(x_term));
++    }
++
++    result_str = printer.apply(result);
++    expected_str = printer.apply(expected);
++
++    return eq(*result, *expected);
++}
++
++// Verify sin/cos(x_sign + k*pi/2) using metamorphic relation:
++// sin(x + k*pi/2) depends on k mod 4
++// cos(x + k*pi/2) depends on k mod 4
++bool verify_pi_over_2_case(const std::string &func, int k,
++                           const std::string &x_sign,
++                           const RCP<const Basic> &result,
++                           std::string &result_str,
++                           std::string &expected_str) {
++    RCP<const Basic> x = symbol("x");
++    RCP<const Basic> x_term = (x_sign == "x") ? x : neg(x);
++    StrPrinter printer;
++
++    int n_mod = k % 4;
++    if (n_mod < 0) n_mod += 4;
++
++    RCP<const Basic> expected;
++    if (func == "sin") {
++        switch (n_mod) {
++            case 0: expected = sin(x_term); break;
++            case 1: expected = cos(x_term); break;
++            case 2: expected = neg(sin(x_term)); break;
++            case 3: expected = neg(cos(x_term)); break;
++        }
++    } else {
++        switch (n_mod) {
++            case 0: expected = cos(x_term); break;
++            case 1: expected = neg(sin(x_term)); break;
++            case 2: expected = neg(cos(x_term)); break;
++            case 3: expected = sin(x_term); break;
++        }
++    }
++
++    result_str = printer.apply(result);
++    expected_str = printer.apply(expected);
++
++    return eq(*result, *expected);
++}
++
++std::string extract_json_string(const std::string &line,
++                                const std::string &key) {
++    std::string::size_type pos = line.find("\"" + key + "\":");
++    if (pos == std::string::npos) return "";
++
++    std::string::size_type start = line.find("\"", pos + key.size() + 3);
++    if (start == std::string::npos) return "";
++
++    std::string::size_type end = line.find("\"", start + 1);
++    if (end == std::string::npos) return "";
++
++    return line.substr(start + 1, end - start - 1);
++}
++
++int extract_json_int(const std::string &line, const std::string &key) {
++    std::string::size_type pos = line.find("\"" + key + "\":");
++    if (pos == std::string::npos) return 0;
++
++    std::string::size_type start = line.find_first_of("-0123456789",
++                                                       pos + key.size() + 3);
++    if (start == std::string::npos) return 0;
++
++    std::string::size_type end = line.find_first_not_of("-0123456789", start);
++    if (end == std::string::npos) end = line.size();
++
++    return std::stoi(line.substr(start, end - start));
++}
++
++int main(int argc, char *argv[]) {
++    std::string corpus_path = "/home/symengine/brata_corpus/corpus.jsonl";
++    std::string results_path = "/home/symengine/brata_results/case_results.jsonl";
++
++    if (argc > 1) corpus_path = argv[1];
++    if (argc > 2) results_path = argv[2];
++
++    std::ifstream infile(corpus_path.c_str());
++    if (!infile.is_open()) {
++        std::cerr << "ERROR: Cannot open " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::string results_dir = results_path.substr(0,
++                                                   results_path.find_last_of('/'));
++    std::string mkdir_cmd = "mkdir -p " + results_dir;
++    int mkret = system(mkdir_cmd.c_str());
++    (void)mkret;
++
++    std::ofstream outfile(results_path.c_str());
++    if (!outfile.is_open()) {
++        std::cerr << "ERROR: Cannot open " << results_path << " for writing"
++                  << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++
++    while (std::getline(infile, line)) {
++        line_num++;
++        if (line.empty()) continue;
++
++        std::string case_id = extract_json_string(line, "case_id");
++        std::string func = extract_json_string(line, "func");
++        std::string x_sign = extract_json_string(line, "x_sign");
++        std::string arg_type = extract_json_string(line, "arg_type");
++        int k = extract_json_int(line, "k");
++
++        if (case_id.empty()) case_id = "unknown";
++        if (func.empty()) func = "sin";
++        if (x_sign.empty()) x_sign = "x";
++        if (arg_type.empty()) arg_type = "pi_over_2";
++
++        try {
++            RCP<const Basic> arg = build_arg(k, x_sign, arg_type);
++            RCP<const Basic> result;
++            if (func == "sin") {
++                result = sin(arg);
++            } else {
++                result = cos(arg);
++            }
++
++            std::string result_str, expected_str;
++            bool ok;
++
++            if (arg_type == "pi") {
++                ok = verify_pi_case(func, k, x_sign, result,
++                                    result_str, expected_str);
++            } else {
++                ok = verify_pi_over_2_case(func, k, x_sign, result,
++                                           result_str, expected_str);
++            }
++
++            std::string status = ok ? "pass" : "fail";
++
++            outfile << "{"
++                    << "\"case_id\":\"" << json_escape(case_id) << "\","
++                    << "\"ok\":" << (ok ? "true" : "false") << ","
++                    << "\"exit_code\":0,"
++                    << "\"status\":\"" << json_escape(status) << "\","
++                    << "\"serialized_outputs\":{"
++                    << "\"result\":\"" << json_escape(result_str) << "\","
++                    << "\"expected\":\"" << json_escape(expected_str) << "\""
++                    << "}"
++                    << "}\n";
++
++            if (ok) {
++                pass_count++;
++            } else {
++                fail_count++;
++            }
++        } catch (std::exception &e) {
++            outfile << "{"
++                    << "\"case_id\":\"" << json_escape(case_id) << "\","
++                    << "\"ok\":false,"
++                    << "\"exit_code\":1,"
++                    << "\"status\":\"error\","
++                    << "\"exception_type\":\""
++                    << json_escape(std::string(typeid(e).name())) << "\","
++                    << "\"exception_msg\":\""
++                    << json_escape(e.what()) << "\""
++                    << "}\n";
++            error_count++;
++        }
++    }
++
++    infile.close();
++    outfile.close();
++
++    std::cerr << "Processed " << line_num << " lines: "
++              << pass_count << " pass, "
++              << fail_count << " fail, "
++              << error_count << " error" << std::endl;
++
++    return (error_count > 0) ? 1 : 0;
++}

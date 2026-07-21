@@ -1,0 +1,509 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -372,3 +372,8 @@
+     set_property(TEST package-config-tests PROPERTY LABELS Packaging)
+   endif()
+ endif()
++
++# BRATA harness for config round-trip array testing
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness PRIVATE CLI11)
++
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,33 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA config round-trip array testing.
++"""
++import json
++import os
++
++CASE_IDS = [
++    "array_float2",
++    "array_int2",
++    "array_double3",
++    "array_string2",
++    "array_float4",
++    "array_float2_expected2",
++    "array_int2_expected1",
++    "array_float2_zero",
++    "array_int2_negative",
++    "array_double3_large",
++    "vector_int_expected2",
++    "vector_int_expected3",
++    "pair_int_int",
++    "config_parse_vec_expected2",
++    "config_parse_vec_expected3",
++    "config_parse_vec_expected1_nosplit",
++]
++
++CASES = [{"case_id": cid} for cid in CASE_IDS]
++
++os.makedirs("brata_corpus", exist_ok=True)
++with open("brata_corpus/corpus.jsonl", "w") as f:
++    for case in CASES:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(CASES)} corpus cases")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,459 @@
++#include <array>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <utility>
++
++#include "CLI/CLI.hpp"
++
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++        case '"': out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b"; break;
++        case '\f': out += "\\f"; break;
++        case '\n': out += "\\n"; break;
++        case '\r': out += "\\r"; break;
++        case '\t': out += "\\t"; break;
++        default:
++            if(static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok = true;
++    int exit_code = 0;
++    std::string status = "pass";
++    std::string exception_type;
++    std::string exception_msg;
++    std::string config_output;
++    bool roundtrip_ok = true;
++    bool config_has_quote_around_bracket = false;
++    std::string failure_reason;
++    std::string parsed_values;
++    int result_count = 0;
++};
++
++static std::string result_to_json(const CaseResult &cr) {
++    std::string j = "{";
++    j += "\"case_id\":\"" + json_escape(cr.case_id) + "\",";
++    j += std::string("\"ok\":") + (cr.ok ? "true" : "false") + ",";
++    j += "\"exit_code\":" + std::to_string(cr.exit_code) + ",";
++    j += "\"status\":\"" + json_escape(cr.status) + "\"";
++    if(!cr.exception_type.empty()) {
++        j += ",\"exception_type\":\"" + json_escape(cr.exception_type) + "\"";
++    }
++    if(!cr.exception_msg.empty()) {
++        j += ",\"exception_msg\":\"" + json_escape(cr.exception_msg) + "\"";
++    }
++    if(!cr.config_output.empty()) {
++        j += ",\"config_output\":\"" + json_escape(cr.config_output) + "\"";
++    }
++    j += std::string(",\"roundtrip_ok\":") + (cr.roundtrip_ok ? "true" : "false");
++    j += std::string(",\"config_has_quote_around_bracket\":") + (cr.config_has_quote_around_bracket ? "true" : "false");
++    if(!cr.parsed_values.empty()) {
++        j += ",\"parsed_values\":\"" + json_escape(cr.parsed_values) + "\"";
++    }
++    j += ",\"result_count\":" + std::to_string(cr.result_count);
++    if(!cr.failure_reason.empty()) {
++        j += ",\"failure_reason\":\"" + json_escape(cr.failure_reason) + "\"";
++    }
++    j += "}";
++    return j;
++}
++
++static bool check_quote_around_bracket(const std::string &config_output) {
++    auto eq_pos = config_output.find('=');
++    if(eq_pos == std::string::npos) return false;
++    std::string val_part = config_output.substr(eq_pos + 1);
++    while(!val_part.empty() && (val_part.front() == ' ' || val_part.front() == '\t' || val_part.front() == '\n' || val_part.front() == '\r')) {
++        val_part = val_part.substr(1);
++    }
++    return (!val_part.empty() && val_part.front() == '"' && val_part.size() > 1 && val_part[1] == '[');
++}
++
++// Test config_to_str round-trip for array types
++static CaseResult test_array_roundtrip(const std::string &case_id, const std::string &type, int size, bool use_expected, int expected_val) {
++    CaseResult cr;
++    cr.case_id = case_id;
++
++    try {
++        CLI::App app{"test"};
++
++        if(type == "float" && size == 2) {
++            std::array<float, 2> val{-1.0F, 1.0F};
++            auto *opt = app.add_option("-c,--carray", val);
++            if(use_expected) opt->expected(expected_val);
++            opt->capture_default_str();
++
++            std::string config_out = app.config_to_str(true, true);
++            cr.config_output = config_out;
++            cr.config_has_quote_around_bracket = check_quote_around_bracket(config_out);
++
++            app.clear();
++            std::stringstream ss(config_out);
++            val[0] = -999.0F;
++            val[1] = -999.0F;
++            app.parse_from_stream(ss);
++
++            if(val[0] == -999.0F && val[1] == -999.0F) {
++                cr.roundtrip_ok = false;
++                cr.failure_reason = "Values not updated";
++            }
++        } else if(type == "int" && size == 2) {
++            std::array<int, 2> val{1, 2};
++            auto *opt = app.add_option("-c,--carray", val);
++            if(use_expected) opt->expected(expected_val);
++            opt->capture_default_str();
++
++            std::string config_out = app.config_to_str(true, true);
++            cr.config_output = config_out;
++            cr.config_has_quote_around_bracket = check_quote_around_bracket(config_out);
++
++            app.clear();
++            std::stringstream ss(config_out);
++            val[0] = -999;
++            val[1] = -999;
++            app.parse_from_stream(ss);
++
++            if(val[0] == -999 && val[1] == -999) {
++                cr.roundtrip_ok = false;
++                cr.failure_reason = "Values not updated";
++            }
++        } else if(type == "double" && size == 3) {
++            std::array<double, 3> val{1.5, 2.5, 3.5};
++            auto *opt = app.add_option("-c,--carray", val);
++            if(use_expected) opt->expected(expected_val);
++            opt->capture_default_str();
++
++            std::string config_out = app.config_to_str(true, true);
++            cr.config_output = config_out;
++            cr.config_has_quote_around_bracket = check_quote_around_bracket(config_out);
++
++            app.clear();
++            std::stringstream ss(config_out);
++            val[0] = -999.0;
++            val[1] = -999.0;
++            val[2] = -999.0;
++            app.parse_from_stream(ss);
++
++            if(val[0] == -999.0 && val[1] == -999.0 && val[2] == -999.0) {
++                cr.roundtrip_ok = false;
++                cr.failure_reason = "Values not updated";
++            }
++        } else if(type == "string" && size == 2) {
++            std::array<std::string, 2> val{"a", "b"};
++            auto *opt = app.add_option("-c,--carray", val);
++            if(use_expected) opt->expected(expected_val);
++            opt->capture_default_str();
++
++            std::string config_out = app.config_to_str(true, true);
++            cr.config_output = config_out;
++            cr.config_has_quote_around_bracket = check_quote_around_bracket(config_out);
++
++            app.clear();
++            std::stringstream ss(config_out);
++            val[0] = "__UNSET__";
++            val[1] = "__UNSET__";
++            app.parse_from_stream(ss);
++
++            if(val[0] == "__UNSET__" && val[1] == "__UNSET__") {
++                cr.roundtrip_ok = false;
++                cr.failure_reason = "Values not updated";
++            }
++        } else if(type == "float" && size == 4) {
++            std::array<float, 4> val{0.0F, 1.0F, 2.0F, 3.0F};
++            auto *opt = app.add_option("-c,--carray", val);
++            if(use_expected) opt->expected(expected_val);
++            opt->capture_default_str();
++
++            std::string config_out = app.config_to_str(true, true);
++            cr.config_output = config_out;
++            cr.config_has_quote_around_bracket = check_quote_around_bracket(config_out);
++
++            app.clear();
++            std::stringstream ss(config_out);
++            val[0] = -999.0F;
++            val[1] = -999.0F;
++            val[2] = -999.0F;
++            val[3] = -999.0F;
++            app.parse_from_stream(ss);
++
++            if(val[0] == -999.0F && val[1] == -999.0F && val[2] == -999.0F && val[3] == -999.0F) {
++                cr.roundtrip_ok = false;
++                cr.failure_reason = "Values not updated";
++            }
++        } else {
++            cr.status = "skip";
++        }
++
++    } catch(const CLI::ParseError &e) {
++        cr.ok = false;
++        cr.status = "error";
++        cr.exception_type = "CLI::ParseError";
++        cr.exception_msg = e.what();
++        cr.roundtrip_ok = false;
++    } catch(const std::exception &e) {
++        cr.ok = false;
++        cr.status = "error";
++        cr.exception_type = "std::exception";
++        cr.exception_msg = e.what();
++        cr.roundtrip_ok = false;
++    }
++
++    if(cr.config_has_quote_around_bracket) {
++        cr.ok = false;
++        cr.status = "fail";
++        if(cr.failure_reason.empty()) cr.failure_reason = "config_output has quotes around array bracket";
++    }
++    if(!cr.roundtrip_ok) {
++        cr.ok = false;
++        cr.status = "fail";
++    }
++
++    return cr;
++}
++
++// Test vector config_to_str round-trip
++static CaseResult test_vector_roundtrip(const std::string &case_id, std::vector<int> init_vals, int expected_count) {
++    CaseResult cr;
++    cr.case_id = case_id;
++
++    try {
++        CLI::App app{"test"};
++        std::vector<int> val = init_vals;
++        auto *opt = app.add_option("-c,--cvec", val);
++        opt->expected(expected_count);
++        opt->capture_default_str();
++
++        std::string config_out = app.config_to_str(true, true);
++        cr.config_output = config_out;
++        cr.config_has_quote_around_bracket = check_quote_around_bracket(config_out);
++
++        app.clear();
++        std::stringstream ss(config_out);
++        val.clear();
++        val.push_back(-999);
++        app.parse_from_stream(ss);
++
++        {
++            std::string pv;
++            for(size_t i = 0; i < val.size(); ++i) {
++                if(i > 0) pv += ",";
++                pv += std::to_string(val[i]);
++            }
++            cr.parsed_values = pv;
++        }
++
++        if(val.size() == 1 && val[0] == -999) {
++            cr.roundtrip_ok = false;
++            cr.failure_reason = "Values not updated";
++        }
++
++    } catch(const CLI::ParseError &e) {
++        cr.ok = false;
++        cr.status = "error";
++        cr.exception_type = "CLI::ParseError";
++        cr.exception_msg = e.what();
++        cr.roundtrip_ok = false;
++    } catch(const std::exception &e) {
++        cr.ok = false;
++        cr.status = "error";
++        cr.exception_type = "std::exception";
++        cr.exception_msg = e.what();
++        cr.roundtrip_ok = false;
++    }
++
++    if(cr.config_has_quote_around_bracket) {
++        cr.ok = false;
++        cr.status = "fail";
++        if(cr.failure_reason.empty()) cr.failure_reason = "config_output has quotes around array bracket";
++    }
++    if(!cr.roundtrip_ok) {
++        cr.ok = false;
++        cr.status = "fail";
++    }
++
++    return cr;
++}
++
++// Test pair config_to_str round-trip
++static CaseResult test_pair_roundtrip(const std::string &case_id, bool use_expected, int expected_val) {
++    CaseResult cr;
++    cr.case_id = case_id;
++
++    try {
++        CLI::App app{"test"};
++        std::pair<int, int> val{10, 20};
++        auto *opt = app.add_option("-c,--cpair", val);
++        if(use_expected) opt->expected(expected_val);
++        opt->capture_default_str();
++
++        std::string config_out = app.config_to_str(true, true);
++        cr.config_output = config_out;
++        cr.config_has_quote_around_bracket = check_quote_around_bracket(config_out);
++
++        app.clear();
++        std::stringstream ss(config_out);
++        val.first = -999;
++        val.second = -999;
++        app.parse_from_stream(ss);
++
++        if(val.first == -999 && val.second == -999) {
++            cr.roundtrip_ok = false;
++            cr.failure_reason = "Values not updated";
++        }
++
++    } catch(const CLI::ParseError &e) {
++        cr.ok = false;
++        cr.status = "error";
++        cr.exception_type = "CLI::ParseError";
++        cr.exception_msg = e.what();
++        cr.roundtrip_ok = false;
++    } catch(const std::exception &e) {
++        cr.ok = false;
++        cr.status = "error";
++        cr.exception_type = "std::exception";
++        cr.exception_msg = e.what();
++        cr.roundtrip_ok = false;
++    }
++
++    if(cr.config_has_quote_around_bracket) {
++        cr.ok = false;
++        cr.status = "fail";
++        if(cr.failure_reason.empty()) cr.failure_reason = "config_output has quotes around array bracket";
++    }
++    if(!cr.roundtrip_ok) {
++        cr.ok = false;
++        cr.status = "fail";
++    }
++
++    return cr;
++}
++
++// Test bracket splitting via config parse_from_stream
++// This tests the full config parsing path: from_config -> _parse_config -> _parse_single_config -> add_result -> _add_result
++static CaseResult test_config_parse_bracket(const std::string &case_id, int expected_count, const std::string &config_str) {
++    CaseResult cr;
++    cr.case_id = case_id;
++
++    try {
++        CLI::App app{"test"};
++        std::vector<int> val;
++        auto *opt = app.add_option("-c,--cvec", val);
++        opt->expected(expected_count);
++
++        // Parse the config string
++        std::stringstream ss(config_str);
++        app.parse_from_stream(ss);
++
++        // Record parsed values
++        {
++            std::string pv;
++            for(size_t i = 0; i < val.size(); ++i) {
++                if(i > 0) pv += ",";
++                pv += std::to_string(val[i]);
++            }
++            cr.parsed_values = pv;
++        }
++        cr.result_count = static_cast<int>(val.size());
++
++        if(static_cast<int>(val.size()) != expected_count) {
++            cr.roundtrip_ok = false;
++            cr.failure_reason = "Expected " + std::to_string(expected_count) + " values, got " + std::to_string(val.size());
++        }
++
++    } catch(const CLI::ParseError &e) {
++        cr.ok = false;
++        cr.status = "error";
++        cr.exception_type = "CLI::ParseError";
++        cr.exception_msg = e.what();
++        cr.roundtrip_ok = false;
++    } catch(const std::exception &e) {
++        cr.ok = false;
++        cr.status = "error";
++        cr.exception_type = "std::exception";
++        cr.exception_msg = e.what();
++        cr.roundtrip_ok = false;
++    }
++
++    if(!cr.roundtrip_ok) {
++        cr.ok = false;
++        cr.status = "fail";
++    }
++
++    return cr;
++}
++
++int main() {
++    std::ofstream results("brata_results/case_results.jsonl");
++    if(!results.is_open()) {
++        std::cerr << "ERROR: could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::vector<CaseResult> all_results;
++
++    // === Array round-trip tests ===
++    all_results.push_back(test_array_roundtrip("array_float2", "float", 2, false, 2));
++    all_results.push_back(test_array_roundtrip("array_int2", "int", 2, false, 2));
++    all_results.push_back(test_array_roundtrip("array_double3", "double", 3, false, 3));
++    all_results.push_back(test_array_roundtrip("array_string2", "string", 2, false, 2));
++    all_results.push_back(test_array_roundtrip("array_float4", "float", 4, false, 4));
++
++    // Array with explicit expected
++    all_results.push_back(test_array_roundtrip("array_float2_expected2", "float", 2, true, 2));
++
++    // Array with expected(1) while type_size=2
++    all_results.push_back(test_array_roundtrip("array_int2_expected1", "int", 2, true, 1));
++
++    // Zero init
++    all_results.push_back(test_array_roundtrip("array_float2_zero", "float", 2, false, 2));
++
++    // Negative values
++    all_results.push_back(test_array_roundtrip("array_int2_negative", "int", 2, false, 2));
++
++    // Large values
++    all_results.push_back(test_array_roundtrip("array_double3_large", "double", 3, false, 3));
++
++    // === Vector round-trip tests ===
++    all_results.push_back(test_vector_roundtrip("vector_int_expected2", {10, 20}, 2));
++    all_results.push_back(test_vector_roundtrip("vector_int_expected3", {1, 2, 3}, 3));
++
++    // === Pair round-trip test ===
++    all_results.push_back(test_pair_roundtrip("pair_int_int", false, 2));
++
++    // === Config parse bracket-splitting tests ===
++    // These test the full config parsing path with bracket-enclosed values
++    // For vector with expected(2), parsing "cvec=[10,20]" should produce 2 values in golden
++    // In mutant, the bracket-splitting condition fails (expected_max<1 is false for 2),
++    // so the value "[10,20]" is not split and conversion to int fails -> throws ConversionError
++    all_results.push_back(test_config_parse_bracket("config_parse_vec_expected2", 2, "cvec=[10,20]\n"));
++    all_results.push_back(test_config_parse_bracket("config_parse_vec_expected3", 3, "cvec=[1,2,3]\n"));
++
++    // expected=1 with bracket - should NOT split (both golden and mutant agree)
++    // type_size=1, expected_max=1: both conditions are false
++    all_results.push_back(test_config_parse_bracket("config_parse_vec_expected1_nosplit", 1, "cvec=[42]\n"));
++
++    // Write results
++    for(const auto &cr : all_results) {
++        results << result_to_json(cr) << "\n";
++    }
++
++    results.close();
++    return 0;
++}

@@ -1,0 +1,441 @@
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,78 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for any_image move construction test.
++
++Generates a corpus of test cases covering various image types and sizes,
++including boundary cases (0x0, 1x1, large, etc.).
++"""
++
++import json
++import sys
++import os
++
++def generate_corpus():
++    cases = []
++
++    # Image types to test
++    image_types = [
++        "gray8",
++        "gray16",
++        "gray32",
++        "rgb8",
++        "rgb16",
++        "rgb32",
++        "rgba8",
++        "rgba16",
++        "rgba32",
++        "bgr8",
++        "bgr16",
++        "bgr32",
++    ]
++
++    # Dimension families covering boundary and high-risk regions
++    dimension_sets = [
++        # (width, height, label_suffix)
++        (0, 0, "0x0"),          # zero-sized image (edge case)
++        (1, 1, "1x1"),          # single-pixel (minimal non-zero)
++        (1, 0, "1x0"),          # zero height
++        (0, 1, "0x1"),          # zero width
++        (2, 2, "2x2"),          # small square
++        (4, 4, "4x4"),          # small typical
++        (16, 16, "16x16"),      # medium
++        (100, 100, "100x100"),  # larger
++        (1000, 1, "1000x1"),    # wide but short
++        (1, 1000, "1x1000"),    # tall but narrow
++        (7, 13, "7x13"),        # non-power-of-2, prime-ish
++        (256, 256, "256x256"),  # power of 2
++        (255, 255, "255x255"),  # near power of 2
++    ]
++
++    case_id = 0
++    for img_type in image_types:
++        for w, h, label in dimension_sets:
++            cases.append({
++                "case_id": f"case_{case_id}",
++                "image_type": img_type,
++                "width": w,
++                "height": h,
++                "label": f"{img_type}_{label}"
++            })
++            case_id += 1
++
++    return cases
++
++
++def main():
++    corpus_dir = os.environ.get("BRATA_CORPUS_DIR", "brata_corpus")
++    os.makedirs(corpus_dir, exist_ok=True)
++    corpus_path = os.path.join(corpus_dir, "corpus.jsonl")
++
++    cases = generate_corpus()
++    with open(corpus_path, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} test cases to {corpus_path}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_replay.cpp
++++ b/tests/brata_replay.cpp
+@@ -0,0 +1,357 @@
++//
++// Copyright 2024 BRATA
++//
++// Distributed under the Boost Software License, Version 1.0
++// See accompanying file LICENSE_1_0.txt or copy at
++// http://www.boost.org/LICENSE_1_0.txt
++//
++// BRATA replay harness for any_image move construction.
++// Reads corpus.jsonl, constructs any_image from moved images,
++// and verifies that:
++//   1. The any_image has the correct dimensions
++//   2. The source image is moved-from (dimensions 0x0)
++//
++
++#include <boost/gil.hpp>
++#include <boost/gil/extension/dynamic_image/any_image.hpp>
++
++#include <boost/mp11.hpp>
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cstring>
++#include <utility>
++
++// -----------------------------------------------------------------------
++// JSON escape helper for safe string output
++// -----------------------------------------------------------------------
++static std::string json_escape(std::string const& s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s)
++    {
++        switch (c)
++        {
++        case '"':  out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b";  break;
++        case '\f': out += "\\f";  break;
++        case '\n': out += "\\n";  break;
++        case '\r': out += "\\r";  break;
++        case '\t': out += "\\t";  break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20)
++            {
++                char buf[8];
++                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
++                out += buf;
++            }
++            else
++            {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++// -----------------------------------------------------------------------
++// AnyImage type alias matching the test fixture
++// -----------------------------------------------------------------------
++using any_image_t = boost::gil::any_image<
++    boost::gil::gray8_image_t,
++    boost::gil::gray16_image_t,
++    boost::gil::gray32_image_t,
++    boost::gil::bgr8_image_t,
++    boost::gil::bgr16_image_t,
++    boost::gil::bgr32_image_t,
++    boost::gil::rgb8_image_t,
++    boost::gil::rgb16_image_t,
++    boost::gil::rgb32_image_t,
++    boost::gil::rgba8_image_t,
++    boost::gil::rgba16_image_t,
++    boost::gil::rgba32_image_t
++>;
++
++// -----------------------------------------------------------------------
++// Parse a line of JSONL into fields
++// -----------------------------------------------------------------------
++struct TestCase
++{
++    std::string case_id;
++    std::string image_type;
++    std::ptrdiff_t width;
++    std::ptrdiff_t height;
++    std::string label;
++};
++
++static std::string get_json_string(std::string const& line, std::string const& key)
++{
++    std::string search = "\"" + key + "\":\"";
++    auto pos = line.find(search);
++    if (pos == std::string::npos)
++    {
++        search = "\"" + key + "\": \"";
++        pos = line.find(search);
++        if (pos == std::string::npos)
++            return "";
++    }
++    pos += search.size();
++    auto end = line.find("\"", pos);
++    if (end == std::string::npos)
++        return "";
++    return line.substr(pos, end - pos);
++}
++
++static long get_json_long(std::string const& line, std::string const& key)
++{
++    std::string search = "\"" + key + "\":";
++    auto pos = line.find(search);
++    if (pos == std::string::npos)
++    {
++        search = "\"" + key + "\": ";
++        pos = line.find(search);
++        if (pos == std::string::npos)
++            return 0;
++    }
++    pos += search.size();
++    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t'))
++        ++pos;
++    char* end = nullptr;
++    long val = std::strtol(line.c_str() + pos, &end, 10);
++    (void)end;
++    return val;
++}
++
++static TestCase parse_case(std::string const& line)
++{
++    TestCase tc;
++    tc.case_id = get_json_string(line, "case_id");
++    tc.image_type = get_json_string(line, "image_type");
++    tc.width = static_cast<std::ptrdiff_t>(get_json_long(line, "width"));
++    tc.height = static_cast<std::ptrdiff_t>(get_json_long(line, "height"));
++    tc.label = get_json_string(line, "label");
++    return tc;
++}
++
++// -----------------------------------------------------------------------
++// Result structure
++// -----------------------------------------------------------------------
++struct CaseResult
++{
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    std::ptrdiff_t expected_width;
++    std::ptrdiff_t expected_height;
++    std::ptrdiff_t actual_width;
++    std::ptrdiff_t actual_height;
++    std::ptrdiff_t source_width_after_move;
++    std::ptrdiff_t source_height_after_move;
++};
++
++static std::string result_to_json(CaseResult const& r)
++{
++    std::ostringstream os;
++    os << "{"
++        << "\"case_id\":\"" << json_escape(r.case_id) << "\","
++        << "\"ok\":" << (r.ok ? "true" : "false") << ","
++        << "\"exit_code\":" << r.exit_code << ","
++        << "\"status\":\"" << json_escape(r.status) << "\","
++        << "\"exception_type\":\"" << json_escape(r.exception_type) << "\","
++        << "\"exception_msg\":\"" << json_escape(r.exception_msg) << "\","
++        << "\"numeric_outputs\":{"
++        << "\"expected_width\":" << r.expected_width << ","
++        << "\"expected_height\":" << r.expected_height << ","
++        << "\"actual_width\":" << r.actual_width << ","
++        << "\"actual_height\":" << r.actual_height << ","
++        << "\"source_width_after_move\":" << r.source_width_after_move << ","
++        << "\"source_height_after_move\":" << r.source_height_after_move
++        << "}"
++        << "}";
++    return os.str();
++}
++
++// -----------------------------------------------------------------------
++// Test runner: create image, move into any_image, verify dimensions
++// -----------------------------------------------------------------------
++template <typename ImageType>
++static CaseResult run_test_for_type(TestCase const& tc)
++{
++    CaseResult result;
++    result.case_id = tc.case_id;
++    result.expected_width = tc.width;
++    result.expected_height = tc.height;
++    result.exit_code = 0;
++    result.exception_type = "";
++    result.exception_msg = "";
++    result.source_width_after_move = -1;
++    result.source_height_after_move = -1;
++    result.actual_width = -1;
++    result.actual_height = -1;
++
++    try
++    {
++        // Create source image with specified dimensions
++        ImageType src_img(tc.width, tc.height);
++
++        // Construct any_image by moving from src_img
++        any_image_t any_img(std::move(src_img));
++
++        // Check any_image dimensions
++        auto any_dims = any_img.dimensions();
++        result.actual_width = any_dims.x;
++        result.actual_height = any_dims.y;
++
++        // Check source image dimensions after move
++        auto src_dims_after = src_img.dimensions();
++        result.source_width_after_move = src_dims_after.x;
++        result.source_height_after_move = src_dims_after.y;
++
++        // Verify: any_image should have the original dimensions
++        bool dims_ok = (any_dims.x == tc.width && any_dims.y == tc.height);
++
++        // Verify: source should be moved-from (0x0 dimensions)
++        bool moved_from = (src_dims_after.x == 0 && src_dims_after.y == 0);
++
++        if (dims_ok && moved_from)
++        {
++            result.ok = true;
++            result.status = "pass";
++        }
++        else if (dims_ok && !moved_from)
++        {
++            // any_image has correct dims but source wasn't moved-from
++            result.ok = false;
++            result.status = "fail";
++            result.exception_type = "move_not_performed";
++            result.exception_msg = "Source image was not moved-from after construction";
++        }
++        else
++        {
++            result.ok = false;
++            result.status = "fail";
++            result.exception_type = "dimension_mismatch";
++            result.exception_msg = "any_image dimensions do not match expected";
++        }
++    }
++    catch (std::exception const& e)
++    {
++        result.ok = false;
++        result.status = "error";
++        result.exception_type = "std::exception";
++        result.exception_msg = e.what();
++        result.exit_code = 1;
++    }
++    catch (...)
++    {
++        result.ok = false;
++        result.status = "error";
++        result.exception_type = "unknown";
++        result.exception_msg = "unknown exception";
++        result.exit_code = 1;
++    }
++
++    return result;
++}
++
++// -----------------------------------------------------------------------
++// Main
++// -----------------------------------------------------------------------
++int main(int argc, char* argv[])
++{
++    // Determine corpus path - use absolute path
++    std::string corpus_path = "/home/gil/brata_corpus/corpus.jsonl";
++    if (argc > 1)
++        corpus_path = argv[1];
++
++    std::string results_path = "/home/gil/brata_results/case_results.jsonl";
++    if (argc > 2)
++        results_path = argv[2];
++
++    // Ensure results directory exists
++    std::system("mkdir -p /home/gil/brata_results");
++
++    std::ifstream corpus_file(corpus_path);
++    if (!corpus_file.is_open())
++    {
++        std::cerr << "ERROR: Cannot open corpus file: " << corpus_path << std::endl;
++        // Write empty results to avoid vacuous verdict
++        std::ofstream results_file(results_path);
++        results_file << "{\"case_id\":\"error\",\"ok\":false,\"exit_code\":1,\"status\":\"error\","
++                     << "\"exception_type\":\"cannot_open_corpus\",\"exception_msg\":\""
++                     << json_escape(corpus_path) << "\"}\n";
++        results_file.close();
++        return 0;
++    }
++
++    std::ofstream results_file(results_path);
++    if (!results_file.is_open())
++    {
++        std::cerr << "ERROR: Cannot open results file: " << results_path << std::endl;
++        return 0;
++    }
++
++    // Map type strings to runner functions
++    auto dispatch_type = [&](TestCase const& tc) -> CaseResult {
++        std::string const& t = tc.image_type;
++        if (t == "gray8")   return run_test_for_type<boost::gil::gray8_image_t>(tc);
++        if (t == "gray16")  return run_test_for_type<boost::gil::gray16_image_t>(tc);
++        if (t == "gray32")  return run_test_for_type<boost::gil::gray32_image_t>(tc);
++        if (t == "rgb8")    return run_test_for_type<boost::gil::rgb8_image_t>(tc);
++        if (t == "rgb16")   return run_test_for_type<boost::gil::rgb16_image_t>(tc);
++        if (t == "rgb32")   return run_test_for_type<boost::gil::rgb32_image_t>(tc);
++        if (t == "rgba8")   return run_test_for_type<boost::gil::rgba8_image_t>(tc);
++        if (t == "rgba16")  return run_test_for_type<boost::gil::rgba16_image_t>(tc);
++        if (t == "rgba32")  return run_test_for_type<boost::gil::rgba32_image_t>(tc);
++        if (t == "bgr8")    return run_test_for_type<boost::gil::bgr8_image_t>(tc);
++        if (t == "bgr16")   return run_test_for_type<boost::gil::bgr16_image_t>(tc);
++        if (t == "bgr32")   return run_test_for_type<boost::gil::bgr32_image_t>(tc);
++
++        // Unknown type
++        CaseResult r;
++        r.case_id = tc.case_id;
++        r.ok = false;
++        r.exit_code = 1;
++        r.status = "error";
++        r.exception_type = "unknown_image_type";
++        r.exception_msg = "Unknown image type: " + t;
++        return r;
++    };
++
++    std::string line;
++    int total = 0;
++    int passed = 0;
++    int failed = 0;
++
++    while (std::getline(corpus_file, line))
++    {
++        if (line.empty() || line[0] == '#')
++            continue;
++
++        TestCase tc = parse_case(line);
++        CaseResult result = dispatch_type(tc);
++
++        results_file << result_to_json(result) << "\n";
++        total++;
++        if (result.ok)
++            passed++;
++        else
++            failed++;
++    }
++
++    results_file.close();
++    std::cout << "Total: " << total << ", Passed: " << passed
++              << ", Failed: " << failed << std::endl;
++
++    // Always return 0 so framework reads results file
++    return 0;
++}

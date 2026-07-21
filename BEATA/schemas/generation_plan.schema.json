@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://brata.local/schemas/generation_plan.schema.json",
+  "title": "Generation Plan for BRATA Semantic Differential Evaluation",
+  "description": "Describes how to generate a shared test corpus and replay it on golden/candidate patch tracks.",
+  "type": "object",
+  "required": ["schema_version", "generation_mode", "input_domain", "oracle_spec", "replay_spec"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "2",
+      "description": "Must be '2'. Version 1 (pbt_properties) is deprecated."
+    },
+    "instance_id": { "type": "string" },
+    "generation_mode": {
+      "type": "string",
+      "enum": ["property_guided", "seed_mutation", "existing_test_lifting", "type_driven", "grammar_based"],
+      "description": "Primary strategy used to generate the shared corpus."
+    },
+    "strategy_rationale": {
+      "type": "string",
+      "description": "Why this generation mode was chosen; why alternatives were rejected."
+    },
+    "fallback_strategy": {
+      "type": "string",
+      "enum": ["property_guided", "seed_mutation", "existing_test_lifting", "type_driven", "grammar_based"],
+      "description": "Strategy to use if primary fails."
+    },
+    "input_domain": {
+      "type": "object",
+      "description": "Describes the input space for the target function under test.",
+      "additionalProperties": true
+    },
+    "oracle_spec": {
+      "type": "object",
+      "required": ["compare"],
+      "properties": {
+        "compare": {
+          "type": "string",
+          "enum": ["exact", "numeric_tolerance", "exception_type_match", "status_only", "serialize_eq"],
+          "description": "How to compare golden vs candidate case results."
+        },
+        "abs_tol": {
+          "type": "number",
+          "description": "Absolute tolerance for numeric_tolerance comparison."
+        },
+        "rel_tol": {
+          "type": "number",
+          "description": "Relative tolerance for numeric_tolerance comparison."
+        },
+        "fields": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "For serialize_eq: which fields to compare."
+        }
+      },
+      "additionalProperties": true
+    },
+    "replay_spec": {
+      "type": "object",
+      "required": ["inject_via", "corpus_cmd", "replay_cmd", "build_cmd"],
+      "properties": {
+        "inject_via": {
+          "type": "string",
+          "enum": ["file"],
+          "description": "How corpus is injected. Only 'file' supported in v1 of this spec."
+        },
+        "corpus_cmd": {
+          "type": "string",
+          "description": "Shell command to run inside container_repo that generates brata_corpus/corpus.jsonl."
+        },
+        "replay_cmd": {
+          "type": "string",
+          "description": "Shell command to run inside container_repo that reads brata_corpus/corpus.jsonl and writes brata_results/case_results.jsonl."
+        },
+        "build_cmd": {
+          "type": "string",
+          "description": "Shell command to build harness inside container_repo. Runs after applying patches."
+        },
+        "pre_install_cmd": {
+          "type": "string",
+          "description": "Optional shell command to install dependencies inside the container before building. E.g. 'pip install hypothesis' or 'apt-get install -y librapidcheck-dev'. Runs once before build_cmd."
+        }
+      },
+      "additionalProperties": true
+    },
+    "evidence": {
+      "type": "object",
+      "description": "Evidence from repo exploration: relevant files, patterns, existing tests, etc.",
+      "additionalProperties": true
+    },
+    "risks": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Known risks or caveats for this plan."
+    }
+  },
+  "additionalProperties": true
+}

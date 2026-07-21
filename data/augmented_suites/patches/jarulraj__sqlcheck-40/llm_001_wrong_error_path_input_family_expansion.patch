@@ -1,0 +1,503 @@
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -15,6 +15,13 @@
+ )
+ add_test(NAME TestSuite COMMAND test_suite)
+ 
++# ---[ BRATA HARNESS
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness sqlcheck_library
++${CMAKE_THREAD_LIBS_INIT}
++)
++
++
+ # --[ Add "make check" target
+ 
+ set(CTEST_FLAGS "")
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,105 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for sqlcheck issue #40.
++
++Targets boundary families around CREATE TABLE parsing.
++Includes expected_patterns to verify specific pattern detection.
++"""
++
++import json
++import os
++
++def make_case(sql, expected_patterns=None):
++    return {
++        "sql": sql,
++        "expected_patterns": expected_patterns or []
++    }
++
++def main():
++    cases = []
++
++    # === BOUNDARY FAMILY 1: No space before paren (the original bug) ===
++    cases.append(make_case(
++        "CREATE TABLE t0(c0 INT)",
++        ["Metadata Tribbles"]  # "t0 " matches metadata tribbles pattern
++    ))
++    cases.append(make_case(
++        "CREATE TABLE t(c INT)",
++        []
++    ))
++    
++    # === BOUNDARY FAMILY 2: Space before paren ===
++    cases.append(make_case(
++        "CREATE TABLE t0 (c0 INT)",
++        ["Metadata Tribbles"]
++    ))
++    
++    # === BOUNDARY FAMILY 3: Multiple spaces ===
++    cases.append(make_case(
++        "CREATE TABLE  t0 (c0 INT)",
++        ["Metadata Tribbles"]
++    ))
++    cases.append(make_case(
++        "CREATE TABLE t0  (c0 INT)",
++        ["Metadata Tribbles"]
++    ))
++    
++    # === BOUNDARY FAMILY 4: Leading/trailing spaces ===
++    cases.append(make_case(
++        "  CREATE TABLE t0 (c0 INT)",
++        ["Metadata Tribbles"]
++    ))
++    
++    # === BOUNDARY FAMILY 5: Table name containing "attribute" ===
++    # This targets llm_001_wrong_error_path: CheckVariableAttribute needs
++    # GetTableName() to return the correct table name
++    cases.append(make_case(
++        "CREATE TABLE attribute_table(c0 INT)",
++        ["Entity-Attribute-Value Pattern"]  # Requires GetTableName to return "attribute_table"
++    ))
++    cases.append(make_case(
++        "CREATE TABLE my_attribute(c0 INT)",
++        ["Entity-Attribute-Value Pattern"]
++    ))
++    cases.append(make_case(
++        "CREATE TABLE attribute(c0 INT)",
++        ["Entity-Attribute-Value Pattern"]
++    ))
++    
++    # === BOUNDARY FAMILY 6: Self-referencing foreign key ===
++    # This targets llm_001_wrong_error_path: CheckRecursiveDependency needs
++    # GetTableName() to return the correct table name
++    cases.append(make_case(
++        "CREATE TABLE Comments (comment_id SERIAL PRIMARY KEY, parent_id BIGINT UNSIGNED, FOREIGN KEY (parent_id) REFERENCES Comments(comment_id))",
++        ["Recursive Dependency"]  # Requires GetTableName to return "Comments"
++    ))
++    
++    # === BOUNDARY FAMILY 7: Non-CREATE statements ===
++    cases.append(make_case("SELECT * FROM t0", ["SELECT *"]))
++    cases.append(make_case("", []))
++    
++    # === BOUNDARY FAMILY 8: Malformed ===
++    cases.append(make_case("CREATE TABLE", []))
++    cases.append(make_case("CREATE TABLE (c0 INT)", []))
++    
++    # === BOUNDARY FAMILY 9: Case insensitivity ===
++    cases.append(make_case(
++        "create table t0(c0 int)",
++        ["Metadata Tribbles"]
++    ))
++    
++    # === BOUNDARY FAMILY 10: Multi-column ===
++    cases.append(make_case(
++        "CREATE TABLE t0(c0 INT, c1 INT)",
++        ["Metadata Tribbles"]
++    ))
++
++    # Write corpus
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus entries in brata_corpus/corpus.jsonl")
++
++if __name__ == "__main__":
++    main()
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,203 @@
++// BRATA Harness for sqlcheck issue #40
++// Directly calls GetTableName() and Check() to detect semantic differences.
++// Targets: llm_001_wrong_error_path (GetTableName bypass in calling code)
++// Writes results ONLY to stdout (redirected to case_results.jsonl by replay_cmd)
++
++#include <fstream>
++#include <sstream>
++#include <iostream>
++#include <string>
++#include <memory>
++#include <regex>
++#include <cstdlib>
++#include <vector>
++#include <cstring>
++
++#include "checker.h"
++#include "list.h"
++#include "configuration.h"
++
++namespace sqlcheck {
++std::string GetTableName(const std::string& sql_statement);
++}
++
++std::string json_escape(const std::string& s) {
++  std::string out;
++  out.reserve(s.size() + 2);
++  for (char c : s) {
++    switch (c) {
++      case '"': out += "\\\""; break;
++      case '\\': out += "\\\\"; break;
++      case '\n': out += "\\n"; break;
++      case '\r': out += "\\r"; break;
++      case '\t': out += "\\t"; break;
++      default: out += c;
++    }
++  }
++  return out;
++}
++
++std::string extract_json_string(const std::string& json, const std::string& key) {
++  std::string search = "\"" + key + "\": \"";
++  size_t start = json.find(search);
++  if (start == std::string::npos) {
++    search = "\"" + key + "\":\"";
++    start = json.find(search);
++    if (start == std::string::npos) return "";
++  }
++  start += search.size();
++  size_t end = start;
++  while (end < json.size()) {
++    if (json[end] == '"' && (end == 0 || json[end-1] != '\\')) break;
++    end++;
++  }
++  return json.substr(start, end - start);
++}
++
++bool pattern_in_output(const std::string& output, const std::string& title) {
++  return output.find(title) != std::string::npos;
++}
++
++int main(int argc, char* argv[]) {
++  std::string corpus_file = "brata_corpus/corpus.jsonl";
++  
++  if (argc >= 2) corpus_file = argv[1];
++
++  std::ifstream infile(corpus_file);
++  if (!infile.is_open()) {
++    std::cerr << "Error: cannot open " << corpus_file << std::endl;
++    return 1;
++  }
++
++  std::string line;
++  int global_exit = 0;
++  int case_num = 0;
++
++  while (std::getline(infile, line)) {
++    if (line.empty()) continue;
++
++    std::string sql = extract_json_string(line, "sql");
++    std::string case_id = "case_" + std::to_string(case_num);
++    case_num++;
++
++    std::string table_name = "";
++    bool ok = true;
++    std::string status = "pass";
++    std::string exception_type = "";
++    std::string exception_msg = "";
++    int total_issues = 0;
++    int high_risk_count = 0;
++    int medium_risk_count = 0;
++    int low_risk_count = 0;
++    std::vector<std::string> patterns_found;
++
++    // Test 1: GetTableName directly
++    try {
++      std::string lower_input = sql;
++      std::transform(lower_input.begin(), lower_input.end(), lower_input.begin(), ::tolower);
++      table_name = sqlcheck::GetTableName(lower_input);
++    } catch (const std::exception& e) {
++      ok = false;
++      status = "error";
++      exception_type = "std::exception";
++      exception_msg = e.what();
++    } catch (...) {
++      ok = false;
++      status = "error";
++      exception_type = "unknown";
++      exception_msg = "Unknown exception from GetTableName";
++    }
++
++    // Test 2: Run Check() and capture output
++    if (ok) {
++      try {
++        sqlcheck::Configuration config;
++        config.testing_mode = true;
++        config.verbose = true;
++        config.risk_level = sqlcheck::RISK_LEVEL_ALL;
++
++        std::unique_ptr<std::istringstream> stream(new std::istringstream());
++        stream->str(sql + ";");
++        config.test_stream.reset(stream.release());
++
++        std::stringstream buffer;
++        std::streambuf* old_cout = std::cout.rdbuf(buffer.rdbuf());
++        sqlcheck::Check(config);
++        std::cout.rdbuf(old_cout);
++
++        std::string check_output = buffer.str();
++
++        total_issues = config.checker_stats[sqlcheck::RISK_LEVEL_ALL];
++        high_risk_count = config.checker_stats[sqlcheck::RISK_LEVEL_HIGH];
++        medium_risk_count = config.checker_stats[sqlcheck::RISK_LEVEL_MEDIUM];
++        low_risk_count = config.checker_stats[sqlcheck::RISK_LEVEL_LOW];
++
++        if (pattern_in_output(check_output, "Entity-Attribute-Value Pattern"))
++          patterns_found.push_back("Entity-Attribute-Value Pattern");
++        if (pattern_in_output(check_output, "Recursive Dependency"))
++          patterns_found.push_back("Recursive Dependency");
++        if (pattern_in_output(check_output, "Metadata Tribbles"))
++          patterns_found.push_back("Metadata Tribbles");
++        if (pattern_in_output(check_output, "Generic Primary Key"))
++          patterns_found.push_back("Generic Primary Key");
++        if (pattern_in_output(check_output, "Primary Key Does Not Exist"))
++          patterns_found.push_back("Primary Key Does Not Exist");
++        if (pattern_in_output(check_output, "Multi-Valued Attribute"))
++          patterns_found.push_back("Multi-Valued Attribute");
++        if (pattern_in_output(check_output, "SELECT *"))
++          patterns_found.push_back("SELECT *");
++        if (pattern_in_output(check_output, "Imprecise Data Type"))
++          patterns_found.push_back("Imprecise Data Type");
++        if (pattern_in_output(check_output, "Values In Definition"))
++          patterns_found.push_back("Values In Definition");
++        if (pattern_in_output(check_output, "Files Are Not SQL Data Types"))
++          patterns_found.push_back("Files Are Not SQL Data Types");
++        if (pattern_in_output(check_output, "Too Many Indexes"))
++          patterns_found.push_back("Too Many Indexes");
++        if (pattern_in_output(check_output, "Index Attribute Order"))
++          patterns_found.push_back("Index Attribute Order");
++        if (pattern_in_output(check_output, "JOIN Without Equality Check"))
++          patterns_found.push_back("JOIN Without Equality Check");
++        if (pattern_in_output(check_output, "Foreign Key Does Not Exist"))
++          patterns_found.push_back("Foreign Key Does Not Exist");
++      } catch (const std::exception& e) {
++        ok = false;
++        status = "error";
++        exception_type = "std::exception";
++        exception_msg = std::string("Check() threw: ") + e.what();
++      } catch (...) {
++        ok = false;
++        status = "error";
++        exception_type = "unknown";
++        exception_msg = "Unknown exception from Check()";
++      }
++    }
++
++    // Build JSON and write to stdout only
++    std::string json = "{";
++    json += "\"case_id\":\"" + json_escape(case_id) + "\",";
++    json += "\"ok\":" + std::string(ok ? "true" : "false") + ",";
++    json += "\"exit_code\":0,";
++    json += "\"status\":\"" + json_escape(status) + "\",";
++    json += "\"table_name\":\"" + json_escape(table_name) + "\",";
++    json += "\"total_issues\":" + std::to_string(total_issues) + ",";
++    json += "\"high_risk_count\":" + std::to_string(high_risk_count) + ",";
++    json += "\"medium_risk_count\":" + std::to_string(medium_risk_count) + ",";
++    json += "\"low_risk_count\":" + std::to_string(low_risk_count) + ",";
++    json += "\"patterns_found\":[";
++    for (size_t i = 0; i < patterns_found.size(); i++) {
++      if (i > 0) json += ",";
++      json += "\"" + json_escape(patterns_found[i]) + "\"";
++    }
++    json += "],";
++    json += "\"exception_type\":\"" + json_escape(exception_type) + "\",";
++    json += "\"exception_msg\":\"" + json_escape(exception_msg) + "\"";
++    json += "}";
++
++    std::cout << json << std::endl;
++
++    if (!ok) global_exit = 1;
++  }
++
++  return global_exit;
++}
+--- a/test/brata_replay.py
++++ b/test/brata_replay.py
+@@ -0,0 +1,170 @@
++#!/usr/bin/env python3
++"""BRATA Replay Harness for sqlcheck issue #40.
++
++Reads corpus from brata_corpus/corpus.jsonl, runs sqlcheck binary on each case,
++and writes results to stdout as JSONL.
++"""
++
++import json
++import os
++import subprocess
++import sys
++import tempfile
++
++
++def run_test(case_id, sql_input):
++    """Run sqlcheck on the given SQL input and capture results."""
++    result = {
++        "case_id": case_id,
++        "ok": True,
++        "exit_code": 0,
++        "status": "pass",
++        "total_issues": 0,
++        "high_risk_count": 0,
++        "medium_risk_count": 0,
++        "low_risk_count": 0,
++        "patterns_found": [],
++        "exception_type": "",
++        "exception_msg": "",
++        "full_stdout": ""
++    }
++
++    with tempfile.NamedTemporaryFile(mode='w', suffix='.sql', delete=False) as f:
++        f.write(sql_input + ";\n")
++        sql_file = f.name
++
++    try:
++        proc = subprocess.run(
++            ["./build/bin/sqlcheck", "-f", sql_file],
++            capture_output=True,
++            text=True,
++            timeout=10
++        )
++        result["exit_code"] = proc.returncode
++        stdout = proc.stdout
++        stderr = proc.stderr
++
++        # Save full stdout for comparison
++        result["full_stdout"] = stdout
++
++        if stderr and "free(): invalid pointer" in stderr:
++            result["ok"] = False
++            result["status"] = "error"
++            result["exception_type"] = "heap_use_after_free"
++            result["exception_msg"] = "free(): invalid pointer - crash detected"
++        elif proc.returncode not in (0, 1):
++            result["ok"] = False
++            result["status"] = "error"
++            result["exception_type"] = "non_zero_exit"
++            result["exception_msg"] = f"Exit code: {proc.returncode}"
++        else:
++            for line in stdout.split('\n'):
++                line = line.strip()
++                if line.startswith("All Anti-Patterns and Hints"):
++                    parts = line.split("::")
++                    if len(parts) >= 2:
++                        try:
++                            result["total_issues"] = int(parts[1].strip())
++                        except ValueError:
++                            pass
++                elif line.startswith(">  High Risk"):
++                    parts = line.split("::")
++                    if len(parts) >= 2:
++                        try:
++                            result["high_risk_count"] = int(parts[1].strip())
++                        except ValueError:
++                            pass
++                elif line.startswith(">  Medium Risk"):
++                    parts = line.split("::")
++                    if len(parts) >= 2:
++                        try:
++                            result["medium_risk_count"] = int(parts[1].strip())
++                        except ValueError:
++                            pass
++                elif line.startswith(">  Low Risk"):
++                    parts = line.split("::")
++                    if len(parts) >= 2:
++                        try:
++                            result["low_risk_count"] = int(parts[1].strip())
++                        except ValueError:
++                            pass
++                elif "Entity-Attribute-Value Pattern" in line:
++                    result["patterns_found"].append("Entity-Attribute-Value Pattern")
++                elif "Recursive Dependency" in line:
++                    result["patterns_found"].append("Recursive Dependency")
++                elif "Metadata Tribbles" in line:
++                    result["patterns_found"].append("Metadata Tribbles")
++                elif "Generic Primary Key" in line:
++                    result["patterns_found"].append("Generic Primary Key")
++                elif "Primary Key Does Not Exist" in line:
++                    result["patterns_found"].append("Primary Key Does Not Exist")
++                elif "Multi-Valued Attribute" in line:
++                    result["patterns_found"].append("Multi-Valued Attribute")
++                elif "SELECT *" in line:
++                    result["patterns_found"].append("SELECT *")
++                elif "Imprecise Data Type" in line:
++                    result["patterns_found"].append("Imprecise Data Type")
++                elif "Values In Definition" in line:
++                    result["patterns_found"].append("Values In Definition")
++                elif "Files Are Not SQL Data Types" in line:
++                    result["patterns_found"].append("Files Are Not SQL Data Types")
++                elif "Too Many Indexes" in line:
++                    result["patterns_found"].append("Too Many Indexes")
++                elif "Index Attribute Order" in line:
++                    result["patterns_found"].append("Index Attribute Order")
++                elif "JOIN Without Equality Check" in line:
++                    result["patterns_found"].append("JOIN Without Equality Check")
++                elif "Foreign Key Does Not Exist" in line:
++                    result["patterns_found"].append("Foreign Key Does Not Exist")
++
++    except subprocess.TimeoutExpired:
++        result["ok"] = False
++        result["status"] = "error"
++        result["exception_type"] = "timeout"
++        result["exception_msg"] = "sqlcheck timed out"
++    except FileNotFoundError:
++        result["ok"] = False
++        result["status"] = "error"
++        result["exception_type"] = "file_not_found"
++        result["exception_msg"] = "sqlcheck binary not found"
++    except Exception as e:
++        result["ok"] = False
++        result["status"] = "error"
++        result["exception_type"] = type(e).__name__
++        result["exception_msg"] = str(e)
++    finally:
++        try:
++            os.unlink(sql_file)
++        except OSError:
++            pass
++
++    return result
++
++
++def main():
++    corpus_file = "brata_corpus/corpus.jsonl"
++    if len(sys.argv) >= 2:
++        corpus_file = sys.argv[1]
++
++    if not os.path.exists(corpus_file):
++        print(json.dumps({"error": f"cannot open {corpus_file}"}))
++        sys.exit(1)
++
++    cases = []
++    with open(corpus_file, 'r') as f:
++        for line in f:
++            line = line.strip()
++            if line:
++                cases.append(json.loads(line))
++
++    for i, case in enumerate(cases):
++        case_id = f"case_{i}"
++        sql = case.get("sql", "")
++        result = run_test(case_id, sql)
++        print(json.dumps(result))
++
++    sys.exit(0)
++
++
++if __name__ == "__main__":
++    main()

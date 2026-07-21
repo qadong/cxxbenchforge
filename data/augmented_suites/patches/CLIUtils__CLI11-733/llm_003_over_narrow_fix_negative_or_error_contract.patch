@@ -1,0 +1,646 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -132,6 +132,14 @@
+   add_catch_test(${T})
+ endforeach()
+ 
++
++# BRATA harness for subcommand callback double-invoke testing
++add_executable(brata_harness brata_harness.cpp ${CLI11_headers})
++target_link_libraries(brata_harness PRIVATE CLI11 CLI11_warnings)
++target_include_directories(brata_harness PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
++set_target_properties(brata_harness PROPERTIES FOLDER "Tests")
++
++
+ # Add -Wno-deprecated-declarations to DeprecatedTest
+ set(no-deprecated-declarations $<$<CXX_COMPILER_ID:MSVC>:/wd4996>
+                                $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-deprecated-declarations>)
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,237 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA subcommand callback double-invoke test."""
++
++import json
++import os
++
++CORPUS_DIR = "/home/CLI11/brata_corpus"
++RESULTS_DIR = "/home/CLI11/brata_results"
++os.makedirs(CORPUS_DIR, exist_ok=True)
++os.makedirs(RESULTS_DIR, exist_ok=True)
++
++cases = []
++
++# Case 1: Basic config file triggers subcommand callback (the original issue)
++# callback() sets final_callback_, not parse_complete_callback_
++cases.append({
++    "case_id": "basic_config_triggers_callback",
++    "description": "Subcommand with callback() and configurable(true), triggered by config file",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": False,
++    "config_content": "[foo]\n",
++    "cmd_args": [],
++    "expected_callback_count": 1,
++    "boundary_type": "nominal"
++})
++
++# Case 2: Config file with multiple subcommands
++cases.append({
++    "case_id": "multiple_subcommands_config",
++    "description": "Two configurable subcommands in same config file",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": False,
++    "config_content": "[foo]\n[bar]\n",
++    "cmd_args": [],
++    "expected_callback_count": 1,
++    "boundary_type": "multiple_subcommands"
++})
++
++# Case 3: Subcommand with immediate_callback + configurable
++cases.append({
++    "case_id": "immediate_callback_config",
++    "description": "Subcommand with immediate_callback() and configurable(true), triggered by config file",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": True,
++    "config_content": "[foo]\n",
++    "cmd_args": [],
++    "expected_callback_count": 1,
++    "boundary_type": "immediate_callback"
++})
++
++# Case 4: Config file with options inside subcommand section
++cases.append({
++    "case_id": "config_with_options",
++    "description": "Config file with subcommand section containing options",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": False,
++    "config_content": "[foo]\nflag=1\n",
++    "cmd_args": [],
++    "expected_callback_count": 1,
++    "boundary_type": "with_options"
++})
++
++# Case 5: Non-configurable subcommand (should not trigger callback from config)
++cases.append({
++    "case_id": "non_configurable_subcommand",
++    "description": "Non-configurable subcommand should not be triggered by config file",
++    "subcommand_name": "foo",
++    "configurable": False,
++    "use_immediate_callback": False,
++    "config_content": "[foo]\n",
++    "cmd_args": [],
++    "expected_callback_count": 0,
++    "boundary_type": "non_configurable"
++})
++
++# Case 6: Empty config file (no subcommand section)
++cases.append({
++    "case_id": "empty_config",
++    "description": "Empty config file should not trigger any callbacks",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": False,
++    "config_content": "",
++    "cmd_args": [],
++    "expected_callback_count": 0,
++    "boundary_type": "empty_config"
++})
++
++# Case 7: Config file with section that doesn't match any subcommand
++cases.append({
++    "case_id": "unknown_section_config",
++    "description": "Config file with section that doesn't match any subcommand",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": False,
++    "config_content": "[unknown]\n",
++    "cmd_args": [],
++    "expected_callback_count": 0,
++    "boundary_type": "unknown_section"
++})
++
++# Case 8: Subcommand with parse_complete_callback set directly
++cases.append({
++    "case_id": "parse_complete_callback_config",
++    "description": "Subcommand with parse_complete_callback() and configurable(true), triggered by config file",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": False,
++    "use_parse_complete_callback": True,
++    "config_content": "[foo]\n",
++    "cmd_args": [],
++    "expected_callback_count": 1,
++    "boundary_type": "parse_complete_callback"
++})
++
++# Case 9: Multiple sections for same subcommand in config (TOML array syntax)
++cases.append({
++    "case_id": "duplicate_sections_config",
++    "description": "Config file with duplicate sections for same subcommand",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": False,
++    "config_content": "[[foo]]\n[[foo]]\n",
++    "cmd_args": [],
++    "expected_callback_count": 2,
++    "boundary_type": "duplicate_sections"
++})
++
++# Case 10: Subcommand with immediate_callback, duplicate sections
++cases.append({
++    "case_id": "immediate_duplicate_sections",
++    "description": "Subcommand with immediate_callback, duplicate sections in config",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": True,
++    "config_content": "[[foo]]\n[[foo]]\n",
++    "cmd_args": [],
++    "expected_callback_count": 2,
++    "boundary_type": "immediate_duplicate"
++})
++
++# Case 11: Config file with subcommand that has both config and cmdline activation
++# --config is placed before subcommand name so main app processes config first
++cases.append({
++    "case_id": "config_then_cmdline",
++    "description": "Subcommand activated by config file then command line",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": False,
++    "config_content": "[foo]\n",
++    "cmd_args": ["foo"],
++    "expected_callback_count": 2,
++    "boundary_type": "config_then_cmdline"
++})
++
++# Case 12: Subcommand with immediate_callback, config then cmdline
++cases.append({
++    "case_id": "immediate_config_then_cmdline",
++    "description": "Subcommand with immediate_callback, activated by config then cmdline",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": True,
++    "config_content": "[foo]\n",
++    "cmd_args": ["foo"],
++    "expected_callback_count": 2,
++    "boundary_type": "immediate_config_then_cmdline"
++})
++
++# Case 13: Unbalanced config (-- without ++) with parse_complete_callback
++# This targets the mutant's parsed_ > 0 guard: golden calls callback, mutant skips it
++cases.append({
++    "case_id": "unbalanced_config_parse_complete",
++    "description": "Unbalanced config (-- without ++) with parse_complete_callback - targets parsed_>0 guard",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": False,
++    "use_parse_complete_callback": True,
++    "config_content": "",
++    "cmd_args": [],
++    "expected_callback_count": 1,
++    "use_unbalanced_config": True,
++    "boundary_type": "unbalanced_config"
++})
++
++# Case 14: Unbalanced config (-- without ++) with immediate_callback
++cases.append({
++    "case_id": "unbalanced_config_immediate",
++    "description": "Unbalanced config (-- without ++) with immediate_callback - targets parsed_>0 guard",
++    "subcommand_name": "foo",
++    "configurable": True,
++    "use_immediate_callback": True,
++    "config_content": "",
++    "cmd_args": [],
++    "expected_callback_count": 1,
++    "use_unbalanced_config": True,
++    "boundary_type": "unbalanced_config_immediate"
++})
++
++# Case 15: Non-configurable subcommand with parse_complete_callback
++# This targets the remove_configurable_check mutation
++cases.append({
++    "case_id": "non_configurable_parse_complete",
++    "description": "Non-configurable subcommand with parse_complete_callback - targets remove_configurable_guard",
++    "subcommand_name": "foo",
++    "configurable": False,
++    "use_immediate_callback": False,
++    "use_parse_complete_callback": True,
++    "config_content": "[foo]\n",
++    "cmd_args": [],
++    "expected_callback_count": 0,
++    "boundary_type": "non_configurable_parse_complete"
++})
++
++# Case 16: Non-configurable subcommand with immediate_callback
++cases.append({
++    "case_id": "non_configurable_immediate",
++    "description": "Non-configurable subcommand with immediate_callback - targets remove_configurable_guard",
++    "subcommand_name": "foo",
++    "configurable": False,
++    "use_immediate_callback": True,
++    "config_content": "[foo]\n",
++    "cmd_args": [],
++    "expected_callback_count": 0,
++    "boundary_type": "non_configurable_immediate"
++})
++
++
++
++with open(os.path.join(CORPUS_DIR, "corpus.jsonl"), "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} corpus cases in {CORPUS_DIR}/corpus.jsonl")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,386 @@
++// BRATA Harness for subcommand callback double-invoke issue (#733)
++// Tests that configurable subcommand callbacks execute exactly the right number of times.
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <sys/stat.h>
++#include <cerrno>
++
++// Custom config formatter that can produce unbalanced ++/-- items
++// Used to test the parsed_ > 0 guard in the mutant
++class UnbalancedConfig : public CLI::Config {
++  public:
++    bool produce_unbalanced{false};
++    std::string subcommand_name{"foo"};
++
++    std::string to_config(const CLI::App *, bool, bool, std::string) const override {
++        return "";
++    }
++
++    std::vector<CLI::ConfigItem> from_config(std::istream &) const override {
++        std::vector<CLI::ConfigItem> items;
++        if(produce_unbalanced) {
++            // Produce a -- item without a preceding ++ item
++            // This simulates a malformed config that triggers section close
++            // without section open, so parsed_ is 0 at the -- check
++            CLI::ConfigItem item;
++            item.parents = {subcommand_name};
++            item.name = "--";
++            items.push_back(item);
++        } else {
++            // Normal balanced output
++            CLI::ConfigItem open_item;
++            open_item.parents = {subcommand_name};
++            open_item.name = "++";
++            items.push_back(open_item);
++
++            CLI::ConfigItem close_item;
++            close_item.parents = {subcommand_name};
++            close_item.name = "--";
++            items.push_back(close_item);
++        }
++        return items;
++    }
++};
++
++
++
++
++// Simple JSON string escape
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++        case '"': out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\n': out += "\\n"; break;
++        case '\r': out += "\\r"; break;
++        case '\t': out += "\\t"; break;
++        default: out += c;
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    int callback_count;
++    int expected_count;
++    std::string error_msg;
++};
++
++static std::string result_to_json(const CaseResult &r) {
++    std::ostringstream os;
++    os << "{"
++       << "\"case_id\":\"" << json_escape(r.case_id) << "\","
++       << "\"ok\":" << (r.ok ? "true" : "false") << ","
++       << "\"exit_code\":" << r.exit_code << ","
++       << "\"status\":\"" << json_escape(r.status) << "\","
++       << "\"callback_count\":" << r.callback_count << ","
++       << "\"expected_count\":" << r.expected_count << ","
++       << "\"error_msg\":\"" << json_escape(r.error_msg) << "\""
++       << "}";
++    return os.str();
++}
++
++struct TestCase {
++    std::string case_id;
++    std::string subcommand_name;
++    bool configurable;
++    bool use_immediate_callback;
++    bool use_parse_complete_callback;
++    std::string config_content;
++    std::vector<std::string> cmd_args;
++    int expected_callback_count;
++    bool use_unbalanced_config;  // use custom config formatter with unbalanced ++/--
++};
++
++static TestCase parse_case(const std::string &line) {
++    // Minimal JSON parser for our corpus format
++    TestCase tc;
++    tc.configurable = true;
++    tc.use_immediate_callback = false;
++    tc.use_parse_complete_callback = false;
++    tc.expected_callback_count = 0;
++    tc.use_unbalanced_config = false;
++
++    auto find_str = [&](const std::string &key) -> std::string {
++        auto pos = line.find("\"" + key + "\"");
++        if(pos == std::string::npos) return "";
++        auto colon = line.find(':', pos);
++        if(colon == std::string::npos) return "";
++        auto start = line.find('"', colon + 1);
++        if(start == std::string::npos) return "";
++        auto end = start + 1;
++        while(end < line.size()) {
++            if(line[end] == '\\') { end += 2; continue; }
++            if(line[end] == '"') break;
++            ++end;
++        }
++        std::string val = line.substr(start + 1, end - start - 1);
++        // Unescape
++        std::string out;
++        for(size_t i = 0; i < val.size(); ++i) {
++            if(val[i] == '\\' && i + 1 < val.size()) {
++                if(val[i+1] == 'n') out += '\n';
++                else if(val[i+1] == 't') out += '\t';
++                else if(val[i+1] == 'r') out += '\r';
++                else if(val[i+1] == '"') out += '"';
++                else if(val[i+1] == '\\') out += '\\';
++                else { out += val[i]; out += val[i+1]; }
++                ++i;
++            } else {
++                out += val[i];
++            }
++        }
++        return out;
++    };
++
++    auto find_bool = [&](const std::string &key, bool def) -> bool {
++        auto pos = line.find("\"" + key + "\"");
++        if(pos == std::string::npos) return def;
++        auto colon = line.find(':', pos);
++        if(colon == std::string::npos) return def;
++        auto val_start = line.find_first_not_of(" \t", colon + 1);
++        if(val_start == std::string::npos) return def;
++        if(line.substr(val_start, 4) == "true") return true;
++        if(line.substr(val_start, 5) == "false") return false;
++        return def;
++    };
++
++    auto find_int = [&](const std::string &key, int def) -> int {
++        auto pos = line.find("\"" + key + "\"");
++        if(pos == std::string::npos) return def;
++        auto colon = line.find(':', pos);
++        if(colon == std::string::npos) return def;
++        auto val_start = line.find_first_not_of(" \t", colon + 1);
++        if(val_start == std::string::npos) return def;
++        auto val_end = val_start;
++        while(val_end < line.size() && (isdigit(line[val_end]) || line[val_end] == '-')) ++val_end;
++        if(val_end == val_start) return def;
++        return std::stoi(line.substr(val_start, val_end - val_start));
++    };
++
++    auto find_str_arr = [&](const std::string &key) -> std::vector<std::string> {
++        std::vector<std::string> result;
++        auto pos = line.find("\"" + key + "\"");
++        if(pos == std::string::npos) return result;
++        auto colon = line.find(':', pos);
++        if(colon == std::string::npos) return result;
++        auto arr_start = line.find('[', colon);
++        if(arr_start == std::string::npos) return result;
++        auto arr_end = line.find(']', arr_start);
++        if(arr_end == std::string::npos) return result;
++        std::string arr_content = line.substr(arr_start + 1, arr_end - arr_start - 1);
++        // Parse simple string array
++        size_t i = 0;
++        while(i < arr_content.size()) {
++            auto q = arr_content.find('"', i);
++            if(q == std::string::npos) break;
++            auto q2 = q + 1;
++            while(q2 < arr_content.size() && arr_content[q2] != '"') {
++                if(arr_content[q2] == '\\') ++q2;
++                ++q2;
++            }
++            if(q2 >= arr_content.size()) break;
++            result.push_back(arr_content.substr(q + 1, q2 - q - 1));
++            i = q2 + 1;
++        }
++        return result;
++    };
++
++    tc.case_id = find_str("case_id");
++    tc.subcommand_name = find_str("subcommand_name");
++    tc.configurable = find_bool("configurable", true);
++    tc.use_immediate_callback = find_bool("use_immediate_callback", false);
++    tc.use_parse_complete_callback = find_bool("use_parse_complete_callback", false);
++    tc.config_content = find_str("config_content");
++    tc.cmd_args = find_str_arr("cmd_args");
++    tc.expected_callback_count = find_int("expected_callback_count", 0);
++    tc.use_unbalanced_config = find_bool("use_unbalanced_config", false);
++
++    return tc;
++}
++
++int main(int argc, char **argv) {
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++    std::string config_file = "brata_test_config.tmp";
++
++    // Ensure output directory exists
++    {
++        std::string res_dir = results_path;
++        auto pos = res_dir.rfind('/');
++        if(pos != std::string::npos) {
++            res_dir = res_dir.substr(0, pos);
++            mkdir(res_dir.c_str(), 0755);
++        }
++    }
++    {
++        std::string corp_dir = corpus_path;
++        auto pos = corp_dir.rfind('/');
++        if(pos != std::string::npos) {
++            corp_dir = corp_dir.substr(0, pos);
++            mkdir(corp_dir.c_str(), 0755);
++        }
++    }
++
++
++    if(argc > 1) corpus_path = argv[1];
++    if(argc > 2) results_path = argv[2];
++    if(argc > 3) config_file = argv[3];
++
++    std::ifstream corpus(corpus_path);
++    if(!corpus.is_open()) {
++        std::cerr << "ERROR: Cannot open corpus: " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::ofstream results(results_path);
++    if(!results.is_open()) {
++        std::cerr << "ERROR: Cannot open results: " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_num = 0;
++    while(std::getline(corpus, line)) {
++        if(line.empty()) continue;
++        ++case_num;
++
++        TestCase tc = parse_case(line);
++        CaseResult cr;
++        cr.case_id = tc.case_id.empty() ? ("case_" + std::to_string(case_num)) : tc.case_id;
++        cr.callback_count = 0;
++        cr.expected_count = tc.expected_callback_count;
++        cr.exit_code = 0;
++        cr.error_msg = "";
++
++        try {
++            // Write config file
++            {
++                std::ofstream cfg(config_file);
++                if(!cfg.is_open()) {
++                    throw std::runtime_error("Cannot write config file: " + config_file);
++                }
++                cfg << tc.config_content;
++            }
++
++            // Set up the app
++            CLI::App app{"BRATA test app"};
++
++            // Use custom config formatter for unbalanced config tests
++            auto custom_formatter = std::make_shared<UnbalancedConfig>();
++            custom_formatter->subcommand_name = tc.subcommand_name;
++            if(tc.use_unbalanced_config) {
++                custom_formatter->produce_unbalanced = true;
++                // Set custom formatter on app
++                app.config_formatter(custom_formatter);
++                // Still need to set a config file path so the config system is activated
++                app.set_config("--config", config_file);
++                // Write a dummy config file (won't be parsed by custom formatter)
++                {
++                    std::ofstream cfg(config_file);
++                    if(!cfg.is_open()) {
++                        throw std::runtime_error("Cannot write config file: " + config_file);
++                    }
++                    cfg << "# dummy\n";
++                }
++            } else {
++                app.set_config("--config", config_file);
++                // Write config file
++                {
++                    std::ofstream cfg(config_file);
++                    if(!cfg.is_open()) {
++                        throw std::runtime_error("Cannot write config file: " + config_file);
++                    }
++                    cfg << tc.config_content;
++                }
++            }
++
++            auto *sub = app.add_subcommand(tc.subcommand_name);
++            if(tc.configurable) {
++                sub->configurable(true);
++            }
++            if(tc.use_immediate_callback) {
++                sub->immediate_callback();
++            }
++
++            int count = 0;
++            if(tc.use_parse_complete_callback) {
++                sub->parse_complete_callback([&count]() { ++count; });
++            } else {
++                sub->callback([&count]() { ++count; });
++            }
++
++            // Build argv
++            // Build argv: put --config before subcommand args so config is processed by main app
++            std::vector<const char *> cargv;
++            std::string prog = "brata_test";
++            cargv.push_back(prog.c_str());
++            // Add --config first so it's parsed by the main app before any subcommand
++            cargv.push_back("--config");
++            cargv.push_back(config_file.c_str());
++            // Then add subcommand args
++            for(const auto &a : tc.cmd_args) {
++                cargv.push_back(a.c_str());
++            }
++            cargv.push_back(nullptr);
++
++            int argc_val = static_cast<int>(cargv.size()) - 1;
++            app.parse(argc_val, const_cast<const char **>(cargv.data()));
++
++            cr.callback_count = count;
++
++            if(count == tc.expected_callback_count) {
++                cr.ok = true;
++                cr.status = "pass";
++            } else {
++                cr.ok = false;
++                cr.status = "fail";
++                cr.error_msg = "Expected callback count " + std::to_string(tc.expected_callback_count)
++                    + " but got " + std::to_string(count);
++            }
++
++        } catch(const CLI::ParseError &e) {
++            cr.exit_code = 1;
++            cr.status = "error";
++            cr.error_msg = std::string("CLI::ParseError: ") + e.what();
++            // For cases where we expect no callback (e.g., unknown section with strict config),
++            // a ParseError might be expected
++            if(tc.expected_callback_count == 0 && cr.callback_count == 0) {
++                cr.ok = true;
++                cr.status = "pass";
++            } else {
++                cr.ok = false;
++            }
++        } catch(const std::exception &e) {
++            cr.exit_code = 1;
++            cr.ok = false;
++            cr.status = "error";
++            cr.error_msg = std::string("Exception: ") + e.what();
++        } catch(...) {
++            cr.exit_code = 1;
++            cr.ok = false;
++            cr.status = "error";
++            cr.error_msg = "Unknown exception";
++        }
++
++        results << result_to_json(cr) << "\n";
++
++        // Clean up config file
++        std::remove(config_file.c_str());
++    }
++
++    results.close();
++    std::cout << "Processed " << case_num << " cases, results written to " << results_path << std::endl;
++    return 0;
++}

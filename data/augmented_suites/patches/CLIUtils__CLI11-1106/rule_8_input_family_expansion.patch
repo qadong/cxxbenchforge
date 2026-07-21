@@ -1,0 +1,662 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -372,3 +372,9 @@
+     set_property(TEST package-config-tests PROPERTY LABELS Packaging)
+   endif()
+ endif()
++
++# BRATA harness for configurable subcommand help priority testing
++add_executable(brata_harness brata_harness.cpp)
++target_include_directories(brata_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++target_link_libraries(brata_harness PRIVATE CLI11)
++
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,319 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for configurable subcommand help priority testing.
++
++Generation mode: seed_mutation with boundary expansion.
++
++The issue: When a configurable subcommand is parsed from a config file,
++it gets added to parsed_subcommands_, which causes _process_help_flags
++to show subcommand-specific help instead of main app help when --help
++is requested.
++
++We generate cases that combine:
++  - Command line args (with/without --help)
++  - Config file contents (with/without configurable subcommand sections)
++  - Various boundary conditions
++
++Each case is a JSON object with:
++  - case_id: unique identifier
++  - args: list of command line arguments
++  - config_content: TOML config file content
++  - expected_exception: what exception type is expected (CallForHelp, CallForAllHelp, or none)
++  - expected_help_contains: string that should appear in help output
++"""
++
++import json
++import os
++
++def make_case(case_id, args, config_content, expected_exception, description):
++    return {
++        "case_id": case_id,
++        "args": args,
++        "config_content": config_content,
++        "expected_exception": expected_exception,
++        "description": description
++    }
++
++cases = []
++
++# ============================================================
++# Core test: --help with config file containing configurable subcommand
++# ============================================================
++
++# Case 0: --help with config file containing a configurable subcommand
++# This is the primary bug scenario
++cases.append(make_case(
++    "case_0",
++    ["--help"],
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    "CallForHelp",
++    "Main app --help should throw CallForHelp even when config file has configurable subcommand"
++))
++
++# Case 1: --help with config file containing multiple configurable subcommands
++cases.append(make_case(
++    "case_1",
++    ["--help"],
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n[database]\nhost = \"localhost\"\n",
++    "CallForHelp",
++    "Main app --help should throw CallForHelp with multiple configurable subcommands in config"
++))
++
++# Case 2: --help with config file containing both configurable and non-configurable subcommands
++cases.append(make_case(
++    "case_2",
++    ["--help"],
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    "CallForHelp",
++    "Main app --help should throw CallForHelp with mixed subcommand types in config"
++))
++
++# Case 3: --help with no config file (baseline - should always work)
++cases.append(make_case(
++    "case_3",
++    ["--help"],
++    "",
++    "CallForHelp",
++    "Baseline: --help without config file should throw CallForHelp"
++))
++
++# Case 4: --help-all with config file containing configurable subcommand
++cases.append(make_case(
++    "case_4",
++    ["--help-all"],
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    "CallForAllHelp",
++    "--help-all should throw CallForAllHelp even with configurable subcommand in config"
++))
++
++# Case 5: No --help, just config file (should parse successfully, no exception)
++cases.append(make_case(
++    "case_5",
++    [],
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    "none",
++    "No --help flag, config file with configurable subcommand should parse without exception"
++))
++
++# Case 6: --help with config file that has a configurable subcommand with options
++cases.append(make_case(
++    "case_6",
++    ["--help"],
++    "[sub1]\noption1 = \"value1\"\noption2 = \"value2\"\n",
++    "CallForHelp",
++    "--help with configurable subcommand having multiple options should throw CallForHelp"
++))
++
++# Case 7: --help with config file that has deeply nested configurable subcommand
++cases.append(make_case(
++    "case_7",
++    ["--help"],
++    "[sub1]\n[sub1.nested]\nkey = \"val\"\n",
++    "CallForHelp",
++    "--help with nested configurable subcommand should throw CallForHelp"
++))
++
++# Case 8: --help with config file that has an invalid/malformed section
++cases.append(make_case(
++    "case_8",
++    ["--help"],
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\nbroken_line\n",
++    "CallForHelp",
++    "--help should take priority even with malformed config file entries"
++))
++
++# Case 9: --help with config file that has a configurable subcommand with numeric values
++cases.append(make_case(
++    "case_9",
++    ["--help"],
++    "[numbers]\nport = 8080\ntimeout = 30\n",
++    "CallForHelp",
++    "--help with configurable subcommand having numeric values should throw CallForHelp"
++))
++
++# Case 10: --help with config file that has a configurable subcommand with boolean values
++cases.append(make_case(
++    "case_10",
++    ["--help"],
++    "[flags]\nenabled = true\ndebug = false\n",
++    "CallForHelp",
++    "--help with configurable subcommand having boolean values should throw CallForHelp"
++))
++
++# Case 11: --help with config file that has a configurable subcommand with array values
++cases.append(make_case(
++    "case_11",
++    ["--help"],
++    "[lists]\nitems = [\"a\", \"b\", \"c\"]\n",
++    "CallForHelp",
++    "--help with configurable subcommand having array values should throw CallForHelp"
++))
++
++# Case 12: --help with config file that has empty configurable subcommand section
++cases.append(make_case(
++    "case_12",
++    ["--help"],
++    "[empty]\n",
++    "CallForHelp",
++    "--help with empty configurable subcommand section should throw CallForHelp"
++))
++
++# Case 13: --help with config file that has a configurable subcommand with special characters in values
++cases.append(make_case(
++    "case_13",
++    ["--help"],
++    "[special]\npath = \"/usr/local/bin\"\nname = \"hello world\"\n",
++    "CallForHelp",
++    "--help with configurable subcommand having special chars should throw CallForHelp"
++))
++
++# Case 14: --help with config file that has a configurable subcommand with quoted strings
++cases.append(make_case(
++    "case_14",
++    ["--help"],
++    "[quoted]\nmessage = \"hello \\\"world\\\"\"\n",
++    "CallForHelp",
++    "--help with configurable subcommand having quoted strings should throw CallForHelp"
++))
++
++# Case 15: --help with config file that has a configurable subcommand with multi-line values
++cases.append(make_case(
++    "case_15",
++    ["--help"],
++    "[multiline]\ndescription = \"\"\"\nline1\nline2\n\"\"\"\n",
++    "CallForHelp",
++    "--help with configurable subcommand having multi-line values should throw CallForHelp"
++))
++
++# Case 16: --help with config file that has a configurable subcommand with table array
++cases.append(make_case(
++    "case_16",
++    ["--help"],
++    "[[items]]\nname = \"item1\"\n[[items]]\nname = \"item2\"\n",
++    "CallForHelp",
++    "--help with configurable subcommand having table arrays should throw CallForHelp"
++))
++
++# Case 17: --help with config file that has a configurable subcommand with dotted keys
++cases.append(make_case(
++    "case_17",
++    ["--help"],
++    "[dotted]\n\"sub.key\" = \"value\"\n",
++    "CallForHelp",
++    "--help with configurable subcommand having dotted keys should throw CallForHelp"
++))
++
++# Case 18: --help with config file that has a configurable subcommand with inline table
++cases.append(make_case(
++    "case_18",
++    ["--help"],
++    "[inline]\npoint = {x = 1, y = 2}\n",
++    "CallForHelp",
++    "--help with configurable subcommand having inline tables should throw CallForHelp"
++))
++
++# Case 19: --help with config file that has a configurable subcommand with date/time values
++cases.append(make_case(
++    "case_19",
++    ["--help"],
++    "[dates]\ncreated = 1979-05-27T07:32:00Z\n",
++    "CallForHelp",
++    "--help with configurable subcommand having date/time values should throw CallForHelp"
++))
++
++# Case 20: --help with config file that has a configurable subcommand with very long values
++cases.append(make_case(
++    "case_20",
++    ["--help"],
++    "[long]\ndata = \"" + "x" * 1000 + "\"\n",
++    "CallForHelp",
++    "--help with configurable subcommand having very long values should throw CallForHelp"
++))
++
++# Case 21: --help with config file that has a configurable subcommand with unicode values
++cases.append(make_case(
++    "case_21",
++    ["--help"],
++    "[unicode]\nname = \"café\"\n",
++    "CallForHelp",
++    "--help with configurable subcommand having unicode values should throw CallForHelp"
++))
++
++# Case 22: --help with config file that has a configurable subcommand with negative numbers
++cases.append(make_case(
++    "case_22",
++    ["--help"],
++    "[negative]\ntemp = -273.15\n",
++    "CallForHelp",
++    "--help with configurable subcommand having negative numbers should throw CallForHelp"
++))
++
++# Case 23: --help with config file that has a configurable subcommand with scientific notation
++cases.append(make_case(
++    "case_23",
++    ["--help"],
++    "[sci]\nvalue = 1.5e10\n",
++    "CallForHelp",
++    "--help with configurable subcommand having scientific notation should throw CallForHelp"
++))
++
++# Case 24: --help with config file that has a configurable subcommand with hex numbers
++cases.append(make_case(
++    "case_24",
++    ["--help"],
++    "[hex]\nvalue = 0xDEADBEEF\n",
++    "CallForHelp",
++    "--help with configurable subcommand having hex numbers should throw CallForHelp"
++))
++
++# Case 25: --help with config file that has a configurable subcommand with octal numbers
++cases.append(make_case(
++    "case_25",
++    ["--help"],
++    "[octal]\nvalue = 0o755\n",
++    "CallForHelp",
++    "--help with configurable subcommand having octal numbers should throw CallForHelp"
++))
++
++# Case 26: --help with config file that has a configurable subcommand with binary numbers
++cases.append(make_case(
++    "case_26",
++    ["--help"],
++    "[binary]\nvalue = 0b11010110\n",
++    "CallForHelp",
++    "--help with configurable subcommand having binary numbers should throw CallForHelp"
++))
++
++# Case 27: --help with config file that has a configurable subcommand with float values
++cases.append(make_case(
++    "case_27",
++    ["--help"],
++    "[float]\npi = 3.14159\n",
++    "CallForHelp",
++    "--help with configurable subcommand having float values should throw CallForHelp"
++))
++
++# Case 28: --help with config file that has a configurable subcommand with infinity
++cases.append(make_case(
++    "case_28",
++    ["--help"],
++    "[inf]\nvalue = inf\n",
++    "CallForHelp",
++    "--help with configurable subcommand having infinity should throw CallForHelp"
++))
++
++# Case 29: --help with config file that has a configurable subcommand with NaN
++cases.append(make_case(
++    "case_29",
++    ["--help"],
++    "[nan]\nvalue = nan\n",
++    "CallForHelp",
++    "--help with configurable subcommand having NaN should throw CallForHelp"
++))
++
++# Write corpus
++os.makedirs("brata_corpus", exist_ok=True)
++with open("brata_corpus/corpus.jsonl", "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} corpus cases")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,325 @@
++// BRATA Harness for configurable subcommand help priority
++//
++// Tests that --help on the command line takes priority over config file
++// parsing of configurable subcommands. When --help is present, the main
++// app should throw CLI::CallForHelp (or CLI::CallForAllHelp for --help-all)
++// regardless of config file contents.
++//
++// This harness reads corpus.jsonl, runs each case, and writes case_results.jsonl.
++
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    std::string help_output;
++};
++
++std::string result_to_json(const CaseResult &r) {
++    std::string json = "{";
++    json += "\"case_id\":\"" + json_escape(r.case_id) + "\",";
++    json += std::string("\"ok\":") + (r.ok ? "true" : "false") + ",";
++
++
++    json += "\"status\":\"" + json_escape(r.status) + "\"";
++    if (!r.exception_type.empty()) {
++        json += ",\"exception_type\":\"" + json_escape(r.exception_type) + "\"";
++    }
++    if (!r.exception_msg.empty()) {
++        json += ",\"exception_msg\":\"" + json_escape(r.exception_msg) + "\"";
++    }
++    if (!r.help_output.empty()) {
++        json += ",\"help_output\":\"" + json_escape(r.help_output) + "\"";
++    }
++    json += "}";
++    return json;
++}
++
++// Parse a simple JSON string value from a key. Very basic parser for our corpus format.
++std::string extract_json_string(const std::string &json, const std::string &key) {
++    auto pos = json.find("\"" + key + "\"");
++    if (pos == std::string::npos) return "";
++    pos = json.find(':', pos);
++    if (pos == std::string::npos) return "";
++    pos = json.find_first_not_of(" \t\r\n", pos + 1);
++    if (pos == std::string::npos) return "";
++    if (json[pos] == '"') {
++        // quoted string
++        std::string val;
++        ++pos;
++        while (pos < json.size() && json[pos] != '"') {
++            if (json[pos] == '\\') {
++                ++pos;
++                if (pos < json.size()) {
++                    if (json[pos] == '"') val += '"';
++                    else if (json[pos] == '\\') val += '\\';
++                    else if (json[pos] == 'n') val += '\n';
++                    else if (json[pos] == 't') val += '\t';
++                    else if (json[pos] == 'r') val += '\r';
++                    else { val += '\\'; val += json[pos]; }
++                }
++            } else {
++                val += json[pos];
++            }
++            ++pos;
++        }
++        return val;
++    }
++    // unquoted value (like "none")
++    auto end = json.find_first_of(",}\n", pos);
++    if (end == std::string::npos) end = json.size();
++    return json.substr(pos, end - pos);
++}
++
++// Extract a JSON array of strings
++std::vector<std::string> extract_json_array(const std::string &json, const std::string &key) {
++    std::vector<std::string> result;
++    auto pos = json.find("\"" + key + "\"");
++    if (pos == std::string::npos) return result;
++    pos = json.find('[', pos);
++    if (pos == std::string::npos) return result;
++    ++pos;
++    while (pos < json.size() && json[pos] != ']') {
++        // skip whitespace and commas
++        while (pos < json.size() && (json[pos] == ' ' || json[pos] == ',' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t'))
++            ++pos;
++        if (pos >= json.size() || json[pos] == ']') break;
++        if (json[pos] == '"') {
++            ++pos;
++            std::string val;
++            while (pos < json.size() && json[pos] != '"') {
++                if (json[pos] == '\\') {
++                    ++pos;
++                    if (pos < json.size()) {
++                        if (json[pos] == '"') val += '"';
++                        else if (json[pos] == '\\') val += '\\';
++                        else if (json[pos] == 'n') val += '\n';
++                        else { val += '\\'; val += json[pos]; }
++                    }
++                } else {
++                    val += json[pos];
++                }
++                ++pos;
++            }
++            result.push_back(val);
++            ++pos;
++        } else {
++            // unquoted string
++            auto end = json.find_first_of(",]", pos);
++            if (end == std::string::npos) end = json.size();
++            result.push_back(json.substr(pos, end - pos));
++            pos = end;
++        }
++    }
++    return result;
++}
++
++int main() {
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results("brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_num = 0;
++    while (std::getline(corpus, line)) {
++        if (line.empty()) continue;
++
++        CaseResult cr;
++        cr.case_id = extract_json_string(line, "case_id");
++        if (cr.case_id.empty()) {
++            cr.case_id = "case_" + std::to_string(case_num);
++        }
++
++        std::vector<std::string> args = extract_json_array(line, "args");
++        std::string config_content = extract_json_string(line, "config_content");
++        std::string expected_exception = extract_json_string(line, "expected_exception");
++
++        // Build the app
++        CLI::App app{"TestApp"};
++
++        // Add a configurable subcommand
++        CLI::App *sub = app.add_subcommand("security", "Security properties");
++        sub->configurable();
++        sub->add_option("--ssl-certification-location", "ssl certification location");
++
++        // Add another configurable subcommand for some cases
++        CLI::App *sub2 = app.add_subcommand("database", "Database config");
++        sub2->configurable();
++        sub2->add_option("--host", "database host");
++
++        // Add a non-configurable subcommand
++        CLI::App *sub3 = app.add_subcommand("other", "Other commands");
++        
++        // Write config file if content is non-empty
++
++        std::string config_path = "/home/CLI11/brata_test_config.toml";
++        bool config_written = false;
++        if (!config_content.empty()) {
++            std::ofstream cfg(config_path);
++            if (cfg.is_open()) {
++                cfg << config_content;
++                cfg.close();
++                config_written = true;
++            }
++            // Add config file to args - use absolute path
++            args.insert(args.begin(), "--config");
++            args.insert(args.begin() + 1, config_path);
++        }
++
++        // Build argv
++        int argc = static_cast<int>(args.size()) + 1;
++        std::vector<const char *> argv;
++        argv.push_back("testapp");
++        for (const auto &a : args) {
++            argv.push_back(a.c_str());
++        }
++
++        // Run parse
++        try {
++            app.parse(argc, argv.data());
++            // No exception thrown
++            cr.exit_code = 0;
++            cr.status = "pass";
++            cr.ok = true;
++
++            // Check if expected exception was "none"
++            if (expected_exception != "none") {
++                cr.ok = false;
++                cr.status = "fail";
++                cr.exception_type = "none";
++                cr.exception_msg = "Expected " + expected_exception + " but no exception was thrown";
++            }
++            
++            // Record debug info
++            std::string debug_info;
++            const auto *hp = app.get_help_ptr();
++            if (hp != nullptr) {
++                debug_info += "help_count:" + std::to_string(hp->count());
++            }
++            auto *config_opt = app.get_config_ptr();
++            if (config_opt != nullptr) {
++                debug_info += "|config_count:" + std::to_string(config_opt->count());
++                auto config_files = config_opt->as<std::vector<std::string>>();
++                if (!config_files.empty()) {
++                    debug_info += "|config_file:" + config_files[0];
++                }
++            }
++            cr.help_output = debug_info;
++        } catch (const CLI::CallForHelp &e) {
++            cr.exit_code = e.get_exit_code();
++            cr.exception_type = "CallForHelp";
++            cr.exception_msg = e.what();
++            std::string debug_info = "help_thrown";
++            const auto *hp = app.get_help_ptr();
++            if (hp != nullptr) {
++                debug_info += "|help_count:" + std::to_string(hp->count());
++            }
++            cr.help_output = debug_info;
++
++            if (expected_exception == "CallForHelp") {
++                cr.ok = true;
++                cr.status = "pass";
++            } else {
++                cr.ok = false;
++                cr.status = "fail";
++            }
++        } catch (const CLI::CallForAllHelp &e) {
++            cr.exit_code = e.get_exit_code();
++            cr.exception_type = "CallForAllHelp";
++            cr.exception_msg = e.what();
++            std::string debug_info = "all_help_thrown";
++            const auto *hp = app.get_help_ptr();
++            if (hp != nullptr) {
++                debug_info += "|help_count:" + std::to_string(hp->count());
++            }
++            cr.help_output = debug_info;
++
++            if (expected_exception == "CallForAllHelp") {
++                cr.ok = true;
++                cr.status = "pass";
++            } else {
++                cr.ok = false;
++                cr.status = "fail";
++            }
++        } catch (const CLI::ParseError &e) {
++            cr.exit_code = e.get_exit_code();
++            cr.exception_type = e.get_name();
++            cr.exception_msg = e.what();
++            cr.ok = false;
++            cr.status = "error";
++        } catch (const std::exception &e) {
++            cr.exit_code = 1;
++            cr.exception_type = "std::exception";
++            cr.exception_msg = e.what();
++            cr.ok = false;
++            cr.status = "error";
++        }
++        
++        // Add config_written flag to output
++        cr.help_output = (config_written ? "config_written:true|" : "config_written:false|") + cr.help_output;
++
++
++        results << result_to_json(cr) << "\n";
++        ++case_num;
++    }
++
++    corpus.close();
++    results.close();
++
++    // Clean up config file
++    std::remove("/home/CLI11/brata_test_config.toml");
++
++
++    corpus.close();
++    results.close();
++
++    // Clean up config file
++    std::remove("brata_test_config.toml");
++
++    std::cout << "Processed " << case_num << " cases" << std::endl;
++    return 0;
++}

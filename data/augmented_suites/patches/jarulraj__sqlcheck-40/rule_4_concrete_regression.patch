@@ -1,0 +1,326 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,154 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing GetTableName().
++
++Each case contains a SQL CREATE TABLE statement and the expected table name.
++The generator covers boundary families around whitespace between table name and '('.
++All SQL statements use lowercase since GetTableName() searches for "create table".
++"""
++import json
++import os
++
++CORPUS_DIR = "/home/sqlcheck/brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++def make_case(case_id, sql_statement, expected_table_name, boundary_family):
++    return {
++        "case_id": case_id,
++        "sql_statement": sql_statement,
++        "expected_table_name": expected_table_name,
++        "boundary_family": boundary_family
++    }
++
++cases = []
++
++# --- Boundary Family 1: No whitespace between table name and '(' (the original crash case)
++cases.append(make_case(
++    "no_space_single_col", "create table t0(c0 int);", "t0",
++    "no_whitespace_before_paren"
++))
++cases.append(make_case(
++    "no_space_multi_col", "create table t0(c0 int, c1 varchar(10));", "t0",
++    "no_whitespace_before_paren"
++))
++cases.append(make_case(
++    "no_space_single_char_name", "create table t(c0 int);", "t",
++    "no_whitespace_before_paren"
++))
++cases.append(make_case(
++    "no_space_long_name", "create table long_table_name(col1 int);", "long_table_name",
++    "no_whitespace_before_paren"
++))
++cases.append(make_case(
++    "no_space_underscore_name", "create table my_table(col1 int);", "my_table",
++    "no_whitespace_before_paren"
++))
++cases.append(make_case(
++    "no_space_numeric_name", "create table t123(c0 int);", "t123",
++    "no_whitespace_before_paren"
++))
++
++# --- Boundary Family 2: Single space between table name and '(' (normal case)
++cases.append(make_case(
++    "space_single_col", "create table t0 (c0 int);", "t0",
++    "single_space_before_paren"
++))
++cases.append(make_case(
++    "space_multi_col", "create table t0 (c0 int, c1 varchar(10));", "t0",
++    "single_space_before_paren"
++))
++cases.append(make_case(
++    "space_single_char_name", "create table t (c0 int);", "t",
++    "single_space_before_paren"
++))
++
++# --- Boundary Family 3: Multiple spaces between table name and '('
++cases.append(make_case(
++    "multi_space_two", "create table t0  (c0 int);", "t0",
++    "multiple_spaces_before_paren"
++))
++cases.append(make_case(
++    "multi_space_three", "create table t0   (c0 int);", "t0",
++    "multiple_spaces_before_paren"
++))
++# Tab is not handled by the space-only regex, so tab remains in result
++cases.append(make_case(
++    "multi_space_tab", "create table t0\t(c0 int);", "t0\t",
++    "multiple_spaces_before_paren"
++))
++
++# --- Boundary Family 4: Multiple spaces between TABLE keyword and table name
++cases.append(make_case(
++    "multi_space_after_table", "create table  t0 (c0 int);", "t0",
++    "multiple_spaces_after_TABLE"
++))
++cases.append(make_case(
++    "multi_space_after_table_three", "create table   t0 (c0 int);", "t0",
++    "multiple_spaces_after_TABLE"
++))
++
++# --- Boundary Family 5: Leading spaces before CREATE TABLE
++cases.append(make_case(
++    "leading_spaces_two", "  create table t0 (c0 int);", "t0",
++    "leading_spaces"
++))
++cases.append(make_case(
++    "leading_spaces_four", "    create table t0(c0 int);", "t0",
++    "leading_spaces"
++))
++
++# --- Boundary Family 6: Trailing spaces after statement
++cases.append(make_case(
++    "trailing_spaces", "create table t0 (c0 int);   ", "t0",
++    "trailing_spaces"
++))
++
++# --- Boundary Family 7: Mixed whitespace patterns
++cases.append(make_case(
++    "mixed_leading_and_no_space", "  create table t0(c0 int);", "t0",
++    "mixed_leading_and_no_space"
++))
++cases.append(make_case(
++    "mixed_multi_after_table_no_space", "create table   t0(c0 int);", "t0",
++    "mixed_multi_after_table_no_space"
++))
++
++# --- Boundary Family 8: Non-CREATE statements (should return empty)
++cases.append(make_case(
++    "select_statement", "select * from t0;", "",
++    "non_create_statement"
++))
++cases.append(make_case(
++    "alter_table", "alter table t0 add column c1 int;", "",
++    "non_create_statement"
++))
++
++# --- Boundary Family 9: Malformed / edge cases
++cases.append(make_case(
++    "missing_table_name", "create table ;", ";",
++    "malformed"
++))
++cases.append(make_case(
++    "missing_table_name_with_paren", "create table (c0 int);", "",
++    "malformed"
++))
++cases.append(make_case(
++    "empty_input", "", "",
++    "malformed"
++))
++
++# --- Boundary Family 10: Case sensitivity
++cases.append(make_case(
++    "uppercase_create", "CREATE TABLE t0(c0 INT);", "",
++    "case_sensitivity"
++))
++cases.append(make_case(
++    "mixed_case_create", "Create Table t0 (c0 INT);", "",
++    "case_sensitivity"
++))
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++with open(CORPUS_FILE, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} cases in {CORPUS_FILE}")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,166 @@
++// BRATA Harness for GetTableName semantic differential evaluation
++// Reads corpus.jsonl, calls GetTableName on each SQL statement,
++// and writes case_results.jsonl with the extracted table name.
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <cstdlib>
++#include <regex>
++
++#include "list.h"
++
++// GetTableName is defined in list.cpp but not declared in list.h (base version).
++// Declare it here since it's a public utility function in the sqlcheck namespace.
++namespace sqlcheck {
++std::string GetTableName(const std::string& sql_statement);
++}
++
++// Simple JSON string escape helper
++static std::string json_escape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++int main() {
++    // Use absolute paths as specified in the corpus protocol
++    std::ifstream corpus("/home/sqlcheck/brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: Could not open /home/sqlcheck/brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    // Ensure results directory exists
++    system("mkdir -p /home/sqlcheck/brata_results");
++
++    std::ofstream results("/home/sqlcheck/brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        std::cerr << "ERROR: Could not open /home/sqlcheck/brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_index = 0;
++    int total_cases = 0;
++    int passed = 0;
++    int failed = 0;
++
++    while (std::getline(corpus, line)) {
++        if (line.empty()) continue;
++
++        // Parse the JSON line manually (simple parser for known structure)
++        // Extract case_id, sql_statement, expected_table_name
++        std::string case_id, sql_statement, expected_table_name;
++
++        // Find "case_id":
++        auto pos = line.find("\"case_id\":");
++        if (pos != std::string::npos) {
++            auto start = line.find('"', pos + 10);
++            if (start != std::string::npos) {
++                auto end = line.find('"', start + 1);
++                if (end != std::string::npos) {
++                    case_id = line.substr(start + 1, end - start - 1);
++                }
++            }
++        }
++
++        // Find "sql_statement":
++        pos = line.find("\"sql_statement\":");
++        if (pos != std::string::npos) {
++            auto start = line.find('"', pos + 16);
++            if (start != std::string::npos) {
++                auto end = line.find('"', start + 1);
++                if (end != std::string::npos) {
++                    sql_statement = line.substr(start + 1, end - start - 1);
++                }
++            }
++        }
++
++        // Find "expected_table_name":
++        pos = line.find("\"expected_table_name\":");
++        if (pos != std::string::npos) {
++            auto start = line.find('"', pos + 22);
++            if (start != std::string::npos) {
++                auto end = line.find('"', start + 1);
++                if (end != std::string::npos) {
++                    expected_table_name = line.substr(start + 1, end - start - 1);
++                }
++            }
++        }
++
++        if (case_id.empty()) {
++            case_id = "case_" + std::to_string(case_index);
++        }
++
++        // Call GetTableName
++        std::string actual_table_name;
++        bool crashed = false;
++        int exit_code = 0;
++
++        try {
++            actual_table_name = sqlcheck::GetTableName(sql_statement);
++        } catch (const std::exception& e) {
++            actual_table_name = "__EXCEPTION__:" + std::string(e.what());
++            crashed = true;
++            exit_code = 1;
++        } catch (...) {
++            actual_table_name = "__UNKNOWN_EXCEPTION__";
++            crashed = true;
++            exit_code = 1;
++        }
++
++        bool ok = (actual_table_name == expected_table_name);
++        std::string status;
++        if (crashed) {
++            status = "error";
++        } else if (ok) {
++            status = "pass";
++        } else {
++            status = "fail";
++        }
++
++        if (ok) passed++; else failed++;
++
++        // Write result as JSON with rich semantic fields
++        results << "{"
++                << "\"case_id\":\"" << json_escape(case_id) << "\","
++                << "\"ok\":" << (ok ? "true" : "false") << ","
++                << "\"exit_code\":" << exit_code << ","
++                << "\"status\":\"" << status << "\","
++                << "\"serialized_outputs\":{"
++                << "\"table_name\":\"" << json_escape(actual_table_name) << "\","
++                << "\"expected_table_name\":\"" << json_escape(expected_table_name) << "\""
++                << "}"
++                << "}\n";
++
++        if (!ok) {
++            std::cerr << "FAIL: case_id=" << case_id
++                      << " expected=[" << expected_table_name << "]"
++                      << " actual=[" << actual_table_name << "]"
++                      << std::endl;
++        }
++
++        case_index++;
++        total_cases++;
++    }
++
++    corpus.close();
++    results.close();
++
++    std::cout << "BRATA Harness Results: " << total_cases << " cases, "
++              << passed << " passed, " << failed << " failed" << std::endl;
++
++    return (failed > 0) ? 1 : 0;
++}

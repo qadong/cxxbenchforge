@@ -1,0 +1,1241 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,325 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for EXCHANGE instruction testing.
++
++EXCHANGE opcode (0xe8) takes a 1-byte immediate argument where:
++  n = (imm >> 4) + 1   (range 1-16)
++  m = (imm & 0x0F) + 1 (range 1-16)
++It swaps stack[n] with stack[n+m] (0-indexed from top).
++
++Tests both EOF and legacy (non-EOF) execution modes.
++The key mutant (rule_5) makes EXCHANGE undefined in legacy mode.
++"""
++import json
++import os
++
++
++def uint256_to_bytes32(val):
++    """Convert an integer to 32 bytes big-endian."""
++    hex_str = format(val, '032x')
++    return bytes.fromhex(hex_str)
++
++
++def make_eof_container(code_bytes, max_stack=0):
++    """Build an EOF1 container with a single code section."""
++    eof = bytearray()
++    eof.append(0xef)
++    eof.append(0x00)
++    eof.append(0x01)  # version
++
++    # Type section
++    types_size = 4
++    eof.append(0x01)
++    eof.append((types_size >> 8) & 0xff)
++    eof.append(types_size & 0xff)
++
++    # Code section
++    code_size = len(code_bytes)
++    eof.append(0x02)
++    eof.append(0x00)  # code count = 1
++    eof.append(0x01)
++    eof.append((code_size >> 8) & 0xff)
++    eof.append(code_size & 0xff)
++
++    # Data section (empty)
++    eof.append(0x04)
++    eof.append(0x00)
++    eof.append(0x00)
++
++    # Terminator
++    eof.append(0x00)
++
++    # Type body: inputs=0, outputs=0x80, max_stack_height
++    eof.append(0x00)
++    eof.append(0x80)
++    eof.append((max_stack >> 8) & 0xff)
++    eof.append(max_stack & 0xff)
++
++    # Code body
++    eof.extend(code_bytes)
++
++    return bytes(eof)
++
++
++def build_legacy_exchange_code(imm_byte, stack_values):
++    """
++    Build legacy (non-EOF) bytecode that:
++    1. Pushes stack_values onto the stack
++    2. Executes EXCHANGE with imm_byte
++    3. Probes positions via DUP+MSTORE
++    4. Returns the memory
++    
++    In legacy mode, we use regular DUP1-DUP16 for probing.
++    """
++    n = (imm_byte >> 4) + 1
++    m = (imm_byte & 0x0F) + 1
++
++    code = bytearray()
++
++    # Push values in reverse order (last pushed = top of stack)
++    for val in reversed(stack_values):
++        b = uint256_to_bytes32(val)
++        code.append(0x7f)  # PUSH32
++        code.extend(b)
++
++    # EXCHANGE instruction
++    code.append(0xe8)
++    code.append(imm_byte)
++
++    # Probe positions: 0 (top), n, n+m
++    probe_positions = sorted(set([0, n, n + m]))
++    probe_positions = [p for p in probe_positions if p < len(stack_values)]
++
++    for i, pos in enumerate(probe_positions):
++        offset = i * 32
++        # Use DUP1-DUP16 for probing (pos 0-15)
++        if pos <= 15:
++            code.append(0x80 + pos)  # DUP1=0x80, DUP2=0x81, ..., DUP16=0x8f
++        else:
++            continue  # Can't probe deeper than 16 in legacy mode
++        # MSTORE at offset
++        if offset == 0:
++            code.append(0x5f)  # PUSH0
++        elif offset < 256:
++            code.append(0x60)  # PUSH1
++            code.append(offset & 0xff)
++        else:
++            code.append(0x61)  # PUSH2
++            code.append((offset >> 8) & 0xff)
++            code.append(offset & 0xff)
++        code.append(0x52)  # MSTORE
++
++    # RETURN the memory
++    total_size = len(probe_positions) * 32
++    if total_size == 0:
++        code.append(0x60)  # PUSH1 0
++        code.append(0x00)
++        code.append(0x60)
++        code.append(0x00)
++        code.append(0xf3)  # RETURN
++    else:
++        if total_size < 256:
++            code.append(0x60)  # PUSH1
++            code.append(total_size & 0xff)
++        else:
++            code.append(0x61)  # PUSH2
++            code.append((total_size >> 8) & 0xff)
++            code.append(total_size & 0xff)
++        code.append(0x60)  # PUSH1
++        code.append(0x00)
++        code.append(0xf3)  # RETURN
++
++    return bytes(code), probe_positions
++
++
++def build_eof_exchange_code(imm_byte, stack_values):
++    """
++    Build EOF bytecode that:
++    1. Pushes stack_values onto the stack
++    2. Executes EXCHANGE with imm_byte
++    3. Probes positions via DUPN+MSTORE
++    4. Returns the memory
++    """
++    n = (imm_byte >> 4) + 1
++    m = (imm_byte & 0x0F) + 1
++
++    code = bytearray()
++
++    for val in reversed(stack_values):
++        b = uint256_to_bytes32(val)
++        code.append(0x7f)  # PUSH32
++        code.extend(b)
++
++    code.append(0xe8)
++    code.append(imm_byte)
++
++    probe_positions = sorted(set([0, n, n + m]))
++    probe_positions = [p for p in probe_positions if p < len(stack_values)]
++
++    for i, pos in enumerate(probe_positions):
++        offset = i * 32
++        code.append(0xe6)  # OP_DUPN
++        code.append(pos & 0xff)
++        if offset == 0:
++            code.append(0x5f)  # PUSH0
++        elif offset < 256:
++            code.append(0x60)  # PUSH1
++            code.append(offset & 0xff)
++        else:
++            code.append(0x61)  # PUSH2
++            code.append((offset >> 8) & 0xff)
++            code.append(offset & 0xff)
++        code.append(0x52)  # MSTORE
++
++    total_size = len(probe_positions) * 32
++    if total_size == 0:
++        code.append(0x60)
++        code.append(0x00)
++        code.append(0x60)
++        code.append(0x00)
++        code.append(0xf3)
++    else:
++        if total_size < 256:
++            code.append(0x60)
++            code.append(total_size & 0xff)
++        else:
++            code.append(0x61)
++            code.append((total_size >> 8) & 0xff)
++            code.append(total_size & 0xff)
++        code.append(0x60)
++        code.append(0x00)
++        code.append(0xf3)
++
++    max_stack_height = len(stack_values) + len(probe_positions)
++    eof = make_eof_container(bytes(code), max_stack_height)
++    return eof, probe_positions
++
++
++def generate_cases():
++    """Generate all test cases."""
++    cases = []
++    case_id = 0
++
++    def add_legacy_case(imm_byte, stack_values, description):
++        nonlocal case_id
++        n = (imm_byte >> 4) + 1
++        m = (imm_byte & 0x0F) + 1
++        code_bytes, probe_positions = build_legacy_exchange_code(imm_byte, stack_values)
++        case = {
++            "case_id": f"case_{case_id}",
++            "imm_byte": imm_byte,
++            "n": n,
++            "m": m,
++            "stack_depth": len(stack_values),
++            "code_hex": code_bytes.hex(),
++            "probe_positions": probe_positions,
++            "is_eof": False,
++            "description": description,
++        }
++        cases.append(case)
++        case_id += 1
++
++    def add_eof_case(imm_byte, stack_values, description):
++        nonlocal case_id
++        n = (imm_byte >> 4) + 1
++        m = (imm_byte & 0x0F) + 1
++        code_bytes, probe_positions = build_eof_exchange_code(imm_byte, stack_values)
++        case = {
++            "case_id": f"case_{case_id}",
++            "imm_byte": imm_byte,
++            "n": n,
++            "m": m,
++            "stack_depth": len(stack_values),
++            "code_hex": code_bytes.hex(),
++            "probe_positions": probe_positions,
++            "is_eof": True,
++            "description": description,
++        }
++        cases.append(case)
++        case_id += 1
++
++    # === LEGACY MODE TESTS (these expose the mutant) ===
++    # The mutant makes EXCHANGE undefined in legacy mode.
++    # Golden: EXCHANGE works, returns output
++    # Mutant: EXCHANGE undefined, returns EVMC_UNDEFINED_INSTRUCTION
++
++    # Legacy: Simple EXCHANGE with imm=0x00 (n=1,m=1)
++    add_legacy_case(0x00, [10, 20, 30, 40, 50],
++                    "LEGACY imm=0x00 n=1,m=1")
++
++    # Legacy: EXCHANGE with imm=0x01 (n=1,m=2)
++    add_legacy_case(0x01, [10, 20, 30, 40],
++                    "LEGACY imm=0x01 n=1,m=2")
++
++    # Legacy: EXCHANGE with imm=0x10 (n=2,m=1)
++    add_legacy_case(0x10, [10, 20, 30, 40],
++                    "LEGACY imm=0x10 n=2,m=1")
++
++    # Legacy: EXCHANGE with imm=0x22 (n=3,m=3)
++    add_legacy_case(0x22, [10, 20, 30, 40, 50, 60, 70],
++                    "LEGACY imm=0x22 n=3,m=3")
++
++    # Legacy: EXCHANGE with imm=0xFF (n=16,m=16)
++    vals = list(range(10, 350, 10))[:34]
++    add_legacy_case(0xFF, vals,
++                    "LEGACY imm=0xFF n=16,m=16")
++
++    # Legacy: EXCHANGE with duplicate values
++    add_legacy_case(0x01, [42, 99, 42, 99],
++                    "LEGACY imm=0x01 duplicates")
++
++    # Legacy: EXCHANGE with all zeros
++    add_legacy_case(0x34, [0, 0, 0, 0, 0, 0, 0, 0],
++                    "LEGACY imm=0x34 zeros")
++
++    # Legacy: EXCHANGE with near-max values
++    max256 = (1 << 256) - 1
++    add_legacy_case(0x01, [max256, max256 - 1, max256 - 2, max256 - 3],
++                    "LEGACY imm=0x01 maxvals")
++
++    # Legacy: EXCHANGE with imm=0x0F (n=1,m=16)
++    vals = list(range(10, 190, 10))
++    add_legacy_case(0x0F, vals,
++                    "LEGACY imm=0x0F n=1,m=16")
++
++    # Legacy: EXCHANGE with imm=0xF0 (n=16,m=1)
++    vals = list(range(10, 190, 10))
++    add_legacy_case(0xF0, vals,
++                    "LEGACY imm=0xF0 n=16,m=1")
++
++    # === EOF MODE TESTS (verify correct swap semantics) ===
++    # These test the actual swap behavior when EXCHANGE is defined.
++    # Both golden and mutant should have EXCHANGE defined in EOF mode
++    # (the mutant only affects legacy mode).
++
++    add_eof_case(0x00, [10, 20, 30, 40, 50],
++                 "EOF imm=0x00 n=1,m=1")
++
++    add_eof_case(0x01, [10, 20, 30, 40],
++                 "EOF imm=0x01 n=1,m=2")
++
++    add_eof_case(0xFF, list(range(10, 350, 10))[:34],
++                 "EOF imm=0xFF n=16,m=16")
++
++    add_eof_case(0x01, [42, 99, 42, 99],
++                 "EOF imm=0x01 duplicates")
++
++    add_eof_case(0x01, [(1 << 256) - 1, (1 << 256) - 2, (1 << 256) - 3, (1 << 256) - 4],
++                 "EOF imm=0x01 maxvals")
++
++    add_eof_case(0x0F, list(range(10, 190, 10)),
++                 "EOF imm=0x0F n=1,m=16")
++
++    return cases
++
++
++def main():
++    cases = generate_cases()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} corpus entries")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_replay.cpp
++++ b/tests/brata_replay.cpp
+@@ -0,0 +1,374 @@
++// evmone: Fast Ethereum Virtual Machine implementation
++// Copyright 2024 The evmone Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <evmc/evmc.hpp>
++#include <evmone/evmone.h>
++#include <evmone/eof.hpp>
++
++#include <cstring>
++#include <fstream>
++#include <iomanip>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace
++{
++
++std::string json_escape(const std::string& s)
++{
++    std::string out;
++    for (auto c : s)
++    {
++        switch (c)
++        {
++        case '"': out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\n': out += "\\n"; break;
++        case '\r': out += "\\r"; break;
++        case '\t': out += "\\t"; break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20)
++            {
++                std::ostringstream oss;
++                oss << "\\u" << std::hex << std::setw(4) << std::setfill('0')
++                    << static_cast<unsigned>(c);
++                out += oss.str();
++            }
++            else
++                out += c;
++        }
++    }
++    return out;
++}
++
++std::string bytes_to_hex(const uint8_t* data, size_t size)
++{
++    std::ostringstream oss;
++    oss << std::hex << std::setfill('0');
++    for (size_t i = 0; i < size; ++i)
++        oss << std::setw(2) << static_cast<unsigned>(data[i]);
++    return oss.str();
++}
++
++std::vector<uint8_t> hex_to_bytes(const std::string& hex)
++{
++    std::vector<uint8_t> bytes;
++    for (size_t i = 0; i < hex.size(); i += 2)
++    {
++        auto byte = static_cast<uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16));
++        bytes.push_back(byte);
++    }
++    return bytes;
++}
++
++class NullHost : public evmc::Host
++{
++public:
++    bool account_exists(const evmc::address&) const noexcept override { return false; }
++    evmc::bytes32 get_storage(const evmc::address&, const evmc::bytes32&) const noexcept override
++    {
++        return {};
++    }
++    evmc_storage_status set_storage(
++        const evmc::address&, const evmc::bytes32&, const evmc::bytes32&) noexcept override
++    {
++        return EVMC_STORAGE_ASSIGNED;
++    }
++    evmc::uint256be get_balance(const evmc::address&) const noexcept override { return {}; }
++    size_t get_code_size(const evmc::address&) const noexcept override { return 0; }
++    evmc::bytes32 get_code_hash(const evmc::address&) const noexcept override { return {}; }
++    size_t copy_code(const evmc::address&, size_t, uint8_t*, size_t) const noexcept override
++    {
++        return 0;
++    }
++    bool selfdestruct(const evmc::address&, const evmc::address&) noexcept override
++    {
++        return false;
++    }
++    evmc::Result call(const evmc_message&) noexcept override
++    {
++        return evmc::Result{EVMC_FAILURE, 0, 0};
++    }
++    evmc_tx_context get_tx_context() const noexcept override { return {}; }
++    evmc::bytes32 get_block_hash(int64_t) const noexcept override { return {}; }
++    void emit_log(const evmc::address&, const uint8_t*, size_t, const evmc::bytes32[],
++        size_t) noexcept override
++    {}
++    evmc_access_status access_account(const evmc::address&) noexcept override
++    {
++        return EVMC_ACCESS_COLD;
++    }
++    evmc_access_status access_storage(const evmc::address&, const evmc::bytes32&) noexcept override
++    {
++        return EVMC_ACCESS_COLD;
++    }
++    evmc::bytes32 get_transient_storage(
++        const evmc::address&, const evmc::bytes32&) const noexcept override
++    {
++        return {};
++    }
++    void set_transient_storage(const evmc::address&, const evmc::bytes32&,
++        const evmc::bytes32&) noexcept override
++    {}
++};
++
++class JsonWriter
++{
++    std::ostringstream m_ss;
++    bool m_need_comma = false;
++
++public:
++    void start_object() { m_ss << '{'; m_need_comma = false; }
++    void end_object() { m_ss << '}'; m_need_comma = true; }
++
++    void key(const std::string& k)
++    {
++        if (m_need_comma) m_ss << ',';
++        m_ss << '"' << json_escape(k) << '"';
++        m_need_comma = false;
++    }
++
++    void value_str(const std::string& v)
++    {
++        m_ss << '"' << json_escape(v) << '"';
++        m_need_comma = true;
++    }
++
++    void value_int(int64_t v)
++    {
++        m_ss << v;
++        m_need_comma = true;
++    }
++
++    void value_bool(bool v)
++    {
++        m_ss << (v ? "true" : "false");
++        m_need_comma = true;
++    }
++
++    void write_kv_str(const std::string& k, const std::string& v)
++    {
++        key(k); m_ss << ':'; value_str(v);
++    }
++
++    void write_kv_int(const std::string& k, int64_t v)
++    {
++        key(k); m_ss << ':'; value_int(v);
++    }
++
++    void write_kv_bool(const std::string& k, bool v)
++    {
++        key(k); m_ss << ':'; value_bool(v);
++    }
++
++    void start_array() { m_ss << '['; m_need_comma = false; }
++    void end_array() { m_ss << ']'; m_need_comma = true; }
++    void array_str(const std::string& v)
++    {
++        if (m_need_comma) m_ss << ',';
++        m_ss << '"' << json_escape(v) << '"';
++        m_need_comma = true;
++    }
++
++    std::string str() const { return m_ss.str(); }
++};
++
++/// Extract a field value from a simple JSON line.
++std::string find_field(const std::string& line, const std::string& field)
++{
++    auto pos = line.find("\"" + field + "\"");
++    if (pos == std::string::npos) return "";
++    pos = line.find(':', pos + field.size() + 2);
++    if (pos == std::string::npos) return "";
++    ++pos;
++    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
++    if (pos >= line.size()) return "";
++    if (line[pos] == '"')
++    {
++        ++pos;
++        std::string val;
++        while (pos < line.size() && line[pos] != '"')
++        {
++            if (line[pos] == '\\') { ++pos; if (pos < line.size()) val += line[pos++]; }
++            else val += line[pos++];
++        }
++        return val;
++    }
++    std::string val;
++    while (pos < line.size() && line[pos] != ',' && line[pos] != '}' && line[pos] != ' ')
++        val += line[pos++];
++    return val;
++}
++
++}  // namespace
++
++int main()
++{
++    try
++    {
++        evmc::VM vm{evmc_create_evmone()};
++
++        std::ifstream corpus_file("brata_corpus/corpus.jsonl");
++        if (!corpus_file.is_open())
++        {
++            std::cerr << "Failed to open brata_corpus/corpus.jsonl" << std::endl;
++            return 1;
++        }
++
++        std::ofstream results_file("brata_results/case_results.jsonl");
++        if (!results_file.is_open())
++        {
++            std::cerr << "Failed to open brata_results/case_results.jsonl" << std::endl;
++            std::cerr << "Failed to open brata_results/case_results.jsonl" << std::endl;
++            return 1;
++        }
++
++        NullHost host;
++
++        std::string line;
++
++        int case_count = 0;
++        while (std::getline(corpus_file, line))
++        {
++            if (line.empty()) continue;
++
++            try
++            {
++                auto case_id = find_field(line, "case_id");
++                auto code_hex = find_field(line, "code_hex");
++                auto is_eof_str = find_field(line, "is_eof");
++                bool is_eof = (is_eof_str == "true");
++
++                if (code_hex.empty())
++                {
++                    JsonWriter jw;
++                    jw.start_object();
++                    jw.write_kv_str("case_id", case_id.empty() ? "unknown" : case_id);
++                    jw.write_kv_bool("ok", false);
++                    jw.write_kv_str("status", "error");
++                    jw.write_kv_int("exit_code", 1);
++                    jw.write_kv_str("exception_type", "missing_field");
++                    jw.write_kv_str("exception_msg", "code_hex field not found");
++                    jw.end_object();
++                    results_file << jw.str() << "\n";
++                    ++case_count;
++                    continue;
++                }
++
++                auto code = hex_to_bytes(code_hex);
++
++                // For EOF containers, validate first
++                if (is_eof)
++                {
++                    auto eof_err = evmone::validate_eof(EVMC_PRAGUE,
++                        evmone::bytes_view{code.data(), code.size()});
++                    if (eof_err != evmone::EOFValidationError::success)
++                    {
++                        JsonWriter jw;
++                        jw.start_object();
++                        jw.write_kv_str("case_id", case_id);
++                        jw.write_kv_bool("ok", false);
++                        jw.write_kv_str("status", "error");
++                        jw.write_kv_int("exit_code", 1);
++                        jw.write_kv_str("exception_type", "EOFValidationError");
++                        jw.write_kv_str("exception_msg",
++                            std::string("EOF validation failed: ") +
++                                std::string(evmone::get_error_message(eof_err)));
++                        jw.end_object();
++                        results_file << jw.str() << "\n";
++                        ++case_count;
++                        continue;
++                    }
++                }
++
++                // Execute
++                evmc_message msg{};
++                msg.gas = 1000000;
++                msg.kind = EVMC_CALL;
++
++                auto exec_result = vm.execute(host, EVMC_PRAGUE, msg, code.data(), code.size());
++
++                JsonWriter jw;
++                jw.start_object();
++                jw.write_kv_str("case_id", case_id);
++                jw.write_kv_int("exit_code", 0);
++                jw.write_kv_bool("is_eof", is_eof);
++
++                if (exec_result.status_code == EVMC_SUCCESS)
++                {
++                    jw.write_kv_bool("ok", true);
++                    jw.write_kv_str("status", "pass");
++                    jw.write_kv_int("status_code", exec_result.status_code);
++                    jw.write_kv_int("gas_left", exec_result.gas_left);
++                    jw.write_kv_int("gas_used", msg.gas - exec_result.gas_left);
++
++                    if (exec_result.output_size > 0 && exec_result.output_data != nullptr)
++                    {
++                        jw.write_kv_str("output_hex",
++                            bytes_to_hex(exec_result.output_data, exec_result.output_size));
++
++                        jw.key("output_values");
++                        jw.start_array();
++                        for (size_t i = 0; i + 32 <= exec_result.output_size; i += 32)
++                        {
++                            jw.array_str(bytes_to_hex(exec_result.output_data + i, 32));
++                        }
++                        jw.end_array();
++                    }
++                }
++                else
++                {
++                    jw.write_kv_bool("ok", false);
++                    jw.write_kv_str("status", "fail");
++                    jw.write_kv_int("status_code", exec_result.status_code);
++                    jw.write_kv_int("gas_left", exec_result.gas_left);
++                    jw.write_kv_int("gas_used", msg.gas - exec_result.gas_left);
++
++                    std::string status_name;
++                    switch (exec_result.status_code)
++                    {
++                    case EVMC_UNDEFINED_INSTRUCTION:
++                        status_name = "EVMC_UNDEFINED_INSTRUCTION"; break;
++                    case EVMC_STACK_UNDERFLOW:
++                        status_name = "EVMC_STACK_UNDERFLOW"; break;
++                    case EVMC_STACK_OVERFLOW:
++                        status_name = "EVMC_STACK_OVERFLOW"; break;
++                    default:
++                        status_name = "EVMC_STATUS_" + std::to_string(exec_result.status_code); break;
++                    }
++                    jw.write_kv_str("exception_type", status_name);
++                    jw.write_kv_str("exception_msg", "Execution failed with " + status_name);
++                }
++
++                jw.end_object();
++                results_file << jw.str() << "\n";
++                ++case_count;
++            }
++            catch (const std::exception& ex)
++            {
++                JsonWriter jw;
++                jw.start_object();
++                jw.write_kv_str("case_id", "unknown");
++                jw.write_kv_bool("ok", false);
++                jw.write_kv_str("status", "error");
++                jw.write_kv_int("exit_code", 1);
++                jw.write_kv_str("exception_type", "std::exception");
++                jw.write_kv_str("exception_msg", ex.what());
++                jw.end_object();
++                results_file << jw.str() << "\n";
++                ++case_count;
++            }
++        }
++
++        std::cerr << "Processed " << case_count << " cases" << std::endl;
++        return 0;
++    }
++    catch (const std::exception& ex)
++    {
++        std::cerr << "Fatal error: " << ex.what() << std::endl;
++        return 1;
++    }
++}
+--- a/tests/brata_replay.py
++++ b/tests/brata_replay.py
+@@ -0,0 +1,533 @@
++#!/usr/bin/env python3
++"""Replay harness for EXCHANGE instruction testing.
++
++Reads corpus.jsonl, executes each case using evmone via ctypes,
++and writes case_results.jsonl.
++"""
++import json
++import os
++import sys
++import ctypes
++import ctypes.util
++from pathlib import Path
++
++
++# Load evmone shared library
++def load_evmone():
++    """Load the evmone shared library."""
++    lib_paths = [
++        "build/lib/libevmone.so",
++        "build/lib/libevmone.so.0.12",
++        "build/lib/libevmone.so.0.12.0-dev",
++    ]
++    for p in lib_paths:
++        full = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", p)
++        if os.path.exists(full):
++            return ctypes.CDLL(full)
++    # Try system paths
++    lib = ctypes.util.find_library("evmone")
++    if lib:
++        return ctypes.CDLL(lib)
++    raise RuntimeError("Cannot find libevmone.so")
++
++
++# EVMC constants
++EVMC_SUCCESS = 0
++EVMC_FAILURE = 1
++EVMC_REVERT = 2
++EVMC_OUT_OF_GAS = 3
++EVMC_INVALID_INSTRUCTION = 4
++EVMC_UNDEFINED_INSTRUCTION = 5
++EVMC_STACK_OVERFLOW = 6
++EVMC_STACK_UNDERFLOW = 7
++
++EVMC_PRAGUE = 25  # From evmc.h EVMC_MAX_REVISION
++EVMC_CALL = 0
++
++STATUS_NAMES = {
++    EVMC_SUCCESS: "EVMC_SUCCESS",
++    EVMC_FAILURE: "EVMC_FAILURE",
++    EVMC_REVERT: "EVMC_REVERT",
++    EVMC_OUT_OF_GAS: "EVMC_OUT_OF_GAS",
++    EVMC_INVALID_INSTRUCTION: "EVMC_INVALID_INSTRUCTION",
++    EVMC_UNDEFINED_INSTRUCTION: "EVMC_UNDEFINED_INSTRUCTION",
++    EVMC_STACK_OVERFLOW: "EVMC_STACK_OVERFLOW",
++    EVMC_STACK_UNDERFLOW: "EVMC_STACK_UNDERFLOW",
++}
++
++
++class evmc_bytes32(ctypes.Structure):
++    _fields_ = [("bytes", ctypes.c_uint8 * 32)]
++
++
++class evmc_address(ctypes.Structure):
++    _fields_ = [("bytes", ctypes.c_uint8 * 20)]
++
++
++class evmc_result(ctypes.Structure):
++    pass
++
++
++class evmc_message(ctypes.Structure):
++    _fields_ = [
++        ("kind", ctypes.c_int32),
++        ("flags", ctypes.c_uint32),
++        ("depth", ctypes.c_int32),
++        ("gas", ctypes.c_int64),
++        ("recipient", evmc_address),
++        ("sender", evmc_address),
++        ("input_data", ctypes.POINTER(ctypes.c_uint8)),
++        ("input_size", ctypes.c_size_t),
++        ("value", evmc_bytes32),
++        ("create2_salt", evmc_bytes32),
++        ("code_address", evmc_address),
++    ]
++
++
++class evmc_tx_context(ctypes.Structure):
++    _fields_ = [
++        ("tx_gas_price", evmc_bytes32),
++        ("tx_origin", evmc_address),
++        ("block_coinbase", evmc_address),
++        ("block_number", ctypes.c_int64),
++        ("block_timestamp", ctypes.c_int64),
++        ("block_gas_limit", ctypes.c_int64),
++        ("block_prev_randao", evmc_bytes32),
++        ("chain_id", evmc_bytes32),
++        ("block_base_fee", evmc_bytes32),
++        ("blob_base_fee", evmc_bytes32),
++        ("blob_hashes", ctypes.POINTER(evmc_bytes32)),
++        ("blob_hashes_count", ctypes.c_size_t),
++    ]
++
++
++# Host interface callbacks
++HOST_FN_ACCOUNT_EXISTS = ctypes.CFUNCTYPE(
++    ctypes.c_bool,
++    ctypes.c_void_p,
++    ctypes.POINTER(evmc_address),
++)
++
++HOST_FN_GET_STORAGE = ctypes.CFUNCTYPE(
++    evmc_bytes32,
++    ctypes.c_void_p,
++    ctypes.POINTER(evmc_address),
++    ctypes.POINTER(evmc_bytes32),
++)
++
++HOST_FN_SET_STORAGE = ctypes.CFUNCTYPE(
++    ctypes.c_int32,
++    ctypes.c_void_p,
++    ctypes.POINTER(evmc_address),
++    ctypes.POINTER(evmc_bytes32),
++    ctypes.POINTER(evmc_bytes32),
++)
++
++HOST_FN_GET_BALANCE = ctypes.CFUNCTYPE(
++    evmc_bytes32,
++    ctypes.c_void_p,
++    ctypes.POINTER(evmc_address),
++)
++
++HOST_FN_GET_CODE_SIZE = ctypes.CFUNCTYPE(
++    ctypes.c_size_t,
++    ctypes.c_void_p,
++    ctypes.POINTER(evmc_address),
++)
++
++HOST_FN_GET_CODE_HASH = ctypes.CFUNCTYPE(
++    evmc_bytes32,
++    ctypes.c_void_p,
++    ctypes.POINTER(evmc_address),
++)
++
++HOST_FN_COPY_CODE = ctypes.CFUNCTYPE(
++    ctypes.c_size_t,
++    ctypes.c_void_p,
++    ctypes.POINTER(evmc_address),
++    ctypes.c_size_t,
++    ctypes.POINTER(ctypes.c_uint8),
++    ctypes.c_size_t,
++)
++
++HOST_FN_SELFDESTRUCT = ctypes.CFUNCTYPE(
++    ctypes.c_bool,
++    ctypes.c_void_p,
++    ctypes.POINTER(evmc_address),
++    ctypes.POINTER(evmc_address),
++)
++
++HOST_FN_CALL = ctypes.CFUNCTYPE(
++    evmc_result,
++    ctypes.c_void_p,
++    ctypes.POINTER(evmc_message),
++)
++
++HOST_FN_GET_TX_CONTEXT = ctypes.CFUNCTYPE(
++    evmc_tx_context,
++    ctypes.c_void_p,
++)
++
++HOST_FN_GET_BLOCK_HASH = ctypes.CFUNCTYPE(
++    evmc_bytes32,
++    ctypes.c_void_p,
++    ctypes.c_int64,
++)
++
++HOST_FN_EMIT_LOG = ctypes.CFUNCTYPE(
++    None,
++    ctypes.c_void_p,
++    ctypes.POINTER(evmc_address),
++    ctypes.POINTER(ctypes.c_uint8),
++    ctypes.c_size_t,
++    ctypes.POINTER(evmc_bytes32),
++    ctypes.c_size_t,
++)
++
++HOST_FN_GET_TRANSIENT_STORAGE = ctypes.CFUNCTYPE(
++    evmc_bytes32,
++    ctypes.c_void_p,
++    ctypes.POINTER(evmc_address),
++    ctypes.POINTER(evmc_bytes32),
++)
++
++HOST_FN_SET_TRANSIENT_STORAGE = ctypes.CFUNCTYPE(
++    None,
++    ctypes.c_void_p,
++    ctypes.POINTER(evmc_address),
++    ctypes.POINTER(evmc_bytes32),
++    ctypes.POINTER(evmc_bytes32),
++)
++
++
++class evmc_host_interface(ctypes.Structure):
++    _fields_ = [
++        ("account_exists", HOST_FN_ACCOUNT_EXISTS),
++        ("get_storage", HOST_FN_GET_STORAGE),
++        ("set_storage", HOST_FN_SET_STORAGE),
++        ("get_balance", HOST_FN_GET_BALANCE),
++        ("get_code_size", HOST_FN_GET_CODE_SIZE),
++        ("get_code_hash", HOST_FN_GET_CODE_HASH),
++        ("copy_code", HOST_FN_COPY_CODE),
++        ("selfdestruct", HOST_FN_SELFDESTRUCT),
++        ("call", HOST_FN_CALL),
++        ("get_tx_context", HOST_FN_GET_TX_CONTEXT),
++        ("get_block_hash", HOST_FN_GET_BLOCK_HASH),
++        ("emit_log", HOST_FN_EMIT_LOG),
++        ("get_transient_storage", HOST_FN_GET_TRANSIENT_STORAGE),
++        ("set_transient_storage", HOST_FN_SET_TRANSIENT_STORAGE),
++    ]
++
++
++RELEASE_RESULT_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(evmc_result))
++
++evmc_result._fields_ = [
++    ("status_code", ctypes.c_int32),
++    ("gas_left", ctypes.c_int64),
++    ("gas_refund", ctypes.c_int64),
++    ("output_data", ctypes.POINTER(ctypes.c_uint8)),
++    ("output_size", ctypes.c_size_t),
++    ("release", RELEASE_RESULT_FN),
++    ("create_address", evmc_address),
++    ("padding", ctypes.c_uint8 * 4),
++]
++
++
++class evmc_vm(ctypes.Structure):
++    pass
++
++
++evmc_vm._fields_ = [
++    ("abi_version", ctypes.c_int),
++    ("destroy", ctypes.c_void_p),
++    ("execute", ctypes.c_void_p),
++    ("get_capabilities", ctypes.c_void_p),
++    ("set_option", ctypes.c_void_p),
++    ("name", ctypes.c_char_p),
++    ("version", ctypes.c_char_p),
++]
++
++
++# Null host callbacks
++@HOST_FN_ACCOUNT_EXISTS
++def null_account_exists(ctx, addr):
++    return False
++
++
++@HOST_FN_GET_STORAGE
++def null_get_storage(ctx, addr, key):
++    return evmc_bytes32()
++
++
++@HOST_FN_SET_STORAGE
++def null_set_storage(ctx, addr, key, value):
++    return 0  # EVMC_STORAGE_ASSIGNED
++
++
++@HOST_FN_GET_BALANCE
++def null_get_balance(ctx, addr):
++    return evmc_bytes32()
++
++
++@HOST_FN_GET_CODE_SIZE
++def null_get_code_size(ctx, addr):
++    return 0
++
++
++@HOST_FN_GET_CODE_HASH
++def null_get_code_hash(ctx, addr):
++    return evmc_bytes32()
++
++
++@HOST_FN_COPY_CODE
++def null_copy_code(ctx, addr, offset, buffer_data, buffer_size):
++    return 0
++
++
++@HOST_FN_SELFDESTRUCT
++def null_selfdestruct(ctx, addr, beneficiary):
++    return False
++
++
++@HOST_FN_CALL
++def null_call(ctx, msg):
++    result = evmc_result()
++    result.status_code = EVMC_FAILURE
++    result.gas_left = 0
++    result.gas_refund = 0
++    result.output_data = None
++    result.output_size = 0
++    result.release = None
++    return result
++
++
++@HOST_FN_GET_TX_CONTEXT
++def null_get_tx_context(ctx):
++    return evmc_tx_context()
++
++
++@HOST_FN_GET_BLOCK_HASH
++def null_get_block_hash(ctx, number):
++    return evmc_bytes32()
++
++
++@HOST_FN_EMIT_LOG
++def null_emit_log(ctx, addr, data, data_size, topics, topics_count):
++    pass
++
++
++@HOST_FN_GET_TRANSIENT_STORAGE
++def null_get_transient_storage(ctx, addr, key):
++    return evmc_bytes32()
++
++
++@HOST_FN_SET_TRANSIENT_STORAGE
++def null_set_transient_storage(ctx, addr, key, value):
++    pass
++
++
++NULL_HOST_INTERFACE = evmc_host_interface(
++    account_exists=null_account_exists,
++    get_storage=null_get_storage,
++    set_storage=null_set_storage,
++    get_balance=null_get_balance,
++    get_code_size=null_get_code_size,
++    get_code_hash=null_get_code_hash,
++    copy_code=null_copy_code,
++    selfdestruct=null_selfdestruct,
++    call=null_call,
++    get_tx_context=null_get_tx_context,
++    get_block_hash=null_get_block_hash,
++    emit_log=null_emit_log,
++    get_transient_storage=null_get_transient_storage,
++    set_transient_storage=null_set_transient_storage,
++)
++
++
++def hex_to_bytes(hex_str):
++    """Convert hex string to bytes."""
++    return bytes.fromhex(hex_str)
++
++
++def bytes_to_hex(data):
++    """Convert bytes to hex string."""
++    return data.hex()
++
++
++def run_case(case, vm_ptr, execute_fn):
++    """Run a single test case and return results."""
++    result = {
++        "case_id": case["case_id"],
++        "exit_code": 0,
++    }
++
++    try:
++        code_hex = case["code_hex"]
++        code_bytes = hex_to_bytes(code_hex)
++        code_len = len(code_bytes)
++        code_array = (ctypes.c_uint8 * code_len).from_buffer_copy(code_bytes)
++
++        # Set up message
++        msg = evmc_message()
++        msg.kind = EVMC_CALL
++        msg.gas = 1000000
++        msg.input_data = None
++        msg.input_size = 0
++        msg.depth = 0
++
++        # Create a dummy host context (just a pointer to nothing)
++        host_ctx = ctypes.c_void_p(0)
++
++        # Call execute
++        # evmc_result execute(host_interface, host_ctx, rev, msg, code, code_size)
++        execute_fn.restype = evmc_result
++        execute_fn.argtypes = [
++            ctypes.POINTER(evmc_host_interface),
++            ctypes.c_void_p,
++            ctypes.c_int32,
++            evmc_message,
++            ctypes.POINTER(ctypes.c_uint8),
++            ctypes.c_size_t,
++        ]
++
++        exec_result = execute_fn(
++            ctypes.byref(NULL_HOST_INTERFACE),
++            host_ctx,
++            EVMC_PRAGUE,
++            msg,
++            code_array,
++            code_len,
++        )
++
++        result["status_code"] = exec_result.status_code
++        result["gas_left"] = exec_result.gas_left
++        result["gas_used"] = msg.gas - exec_result.gas_left
++
++        if exec_result.status_code == EVMC_SUCCESS:
++            result["ok"] = True
++            result["status"] = "pass"
++
++            if exec_result.output_size > 0 and exec_result.output_data:
++                output_bytes = ctypes.string_at(exec_result.output_data, exec_result.output_size)
++                result["output_hex"] = bytes_to_hex(output_bytes)
++
++                # Parse output as 32-byte values
++                output_values = []
++                for i in range(0, len(output_bytes), 32):
++                    chunk = output_bytes[i:i+32]
++                    if len(chunk) == 32:
++                        output_values.append(chunk.hex())
++                result["output_values"] = output_values
++
++                # Check expected output
++                expected = case.get("expected_output", {})
++                all_match = True
++                mismatches = []
++                for offset_hex, expected_hex in expected.items():
++                    offset = int(offset_hex)
++                    if offset + 32 <= len(output_bytes):
++                        actual_hex = output_bytes[offset:offset+32].hex()
++                        if actual_hex != expected_hex:
++                            all_match = False
++                            mismatches.append({
++                                "offset": offset,
++                                "expected": expected_hex,
++                                "actual": actual_hex,
++                            })
++                    else:
++                        all_match = False
++                        mismatches.append({
++                            "offset": offset,
++                            "expected": expected_hex,
++                            "actual": "truncated",
++                        })
++
++                result["expected_match"] = all_match
++                if mismatches:
++                    result["mismatches"] = mismatches
++                    result["ok"] = False
++                    result["status"] = "fail"
++        else:
++            result["ok"] = False
++            result["status"] = "fail"
++            status_name = STATUS_NAMES.get(exec_result.status_code, f"UNKNOWN_{exec_result.status_code}")
++            result["exception_type"] = status_name
++            result["exception_msg"] = f"Execution failed with {status_name}"
++
++        # Release result
++        if exec_result.release:
++            exec_result.release(ctypes.byref(exec_result))
++
++    except Exception as e:
++        result["ok"] = False
++        result["status"] = "error"
++        result["exception_type"] = type(e).__name__
++        result["exception_msg"] = str(e)
++
++    return result
++
++
++def main():
++    # Load evmone
++    lib = load_evmone()
++
++    # Get evmc_create_evmone function
++    create_fn = lib.evmc_create_evmone
++    create_fn.restype = ctypes.POINTER(evmc_vm)
++    create_fn.argtypes = []
++
++    # Create VM
++    vm_ptr = create_fn()
++    if not vm_ptr:
++        print("Failed to create evmone VM", file=sys.stderr)
++        return 1
++
++    vm = vm_ptr[0]
++    # Get execute function pointer
++    execute_fn = ctypes.cast(vm.execute, ctypes.CFUNCTYPE(
++        evmc_result,
++        ctypes.POINTER(evmc_host_interface),
++        ctypes.c_void_p,
++        ctypes.c_int32,
++        evmc_message,
++        ctypes.POINTER(ctypes.c_uint8),
++        ctypes.c_size_t,
++    ))
++
++    # Read corpus
++    corpus_path = "brata_corpus/corpus.jsonl"
++    if not os.path.exists(corpus_path):
++        print(f"Corpus file not found: {corpus_path}", file=sys.stderr)
++        return 1
++
++    os.makedirs("brata_results", exist_ok=True)
++
++    case_count = 0
++    with open(corpus_path) as f_in, open("brata_results/case_results.jsonl", "w") as f_out:
++        for line in f_in:
++            line = line.strip()
++            if not line:
++                continue
++            try:
++                case = json.loads(line)
++                res = run_case(case, vm_ptr, execute_fn)
++                f_out.write(json.dumps(res) + "\n")
++                case_count += 1
++            except Exception as e:
++                err = {
++                    "case_id": "unknown",
++                    "ok": False,
++                    "status": "error",
++                    "exit_code": 1,
++                    "exception_type": type(e).__name__,
++                    "exception_msg": str(e),
++                }
++                f_out.write(json.dumps(err) + "\n")
++                case_count += 1
++
++    print(f"Processed {case_count} cases", file=sys.stderr)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

@@ -1,0 +1,436 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,136 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA envname validator scope testing."""
++import json
++import os
++
++CASES = []
++
++# Case 1: Invoke sub2 with env var set to invalid value -> should PASS (sub1 not invoked)
++CASES.append({
++    "case_id": "diff_subcmd_invalid_env",
++    "subcommand": "sub2",
++    "args": ["--s2val", "111"],
++    "env_var": "TEST_FILE",
++    "env_value": "/nonexistent/path/foo.txt",
++    "expected": "pass",
++})
++
++# Case 2: Invoke sub2 with env var set to valid value -> should PASS
++CASES.append({
++    "case_id": "diff_subcmd_valid_env",
++    "subcommand": "sub2",
++    "args": ["--s2val", "111"],
++    "env_var": "TEST_FILE",
++    "env_value": "/etc/passwd",
++    "expected": "pass",
++})
++
++# Case 3: Invoke sub2 with env var not set -> should PASS
++CASES.append({
++    "case_id": "diff_subcmd_no_env",
++    "subcommand": "sub2",
++    "args": ["--s2val", "111"],
++    "env_var": "",
++    "env_value": "",
++    "expected": "pass",
++})
++
++# Case 4: Invoke sub1 with env var set to invalid value -> should FAIL (ValidationError)
++CASES.append({
++    "case_id": "same_subcmd_invalid_env",
++    "subcommand": "sub1",
++    "args": ["--s1val", "111"],
++    "env_var": "TEST_FILE",
++    "env_value": "/nonexistent/path/foo.txt",
++    "expected": "validation_error",
++})
++
++# Case 5: Invoke sub1 with env var set to valid value -> should PASS
++CASES.append({
++    "case_id": "same_subcmd_valid_env",
++    "subcommand": "sub1",
++    "args": ["--s1val", "111"],
++    "env_var": "TEST_FILE",
++    "env_value": "/etc/passwd",
++    "expected": "pass",
++})
++
++# Case 6: Invoke sub1 with env var not set -> should PASS
++CASES.append({
++    "case_id": "same_subcmd_no_env",
++    "subcommand": "sub1",
++    "args": ["--s1val", "111"],
++    "env_var": "",
++    "env_value": "",
++    "expected": "pass",
++})
++
++# Case 7: No subcommand invoked (empty args) with env var set to invalid value -> should PASS
++CASES.append({
++    "case_id": "no_subcmd_invalid_env",
++    "subcommand": "",
++    "args": [],
++    "env_var": "TEST_FILE",
++    "env_value": "/nonexistent/path/foo.txt",
++    "expected": "pass",
++})
++
++# Case 8: No subcommand invoked (empty args) with env var not set -> should PASS
++CASES.append({
++    "case_id": "no_subcmd_no_env",
++    "subcommand": "",
++    "args": [],
++    "env_var": "",
++    "env_value": "",
++    "expected": "pass",
++})
++
++# Case 9: --help with env var set to invalid value -> should PASS (help should work)
++CASES.append({
++    "case_id": "help_invalid_env",
++    "subcommand": "--help",
++    "args": [],
++    "env_var": "TEST_FILE",
++    "env_value": "/nonexistent/path/foo.txt",
++    "expected": "help",
++})
++
++# Case 10: Invoke sub2 with env var set to invalid value, no --s2val arg -> should FAIL (required missing)
++CASES.append({
++    "case_id": "diff_subcmd_invalid_env_missing_required",
++    "subcommand": "sub2",
++    "args": [],
++    "env_var": "TEST_FILE",
++    "env_value": "/nonexistent/path/foo.txt",
++    "expected": "required_error",
++})
++
++# Case 11: Invoke sub1 with env var set to invalid value, no --s1val arg -> should FAIL (ValidationError from env)
++# This is the key case for the mutant: sub1 invoked with no options, count_all() = 1
++# Golden (count_all > 0): process env -> ValidationError
++# Mutant (count_all > 1): skip env -> pass
++CASES.append({
++    "case_id": "same_subcmd_invalid_env_no_v",
++    "subcommand": "sub1",
++    "args": [],
++    "env_var": "TEST_FILE",
++    "env_value": "/nonexistent/path/foo.txt",
++    "expected": "validation_error",
++})
++
++# Case 12: Invoke sub3 (no envname options) with env var set -> should PASS
++CASES.append({
++    "case_id": "third_subcmd_invalid_env",
++    "subcommand": "sub3",
++    "args": ["--s3val", "42"],
++    "env_var": "TEST_FILE",
++    "env_value": "/nonexistent/path/foo.txt",
++    "expected": "pass",
++})
++
++os.makedirs("brata_corpus", exist_ok=True)
++with open("brata_corpus/corpus.jsonl", "w") as f:
++    for case in CASES:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(CASES)} corpus cases")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,294 @@
++// BRATA Harness for envname validator scope testing
++// Tests that environment variable validators are only triggered for invoked subcommands
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <sstream>
++#include <cstring>
++#include <algorithm>
++
++std::string json_escape(const std::string &s) {
++    std::ostringstream oss;
++    for (char c : s) {
++        switch (c) {
++            case '"': oss << "\\\""; break;
++            case '\\': oss << "\\\\"; break;
++            case '\b': oss << "\\b"; break;
++            case '\f': oss << "\\f"; break;
++            case '\n': oss << "\\n"; break;
++            case '\r': oss << "\\r"; break;
++            case '\t': oss << "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(static_cast<unsigned char>(c)));
++                    oss << buf;
++                } else {
++                    oss << c;
++                }
++        }
++    }
++    return oss.str();
++}
++
++void set_env(const std::string &name, const std::string &value) {
++#ifdef _WIN32
++    _putenv_s(name.c_str(), value.c_str());
++#else
++    if (value.empty()) {
++        unsetenv(name.c_str());
++    } else {
++        setenv(name.c_str(), value.c_str(), 1);
++    }
++#endif
++}
++
++std::string extract_json_string(const std::string &json, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) return "";
++    pos += search.size();
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    if (pos >= json.size() || json[pos] != '"') return "";
++    pos++;
++    std::string result;
++    while (pos < json.size()) {
++        if (json[pos] == '\\' && pos + 1 < json.size()) {
++            result += json[pos + 1];
++            pos += 2;
++        } else if (json[pos] == '"') {
++            break;
++        } else {
++            result += json[pos];
++            pos++;
++        }
++    }
++    return result;
++}
++
++std::vector<std::string> extract_json_string_array(const std::string &json, const std::string &key) {
++    std::vector<std::string> result;
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) return result;
++    pos += search.size();
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    if (pos >= json.size() || json[pos] != '[') return result;
++    pos++;
++    while (pos < json.size()) {
++        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n')) pos++;
++        if (pos >= json.size() || json[pos] == ']') break;
++        if (json[pos] == '"') {
++            pos++;
++            std::string val;
++            while (pos < json.size() && json[pos] != '"') {
++                if (json[pos] == '\\' && pos + 1 < json.size()) {
++                    val += json[pos + 1];
++                    pos += 2;
++                } else {
++                    val += json[pos];
++                    pos++;
++                }
++            }
++            if (pos < json.size()) pos++;
++            result.push_back(val);
++        }
++        while (pos < json.size() && (json[pos] == ',' || json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n')) pos++;
++    }
++    return result;
++}
++
++int main() {
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    system("mkdir -p brata_results");
++
++    std::ofstream results("brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int total = 0;
++    int passed = 0;
++    while (std::getline(corpus, line)) {
++        if (line.empty()) continue;
++
++        std::string case_id = extract_json_string(line, "case_id");
++        std::string subcommand = extract_json_string(line, "subcommand");
++        std::string env_var = extract_json_string(line, "env_var");
++        std::string env_value = extract_json_string(line, "env_value");
++        std::string expected = extract_json_string(line, "expected");
++        std::vector<std::string> args = extract_json_string_array(line, "args");
++
++        if (!env_var.empty()) {
++            set_env(env_var, env_value);
++        } else {
++            set_env("TEST_FILE", "");
++            set_env("SOME_FILE", "");
++        }
++
++        std::ostringstream result_json;
++        result_json << "{";
++        result_json << "\"case_id\":\"" << json_escape(case_id) << "\",";
++
++        bool ok = false;
++        int exit_code = 0;
++        std::string status = "error";
++        std::string exception_type;
++        std::string exception_msg;
++        std::string subcmd_used;
++        std::string env_used = env_var.empty() ? "none" : env_var;
++        std::string env_val_used = env_value.empty() ? "none" : env_value;
++
++        try {
++            CLI::App app("Test App");
++
++            // Sub1: has envname validator with ExistingFile check
++            auto *sub1 = app.add_subcommand("sub1", "First subcommand");
++            std::string file_path;
++            int sub1_val = 0;
++            std::string env_name = env_var.empty() ? "TEST_FILE" : env_var;
++            sub1->add_option("-f,--file", file_path)
++                ->envname(env_name)
++                ->check(CLI::ExistingFile);
++            sub1->add_option("--s1val", sub1_val);
++
++            // Sub2: no envname validator, has required option
++            auto *sub2 = app.add_subcommand("sub2", "Second subcommand");
++            int sub2_val = 0;
++            sub2->add_option("--s2val", sub2_val)->required();
++
++            // Sub3: no envname validator
++            auto *sub3 = app.add_subcommand("sub3", "Third subcommand");
++            int sub3_val = 0;
++            sub3->add_option("--s3val", sub3_val);
++
++            // Build parse args (must be reversed for CLI11)
++            std::vector<std::string> parse_args;
++            if (subcommand == "--help") {
++                parse_args.push_back("--help");
++                subcmd_used = "--help";
++            } else if (!subcommand.empty()) {
++                parse_args.push_back(subcommand);
++                subcmd_used = subcommand;
++            } else {
++                subcmd_used = "(none)";
++            }
++            for (const auto &a : args) {
++                parse_args.push_back(a);
++            }
++            // CLI11 expects args in REVERSE order
++            std::reverse(parse_args.begin(), parse_args.end());
++
++            app.parse(parse_args);
++
++            exit_code = 0;
++            status = "pass";
++            ok = (expected == "pass" || expected == "help");
++
++            if (expected == "validation_error") {
++                status = "fail";
++                exception_type = "missing_expected_error";
++                exception_msg = "Expected ValidationError but parse succeeded";
++            } else if (expected == "required_error") {
++                status = "fail";
++                exception_type = "missing_expected_error";
++                exception_msg = "Expected RequiredError but parse succeeded";
++            }
++
++        } catch (const CLI::ValidationError &e) {
++            exit_code = 1;
++            exception_type = "CLI::ValidationError";
++            exception_msg = e.what();
++            if (expected == "validation_error") {
++                ok = true;
++                status = "pass";
++            } else {
++                ok = false;
++                status = "fail";
++            }
++        } catch (const CLI::RequiredError &e) {
++            exit_code = 1;
++            exception_type = "CLI::RequiredError";
++            exception_msg = e.what();
++            if (expected == "required_error") {
++                ok = true;
++                status = "pass";
++            } else {
++                ok = false;
++                status = "fail";
++            }
++        } catch (const CLI::CallForHelp &e) {
++            exit_code = 0;
++            exception_type = "CLI::CallForHelp";
++            exception_msg = e.what();
++            if (expected == "help") {
++                ok = true;
++                status = "pass";
++            } else {
++                ok = false;
++                status = "fail";
++            }
++        } catch (const CLI::ParseError &e) {
++            exit_code = 1;
++            exception_type = "CLI::ParseError";
++            exception_msg = e.what();
++            ok = false;
++            status = "fail";
++        } catch (const std::exception &e) {
++            exit_code = 1;
++            exception_type = "std::exception";
++            exception_msg = e.what();
++            ok = false;
++            status = "error";
++        }
++
++        if (!env_var.empty()) {
++            set_env(env_var, "");
++        }
++
++        result_json << "\"ok\":" << (ok ? "true" : "false") << ",";
++        result_json << "\"exit_code\":" << exit_code << ",";
++        result_json << "\"status\":\"" << json_escape(status) << "\"";
++        if (!exception_type.empty()) {
++            result_json << ",\"exception_type\":\"" << json_escape(exception_type) << "\"";
++        }
++        if (!exception_msg.empty()) {
++            result_json << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++        }
++        result_json << ",\"serialized_outputs\":{";
++        result_json << "\"subcommand_invoked\":\"" << json_escape(subcmd_used) << "\"";
++        result_json << ",\"env_var\":\"" << json_escape(env_used) << "\"";
++        result_json << ",\"env_value\":\"" << json_escape(env_val_used) << "\"";
++        result_json << ",\"expected\":\"" << json_escape(expected) << "\"";
++        result_json << "}";
++        result_json << "}\n";
++
++        results << result_json.str();
++        if (ok) passed++;
++        else {
++            std::cout << "FAIL: " << case_id << " subcmd=" << subcmd_used
++                      << " expected=" << expected
++                      << " got=" << exception_type
++                      << " msg=" << exception_msg << std::endl;
++        }
++        total++;
++    }
++
++    results.close();
++
++    std::cout << "Results: " << passed << "/" << total << " passed" << std::endl;
++
++    // Always exit 0 so results are collected by the framework.
++    // Per-case pass/fail is indicated by the "ok" field in case_results.jsonl.
++    return 0;
++}

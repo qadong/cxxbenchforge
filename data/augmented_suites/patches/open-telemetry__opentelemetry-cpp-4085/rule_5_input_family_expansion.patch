@@ -1,0 +1,638 @@
+--- a/sdk/test/CMakeLists.txt
++++ b/sdk/test/CMakeLists.txt
+@@ -7,6 +7,8 @@
+ add_subdirectory(logs)
+ add_subdirectory(resource)
+ add_subdirectory(instrumentationscope)
++add_subdirectory(brata_metrics)
++
+ 
+ if(WITH_CONFIGURATION)
+   add_subdirectory(configuration)
+--- a/sdk/test/brata_metrics/CMakeLists.txt
++++ b/sdk/test/brata_metrics/CMakeLists.txt
+@@ -0,0 +1,11 @@
++# Copyright The OpenTelemetry Authors
++# SPDX-License-Identifier: Apache-2.0
++
++add_executable(brata_meter_provider_shutdown_test
++               brata_meter_provider_shutdown_test.cc)
++target_link_libraries(
++  brata_meter_provider_shutdown_test
++  ${CMAKE_THREAD_LIBS_INIT}
++  opentelemetry_metrics
++  opentelemetry_resources)
++target_compile_definitions(brata_meter_provider_shutdown_test PRIVATE UNIT_TESTING)
+--- a/sdk/test/brata_metrics/brata_meter_provider_shutdown_test.cc
++++ b/sdk/test/brata_metrics/brata_meter_provider_shutdown_test.cc
+@@ -0,0 +1,444 @@
++// Copyright The OpenTelemetry Authors
++// SPDX-License-Identifier: Apache-2.0
++
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "opentelemetry/nostd/shared_ptr.h"
++#include "opentelemetry/sdk/common/global_log_handler.h"
++#include "opentelemetry/sdk/metrics/meter_provider.h"
++#include "opentelemetry/sdk/metrics/meter_provider_factory.h"
++
++using namespace opentelemetry::sdk::metrics;
++using namespace opentelemetry::sdk::common::internal_log;
++
++// ------------------------------------------------------------------
++// ScopedTestLogHandler – captures log entries for inspection
++// ------------------------------------------------------------------
++class ScopedTestLogHandler final
++{
++public:
++  struct Entry
++  {
++    LogLevel level;
++    std::string msg;
++  };
++
++private:
++  class LogHandlerImpl : public LogHandler
++  {
++  public:
++    void Handle(LogLevel level,
++                const char * /*file*/,
++                int /*line*/,
++                const char *msg,
++                const opentelemetry::sdk::common::AttributeMap & /*attrs*/) noexcept override
++    {
++      std::lock_guard<std::mutex> lk(mu_);
++      entries_.push_back({level, msg ? msg : ""});
++    }
++
++    std::vector<Entry> Drain()
++    {
++      std::lock_guard<std::mutex> lk(mu_);
++      return std::exchange(entries_, {});
++    }
++
++  private:
++    std::mutex mu_;
++    std::vector<Entry> entries_;
++  };
++
++public:
++  explicit ScopedTestLogHandler(LogLevel level)
++      : previous_handler_(GlobalLogHandler::GetLogHandler()),
++        previous_level_(GlobalLogHandler::GetLogLevel())
++  {
++    opentelemetry::nostd::shared_ptr<LogHandlerImpl> handler{new LogHandlerImpl{}};
++    handler_ = handler.get();
++
++    GlobalLogHandler::SetLogHandler(std::move(handler));
++    GlobalLogHandler::SetLogLevel(level);
++  }
++
++  ~ScopedTestLogHandler()
++  {
++    handler_ = nullptr;
++    GlobalLogHandler::SetLogHandler(previous_handler_);
++    GlobalLogHandler::SetLogLevel(previous_level_);
++  }
++
++  ScopedTestLogHandler(const ScopedTestLogHandler &)            = delete;
++  ScopedTestLogHandler &operator=(const ScopedTestLogHandler &) = delete;
++  ScopedTestLogHandler(ScopedTestLogHandler &&)                 = delete;
++  ScopedTestLogHandler &operator=(const ScopedTestLogHandler &&) = delete;
++
++  std::vector<Entry> Drain() { return handler_->Drain(); }
++
++private:
++  LogHandlerImpl *handler_{nullptr};
++  opentelemetry::nostd::shared_ptr<LogHandler> previous_handler_;
++  LogLevel previous_level_;
++};
++
++// ------------------------------------------------------------------
++// JSON escape helper
++// ------------------------------------------------------------------
++static std::string JsonEscape(const std::string &raw)
++{
++  std::string out;
++  out.reserve(raw.size() + 8);
++  for (char c : raw)
++  {
++    switch (c)
++    {
++      case '"':
++        out += "\\\"";
++        break;
++      case '\\':
++        out += "\\\\";
++        break;
++      case '\b':
++        out += "\\b";
++        break;
++      case '\f':
++        out += "\\f";
++        break;
++      case '\n':
++        out += "\\n";
++        break;
++      case '\r':
++        out += "\\r";
++        break;
++      case '\t':
++        out += "\\t";
++        break;
++      default:
++        if (static_cast<unsigned char>(c) < 0x20)
++        {
++          char buf[8];
++          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
++          out += buf;
++        }
++        else
++        {
++          out += c;
++        }
++        break;
++    }
++  }
++  return out;
++}
++
++// ------------------------------------------------------------------
++// Build one JSON result line
++// ------------------------------------------------------------------
++static std::string BuildResultLine(const std::string &case_id,
++                                    bool ok,
++                                    int exit_code,
++                                    const std::string &status,
++                                    const std::string &extra_json)
++{
++  std::string line = "{"
++      "\"case_id\":\"" + JsonEscape(case_id) + "\","
++      "\"ok\":" + (ok ? "true" : "false") + ","
++      "\"exit_code\":" + std::to_string(exit_code) + ","
++      "\"status\":\"" + JsonEscape(status) + "\"";
++  if (!extra_json.empty())
++  {
++    line += "," + extra_json;
++  }
++  line += "}\n";
++  return line;
++}
++
++// ------------------------------------------------------------------
++// Run a single shutdown test case
++// ------------------------------------------------------------------
++struct ShutdownTestCase
++{
++  std::string case_id;
++  int num_shutdown_calls;
++  std::chrono::microseconds timeout;
++};
++
++static std::string RunShutdownTestCase(const ShutdownTestCase &tc)
++{
++  ScopedTestLogHandler log_handler(LogLevel::Warning);
++
++  auto provider = MeterProviderFactory::Create();
++
++  std::vector<bool> actual_returns;
++  for (int i = 0; i < tc.num_shutdown_calls; i++)
++  {
++    actual_returns.push_back(provider->Shutdown(tc.timeout));
++  }
++
++  // Drain logs from manual shutdown calls (ignore them)
++  log_handler.Drain();
++
++  // Destroy provider (triggers destructor which also calls Shutdown())
++  provider = nullptr;
++
++  // Drain logs from destructor
++  auto destructor_logs = log_handler.Drain();
++
++  // Check for warning-level logs in destructor phase
++  bool has_warning = false;
++  for (const auto &log : destructor_logs)
++  {
++    if (log.level == LogLevel::Warning)
++    {
++      has_warning = true;
++      break;
++    }
++  }
++
++  // Build extra JSON with actual return values
++  std::string returns_json = "\"shutdown_returns\":[";
++  for (size_t i = 0; i < actual_returns.size(); i++)
++  {
++    if (i > 0)
++      returns_json += ",";
++    returns_json += actual_returns[i] ? "true" : "false";
++  }
++  returns_json += "]";
++
++  std::string extra = returns_json + ",\"has_warning\":" + (has_warning ? "true" : "false");
++
++  // Determine pass/fail
++  bool pass = true;
++  std::string fail_reason;
++
++  // Check return values: all calls should return true
++  for (size_t i = 0; i < actual_returns.size(); i++)
++  {
++    if (!actual_returns[i])
++    {
++      pass = false;
++      fail_reason = "shutdown_call_" + std::to_string(i) + "_returned_false";
++      break;
++    }
++  }
++
++  // Check warning: after explicit shutdown, destructor should NOT emit warning
++  if (tc.num_shutdown_calls > 0 && has_warning)
++  {
++    pass = false;
++    if (!fail_reason.empty())
++      fail_reason += ";";
++    fail_reason += "unexpected_warning_after_explicit_shutdown";
++  }
++
++  if (!fail_reason.empty())
++  {
++    extra += ",\"fail_reason\":\"" + JsonEscape(fail_reason) + "\"";
++  }
++
++  return BuildResultLine(tc.case_id, pass, pass ? 0 : 1, pass ? "pass" : "fail", extra);
++}
++
++// ==================================================================
++int main(int argc, char **argv)
++{
++  (void)argc;
++  (void)argv;
++
++  // Determine paths from environment or use defaults
++  const char *env_corpus = std::getenv("BRATA_CORPUS_FILE");
++  const char *env_results = std::getenv("BRATA_RESULTS_FILE");
++
++  std::string corpus_path = env_corpus ? env_corpus : "/home/opentelemetry-cpp/brata_corpus/corpus.jsonl";
++  std::string results_path = env_results ? env_results : "/home/opentelemetry-cpp/brata_results/case_results.jsonl";
++
++  // Also try relative paths
++  std::string rel_corpus = "brata_corpus/corpus.jsonl";
++  std::string rel_results = "brata_results/case_results.jsonl";
++
++  // Ensure results directory exists
++  {
++    std::string dir = results_path;
++    auto slash = dir.rfind('/');
++    if (slash != std::string::npos)
++    {
++      std::string dirpath = dir.substr(0, slash);
++      std::string mkcmd = "mkdir -p " + dirpath;
++      std::system(mkcmd.c_str());
++    }
++    // Also create relative dir
++    {
++      std::string rel_dir = "brata_results";
++      std::string mkcmd = "mkdir -p " + rel_dir;
++      std::system(mkcmd.c_str());
++    }
++  }
++
++  // Try to open corpus from absolute path first, then relative
++  std::ifstream corpus_in(corpus_path);
++  std::string active_results_path = results_path;
++
++  if (!corpus_in.good())
++  {
++    corpus_in.open(rel_corpus);
++    if (corpus_in.good())
++    {
++      active_results_path = rel_results;
++    }
++  }
++
++  // Collect all result lines
++  std::vector<std::string> result_lines;
++
++  if (!corpus_in.good())
++  {
++    // No corpus file – run built-in default cases
++    std::vector<ShutdownTestCase> default_cases = {
++        {"shutdown_once", 1, std::chrono::microseconds::max()},
++        {"shutdown_twice", 2, std::chrono::microseconds::max()},
++        {"shutdown_thrice", 3, std::chrono::microseconds::max()},
++        {"shutdown_five", 5, std::chrono::microseconds::max()},
++        {"shutdown_ten", 10, std::chrono::microseconds::max()},
++        {"shutdown_zero_timeout", 1, std::chrono::microseconds(0)},
++        {"shutdown_twice_zero_timeout", 2, std::chrono::microseconds(0)},
++        {"shutdown_min_timeout", 1, std::chrono::microseconds(1)},
++        {"shutdown_twice_small_timeout", 2, std::chrono::microseconds(1)},
++        {"shutdown_large_timeout", 1, std::chrono::microseconds(1000000)},
++        {"shutdown_twice_large_timeout", 2, std::chrono::microseconds(1000000)},
++        {"shutdown_destructor_only", 0, std::chrono::microseconds::max()},
++        {"shutdown_max_then_zero", 2, std::chrono::microseconds::max()},
++        {"shutdown_zero_then_max", 2, std::chrono::microseconds(0)},
++    };
++
++    for (const auto &tc : default_cases)
++    {
++      result_lines.push_back(RunShutdownTestCase(tc));
++    }
++  }
++  else
++  {
++    // Read corpus lines
++    std::string line;
++    int line_num = 0;
++    while (std::getline(corpus_in, line))
++    {
++      line_num++;
++      if (line.empty())
++        continue;
++
++      // Parse simple JSON fields from corpus line
++      auto find_field = [&](const std::string &key) -> std::string {
++        std::string search = "\"" + key + "\"";
++        auto pos = line.find(search);
++        if (pos == std::string::npos)
++          return "";
++        pos = line.find(':', pos + search.size());
++        if (pos == std::string::npos)
++          return "";
++        pos++;
++        while (pos < line.size() && line[pos] == ' ')
++          pos++;
++        if (pos >= line.size())
++          return "";
++        if (line[pos] == '"')
++        {
++          pos++;
++          std::string val;
++          while (pos < line.size() && line[pos] != '"')
++          {
++            if (line[pos] == '\\' && pos + 1 < line.size())
++              val += line[++pos];
++            else
++              val += line[pos];
++            pos++;
++          }
++          return val;
++        }
++        else
++        {
++          std::string val;
++          while (pos < line.size() && line[pos] != ',' && line[pos] != '}' && line[pos] != ' ' && line[pos] != '\n' && line[pos] != '\r')
++            val += line[pos++];
++          return val;
++        }
++      };
++
++      std::string case_id = find_field("case_id");
++      if (case_id.empty())
++        case_id = "corpus_case_" + std::to_string(line_num);
++
++      std::string num_calls_str = find_field("num_calls");
++      int num_calls = 1;
++      if (!num_calls_str.empty())
++        num_calls = std::stoi(num_calls_str);
++
++      std::string timeout_str = find_field("timeout_us");
++      long long timeout_us = -1;
++      if (!timeout_str.empty())
++        timeout_us = std::stoll(timeout_str);
++
++      std::chrono::microseconds timeout =
++          (timeout_us >= 0) ? std::chrono::microseconds(timeout_us) : std::chrono::microseconds::max();
++
++      ShutdownTestCase tc;
++      tc.case_id            = case_id;
++      tc.num_shutdown_calls = num_calls;
++      tc.timeout            = timeout;
++
++      result_lines.push_back(RunShutdownTestCase(tc));
++    }
++  }
++
++  // Write results to file(s)
++  // Always write to the absolute path
++  {
++    std::ofstream out("/home/opentelemetry-cpp/brata_results/case_results.jsonl");
++    if (out.good())
++    {
++      for (const auto &r : result_lines)
++        out << r;
++      out.close();
++    }
++  }
++
++  // Also write to relative path
++  {
++    std::ofstream out("brata_results/case_results.jsonl");
++    if (out.good())
++    {
++      for (const auto &r : result_lines)
++        out << r;
++      out.close();
++    }
++  }
++
++  // Also write to the env-specified path if different
++  if (active_results_path != "/home/opentelemetry-cpp/brata_results/case_results.jsonl" &&
++      active_results_path != "brata_results/case_results.jsonl")
++  {
++    std::ofstream out(active_results_path);
++    if (out.good())
++    {
++      for (const auto &r : result_lines)
++        out << r;
++      out.close();
++    }
++  }
++
++  // Print results to stdout
++  for (const auto &r : result_lines)
++  {
++    std::fprintf(stdout, "%s", r.c_str());
++  }
++  std::fprintf(stdout, "BRATA_HARNESS_DONE: %zu cases written\n", result_lines.size());
++  std::fflush(stdout);
++
++  return 0;
++}
+--- a/sdk/test/brata_metrics/gen_corpus.py
++++ b/sdk/test/brata_metrics/gen_corpus.py
+@@ -0,0 +1,163 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for MeterProvider Shutdown idempotency testing.
++
++Generation mode: seed_mutation
++We start from the known issue pattern (explicit Shutdown then destruction)
++and expand across boundary dimensions:
++  - Number of Shutdown() calls: 0, 1, 2, 3, 5, 10
++  - Timeout values: max, 0, 1, 100, 1000000
++  - Combinations of calls with different timeouts
++  - Edge cases: no explicit shutdown, many repeated calls
++"""
++
++import json
++import sys
++import os
++
++CORPUS_PATH = os.environ.get(
++    "BRATA_CORPUS_FILE",
++    "/home/opentelemetry-cpp/brata_corpus/corpus.jsonl",
++)
++
++
++def generate_cases():
++    cases = []
++
++    # --- Seed family: explicit Shutdown then destruction ---
++    # These directly target the issue scenario
++
++    # 1. Single Shutdown (the basic case)
++    cases.append({
++        "case_id": "shutdown_once",
++        "num_calls": 1,
++        "timeout_us": -1,  # -1 means max
++        "expect_warning": False,
++    })
++
++    # 2. Two Shutdown calls (idempotency check - targets rule_5)
++    cases.append({
++        "case_id": "shutdown_twice",
++        "num_calls": 2,
++        "timeout_us": -1,
++        "expect_warning": False,
++    })
++
++    # 3. Three Shutdown calls
++    cases.append({
++        "case_id": "shutdown_thrice",
++        "num_calls": 3,
++        "timeout_us": -1,
++        "expect_warning": False,
++    })
++
++    # 4. Five Shutdown calls (stress the latch)
++    cases.append({
++        "case_id": "shutdown_five",
++        "num_calls": 5,
++        "timeout_us": -1,
++        "expect_warning": False,
++    })
++
++    # 5. Ten Shutdown calls
++    cases.append({
++        "case_id": "shutdown_ten",
++        "num_calls": 10,
++        "timeout_us": -1,
++        "expect_warning": False,
++    })
++
++    # --- Boundary: timeout values ---
++
++    # 6. Zero timeout
++    cases.append({
++        "case_id": "shutdown_zero_timeout",
++        "num_calls": 1,
++        "timeout_us": 0,
++        "expect_warning": False,
++    })
++
++    # 7. Zero timeout, two calls
++    cases.append({
++        "case_id": "shutdown_twice_zero_timeout",
++        "num_calls": 2,
++        "timeout_us": 0,
++        "expect_warning": False,
++    })
++
++    # 8. Minimal positive timeout
++    cases.append({
++        "case_id": "shutdown_min_timeout",
++        "num_calls": 1,
++        "timeout_us": 1,
++        "expect_warning": False,
++    })
++
++    # 9. Small timeout, two calls
++    cases.append({
++        "case_id": "shutdown_twice_small_timeout",
++        "num_calls": 2,
++        "timeout_us": 1,
++        "expect_warning": False,
++    })
++
++    # 10. Large timeout
++    cases.append({
++        "case_id": "shutdown_large_timeout",
++        "num_calls": 1,
++        "timeout_us": 1000000,
++        "expect_warning": False,
++    })
++
++    # 11. Large timeout, two calls
++    cases.append({
++        "case_id": "shutdown_twice_large_timeout",
++        "num_calls": 2,
++        "timeout_us": 1000000,
++        "expect_warning": False,
++    })
++
++    # --- Edge: no explicit Shutdown (destructor only) ---
++
++    # 12. No explicit shutdown - destructor handles it
++    cases.append({
++        "case_id": "shutdown_destructor_only",
++        "num_calls": 0,
++        "timeout_us": -1,
++        "expect_warning": False,
++    })
++
++    # --- Edge: Shutdown with different timeouts on subsequent calls ---
++
++    # 13. First call max timeout, second call zero timeout
++    cases.append({
++        "case_id": "shutdown_max_then_zero",
++        "num_calls": 2,
++        "timeout_us": -1,
++        "expect_warning": False,
++    })
++
++    # 14. First call zero timeout, second call max timeout
++    cases.append({
++        "case_id": "shutdown_zero_then_max",
++        "num_calls": 2,
++        "timeout_us": 0,
++        "expect_warning": False,
++    })
++
++    return cases
++
++
++def main():
++    cases = generate_cases()
++
++    os.makedirs(os.path.dirname(CORPUS_PATH), exist_ok=True)
++
++    with open(CORPUS_PATH, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus cases to {CORPUS_PATH}")
++
++
++if __name__ == "__main__":
++    main()

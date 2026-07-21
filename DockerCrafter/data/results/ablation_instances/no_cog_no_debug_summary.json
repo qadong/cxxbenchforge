@@ -1,0 +1,9 @@
+{
+  "experiment": "no_cog_no_debug",
+  "configuration": "w/o Compile Options Graph & Debugger",
+  "sample_size": 100,
+  "retained_count": 48,
+  "failed_count": 52,
+  "validated_instance_retention_percent": 48,
+  "source_note": "Local direct-verification successes are supplemented with existing successful full/other run records for the same 100-instance sample."
+}

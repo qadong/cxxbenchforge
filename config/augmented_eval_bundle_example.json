@@ -1,0 +1,63 @@
+{
+  "description": "Augmented evaluation bundle: take the union of normal-mode successful repairs, then evaluate those repaired instances against augmented tests.",
+  "base_input": "build_success_gpt_qwen5.jsonl",
+  "subset_out": "results/build_success_gpt_qwen5_normal_pass_union.jsonl",
+  "normal_results": [
+    {
+      "name": "qwen3",
+      "path": "results/eval_normal_mswe_qwen3_full/normal/results.jsonl"
+    },
+    {
+      "name": "gpt5",
+      "path": "results/eval_normal_mswe_gpt5_full/normal/results.jsonl"
+    },
+    {
+      "name": "ds_v4_flash",
+      "path": "results/eval_normal_mswe_ds_v4_flash_full/normal/results.jsonl"
+    }
+  ],
+  "strengthening_dirs": [
+    "outputs/full_behavior_mutation_pipeline_0_10_strengthening_rerun_clean_jobs2_20260515",
+    "outputs/full_behavior_mutation_pipeline_21_30/strengthening",
+    "outputs/full_behavior_mutation_pipeline_31_40_shared_explore/strengthening",
+    "outputs/full_behavior_mutation_pipeline_41_50_shared_explore/strengthening",
+    "outputs/full_behavior_mutation_pipeline_41_60_scanjobs4/strengthening"
+  ],
+  "manifest": {
+    "policy": "non-vacuous",
+    "default_eval_cmd": "",
+    "out": "results/aug_suite_manifest_non_vacuous.jsonl"
+  },
+  "eval_common": {
+    "gold_cache_dir": "results/eval_augmented_gold_cache",
+    "repo_dir_template": "/home/{project_name}",
+    "image_namespace": "dongqa930",
+    "docker_network": "host",
+    "eval_cmd": "",
+    "aug_eval_cmd": "",
+    "jobs": 4,
+    "timeout": 7200,
+    "open_file_limit": 4096,
+    "aug_compare_output": false,
+    "no_gold_cache": false,
+    "no_sanitize_build_run": false,
+    "force_rerun": true
+  },
+  "prediction_runs": [
+    {
+      "name": "qwen3",
+      "predictions": "model_patches/mswe_qwen3_patch.jsonl",
+      "out_dir": "results/eval_augmented_mswe_qwen3_on_normal_pass_union"
+    },
+    {
+      "name": "gpt5",
+      "predictions": "model_patches/mswe_gpt-5_patch.jsonl",
+      "out_dir": "results/eval_augmented_mswe_gpt5_on_normal_pass_union"
+    },
+    {
+      "name": "ds_v4_flash",
+      "predictions": "model_patches/mswe_ds_v4_flash_patch.jsonl",
+      "out_dir": "results/eval_augmented_mswe_ds_v4_flash_on_normal_pass_union"
+    }
+  ]
+}

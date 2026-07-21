@@ -1,0 +1,657 @@
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,284 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing negative float parsing without leading zero.
++
++Generation mode: grammar_based with seed_mutation
++We generate test cases covering boundary families for the _recognize function's
++handling of tokens starting with '-.' or '+.' (negative/positive floats without leading zero).
++
++The key behavior tested: tokens like '-.2' should be recognized as numeric values (NONE classifier)
++rather than as short options (SHORT classifier), unless a conflicting short option exists.
++"""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++
++def make_case(case_id, args, expected_values=None, expect_exception=False, exception_type=None,
++              description="", conflict_option=None):
++    """Create a corpus case entry."""
++    case = {
++        "case_id": case_id,
++        "args": args,
++        "description": description,
++        "expected_values": expected_values if expected_values else [],
++        "expect_exception": expect_exception,
++        "exception_type": exception_type if exception_type else "",
++    }
++    if conflict_option:
++        case["conflict_option"] = conflict_option
++    return case
++
++
++def generate_cases():
++    cases = []
++
++    # ============================================================
++    # Boundary Family 1: Negative floats without leading zero (-.X)
++    # ============================================================
++    cases.append(make_case(
++        "neg_float_no_leading_zero_1", ["--fp", "-.2"],
++        expected_values=[-0.2],
++        description="Negative float -.2 should parse as -0.2"
++    ))
++    cases.append(make_case(
++        "neg_float_no_leading_zero_2", ["--fp", "-.5"],
++        expected_values=[-0.5],
++        description="Negative float -.5 should parse as -0.5"
++    ))
++    cases.append(make_case(
++        "neg_float_no_leading_zero_3", ["--fp", "-.01"],
++        expected_values=[-0.01],
++        description="Negative float -.01 should parse as -0.01"
++    ))
++    cases.append(make_case(
++        "neg_float_no_leading_zero_4", ["--fp", "-.3251"],
++        expected_values=[-0.3251],
++        description="Negative float -.3251 should parse as -0.3251"
++    ))
++    cases.append(make_case(
++        "neg_float_no_leading_zero_5", ["--fp", "-.9"],
++        expected_values=[-0.9],
++        description="Negative float -.9 should parse as -0.9"
++    ))
++    cases.append(make_case(
++        "neg_float_no_leading_zero_6", ["--fp", "-.0"],
++        expected_values=[0.0],
++        description="Negative float -.0 should parse as 0.0"
++    ))
++    cases.append(make_case(
++        "neg_float_no_leading_zero_7", ["--fp", "-.0001"],
++        expected_values=[-0.0001],
++        description="Negative float -.0001 should parse as -0.0001"
++    ))
++
++    # ============================================================
++    # Boundary Family 2: Positive floats without leading zero (+.X)
++    # ============================================================
++    cases.append(make_case(
++        "pos_float_no_leading_zero_1", ["--fp", "+.2"],
++        expected_values=[0.2],
++        description="Positive float +.2 should parse as 0.2"
++    ))
++    cases.append(make_case(
++        "pos_float_no_leading_zero_2", ["--fp", "+.5"],
++        expected_values=[0.5],
++        description="Positive float +.5 should parse as 0.5"
++    ))
++    cases.append(make_case(
++        "pos_float_no_leading_zero_3", ["--fp", "+.01"],
++        expected_values=[0.01],
++        description="Positive float +.01 should parse as 0.01"
++    ))
++    cases.append(make_case(
++        "pos_float_no_leading_zero_4", ["--fp", "+.3251"],
++        expected_values=[0.3251],
++        description="Positive float +.3251 should parse as 0.3251"
++    ))
++    cases.append(make_case(
++        "pos_float_no_leading_zero_5", ["--fp", "+.0"],
++        expected_values=[0.0],
++        description="Positive float +.0 should parse as 0.0"
++    ))
++
++    # ============================================================
++    # Boundary Family 3: Standard negative floats (with leading zero)
++    # ============================================================
++    cases.append(make_case(
++        "std_neg_float_1", ["--fp", "-0.5"],
++        expected_values=[-0.5],
++        description="Standard negative float -0.5"
++    ))
++    cases.append(make_case(
++        "std_neg_float_2", ["--fp", "-0.01"],
++        expected_values=[-0.01],
++        description="Standard negative float -0.01"
++    ))
++    cases.append(make_case(
++        "std_neg_float_3", ["--fp", "-3.14159"],
++        expected_values=[-3.14159],
++        description="Standard negative float -3.14159"
++    ))
++
++    # ============================================================
++    # Boundary Family 4: Multiple values including -.X format
++    # ============================================================
++    cases.append(make_case(
++        "multi_values_mixed_1", ["--fp", "12.7", "-.5"],
++        expected_values=[12.7, -0.5],
++        description="Multiple values: 12.7 and -.5"
++    ))
++    cases.append(make_case(
++        "multi_values_mixed_2", ["--fp", "-.7", "+.5"],
++        expected_values=[-0.7, 0.5],
++        description="Multiple values: -.7 and +.5"
++    ))
++    cases.append(make_case(
++        "multi_values_mixed_3", ["--fp", "1", "-.2", "3"],
++        expected_values=[1.0, -0.2, 3.0],
++        description="Multiple values: 1, -.2, 3"
++    ))
++    cases.append(make_case(
++        "multi_values_mixed_4", ["--fp", "-.1", "-.2", "-.3"],
++        expected_values=[-0.1, -0.2, -0.3],
++        description="Multiple values: -.1, -.2, -.3"
++    ))
++
++    # ============================================================
++    # Boundary Family 5: Scientific notation without leading zero
++    # ============================================================
++    cases.append(make_case(
++        "sci_neg_no_leading_zero_1", ["--fp", "-.5e2"],
++        expected_values=[-50.0],
++        description="Scientific notation -.5e2 should parse as -50.0"
++    ))
++    cases.append(make_case(
++        "sci_neg_no_leading_zero_2", ["--fp", "-.5e-2"],
++        expected_values=[-0.005],
++        description="Scientific notation -.5e-2 should parse as -0.005"
++    ))
++    cases.append(make_case(
++        "sci_pos_no_leading_zero_1", ["--fp", "+.5e2"],
++        expected_values=[50.0],
++        description="Scientific notation +.5e2 should parse as 50.0"
++    ))
++    cases.append(make_case(
++        "sci_pos_no_leading_zero_2", ["--fp", "+.5e-2"],
++        expected_values=[0.005],
++        description="Scientific notation +.5e-2 should parse as 0.005"
++    ))
++
++    # ============================================================
++    # Boundary Family 6: Edge cases - malformed / boundary inputs
++    # ============================================================
++    cases.append(make_case(
++        "edge_just_dot", ["--fp", "-."],
++        expect_exception=True, exception_type="CLI::ConversionError",
++        description="Just '-.' is not a valid float, should throw ConversionError"
++    ))
++    cases.append(make_case(
++        "edge_just_plus_dot", ["--fp", "+."],
++        expect_exception=True, exception_type="CLI::ConversionError",
++        description="Just '+.' is not a valid float, should throw ConversionError"
++    ))
++    cases.append(make_case(
++        "edge_just_minus", ["--fp", "-"],
++        expect_exception=True, exception_type="CLI::ConversionError",
++        description="Just '-' is not a valid float, should throw ConversionError"
++    ))
++    cases.append(make_case(
++        "edge_just_dot_alone", ["--fp", "."],
++        expect_exception=True, exception_type="CLI::ConversionError",
++        description="Just '.' is not a valid float, should throw ConversionError"
++    ))
++
++    # ============================================================
++    # Boundary Family 7: Conflicting short option '-.' defined
++    # ============================================================
++    # CRITICAL for mutant detection:
++    # When a short option '-.' is defined, the golden patch correctly classifies '-.5'
++    # as SHORT (option '-.' with value '5'), because get_option_no_throw("-.") finds it.
++    # The mutant always returns NONE for '-.' followed by digit, regardless of whether
++    # '-.' is a defined option.
++    #
++    # The C++ harness checks for conflict_option field and adds '-.' as a string option.
++    # Golden: '-.5' is SHORT → '-.' gets value '5', no error
++    # Mutant: '-.5' is NONE → treated as positional, ExtrasError thrown
++    cases.append(make_case(
++        "conflict_dot_option_string", ["-.5"],
++        expected_values=[],
++        description="With '-.' defined as string option, '-.5' should be consumed by '-.' option",
++        conflict_option="string"
++    ))
++    cases.append(make_case(
++        "conflict_dot_option_with_fp", ["--fp", "1.0", "-.5"],
++        expected_values=[1.0],
++        description="With '-.' defined and --fp present, '-.5' should be consumed by '-.' option",
++        conflict_option="string"
++    ))
++    cases.append(make_case(
++        "conflict_dot_flag", ["-.5"],
++        expected_values=[],
++        description="With '-.' defined as a flag, '-.5' should be consumed by '-.' flag",
++        conflict_option="flag"
++    ))
++
++    # ============================================================
++    # Boundary Family 8: Large/small values without leading zero
++    # ============================================================
++    cases.append(make_case(
++        "large_neg_no_leading_zero", ["--fp", "-.9999999"],
++        expected_values=[-0.9999999],
++        description="Large negative -.9999999"
++    ))
++    cases.append(make_case(
++        "tiny_neg_no_leading_zero", ["--fp", "-.0000001"],
++        expected_values=[-0.0000001],
++        description="Tiny negative -.0000001"
++    ))
++
++    # ============================================================
++    # Boundary Family 9: Standard positive floats
++    # ============================================================
++    cases.append(make_case(
++        "std_pos_float_1", ["--fp", "3.14159"],
++        expected_values=[3.14159],
++        description="Standard positive float 3.14159"
++    ))
++    cases.append(make_case(
++        "std_pos_float_2", ["--fp", "+1.0"],
++        expected_values=[1.0],
++        description="Standard positive float +1.0"
++    ))
++
++    # ============================================================
++    # Boundary Family 10: Integer values
++    # ============================================================
++    cases.append(make_case(
++        "int_values_1", ["--fp", "42"],
++        expected_values=[42.0],
++        description="Integer 42 should parse as 42.0"
++    ))
++    cases.append(make_case(
++        "int_values_2", ["--fp", "-42"],
++        expected_values=[-42.0],
++        description="Negative integer -42 should parse as -42.0"
++    ))
++
++    return cases
++
++
++def main():
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++    cases = generate_cases()
++
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} test cases to {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_replay.py
++++ b/tests/brata_replay.py
+@@ -0,0 +1,367 @@
++#!/usr/bin/env python3
++"""
++BRATA replay harness for CLI11 negative float parsing without leading zero.
++
++Reads corpus.jsonl, creates a CLI11 App with a float option, parses the args,
++and writes case_results.jsonl with semantic observations.
++"""
++import json
++import os
++import subprocess
++import sys
++
++CORPUS_FILE = "brata_corpus/corpus.jsonl"
++RESULTS_FILE = "brata_results/case_results.jsonl"
++
++# C++ test harness source - compiled on the fly
++CPP_HARNESS_SRC = r'''
++#include <iostream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cmath>
++#include "CLI/CLI.hpp"
++
++std::string json_escape(const std::string& s) {
++    std::string out;
++    for(char c : s) {
++        switch(c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++std::string double_to_json(double d) {
++    if(std::isnan(d)) return "NaN";
++    if(std::isinf(d)) return d > 0 ? "Infinity" : "-Infinity";
++    char buf[64];
++    snprintf(buf, sizeof(buf), "%.17g", d);
++    return buf;
++}
++
++// Simple helper to extract a JSON string value by key
++std::string extract_json_string(const std::string& json, const std::string& key) {
++    auto pos = json.find("\"" + key + "\"");
++    if(pos == std::string::npos) return "";
++    auto colon = json.find(':', pos);
++    if(colon == std::string::npos) return "";
++    // Skip whitespace
++    auto start = colon + 1;
++    while(start < json.size() && (json[start] == ' ' || json[start] == '\t')) start++;
++    if(start >= json.size()) return "";
++    if(json[start] == '"') {
++        start++;
++        std::string val;
++        while(start < json.size() && json[start] != '"') {
++            if(json[start] == '\\' && start + 1 < json.size()) {
++                start++;
++            }
++            val += json[start];
++            start++;
++        }
++        return val;
++    }
++    // Not a string value
++    return "";
++}
++
++int main(int argc, char* argv[]) {
++    if(argc < 2) {
++        std::cerr << "Usage: test_harness <json_case>" << std::endl;
++        return 1;
++    }
++
++    std::string json_input = argv[1];
++
++    // Parse JSON manually to extract fields
++    auto args_pos = json_input.find("\"args\"");
++    if(args_pos == std::string::npos) {
++        std::cerr << "ERROR: no args in json" << std::endl;
++        return 1;
++    }
++
++    auto array_start = json_input.find('[', args_pos);
++    if(array_start == std::string::npos) {
++        std::cerr << "ERROR: no array in json" << std::endl;
++        return 1;
++    }
++
++    auto array_end = json_input.find(']', array_start);
++    if(array_end == std::string::npos) {
++        std::cerr << "ERROR: no array end in json" << std::endl;
++        return 1;
++    }
++
++    std::string args_str = json_input.substr(array_start + 1, array_end - array_start - 1);
++
++    std::vector<std::string> args;
++    size_t pos = 0;
++    while(pos < args_str.size()) {
++        while(pos < args_str.size() && (args_str[pos] == ' ' || args_str[pos] == ',' || args_str[pos] == '\t' || args_str[pos] == '\n' || args_str[pos] == '\r')) {
++            pos++;
++        }
++        if(pos >= args_str.size()) break;
++
++        if(args_str[pos] == '"') {
++            pos++;
++            std::string val;
++            while(pos < args_str.size() && args_str[pos] != '"') {
++                if(args_str[pos] == '\\' && pos + 1 < args_str.size()) {
++                    pos++;
++                    if(args_str[pos] == '"') val += '"';
++                    else if(args_str[pos] == '\\') val += '\\';
++                    else if(args_str[pos] == 'n') val += '\n';
++                    else { val += '\\'; val += args_str[pos]; }
++                } else {
++                    val += args_str[pos];
++                }
++                pos++;
++            }
++            if(pos < args_str.size()) pos++;
++            args.push_back(val);
++        } else {
++            pos++;
++        }
++    }
++
++    // Extract expect_exception
++    bool expect_exception = false;
++    auto exc_pos = json_input.find("\"expect_exception\"");
++    if(exc_pos != std::string::npos) {
++        auto colon_pos = json_input.find(':', exc_pos);
++        if(colon_pos != std::string::npos) {
++            for(size_t i = colon_pos + 1; i < json_input.size(); i++) {
++                if(json_input[i] == 't') { expect_exception = true; break; }
++                if(json_input[i] == 'f') { break; }
++            }
++        }
++    }
++
++    // Extract conflict_option
++    std::string conflict_option = extract_json_string(json_input, "conflict_option");
++
++    // Set up CLI11 app
++    CLI::App app("Test app");
++    std::vector<double> float_values;
++    app.add_option("--fp", float_values, "Float values");
++
++    // Add conflict option '-.' if specified
++    std::string dot_str_value;
++    std::string dot_flag_value;
++    bool has_conflict = false;
++
++    if(conflict_option == "string") {
++        app.add_option("-.", dot_str_value, "Conflict option '-.'");
++        has_conflict = true;
++    } else if(conflict_option == "flag") {
++        app.add_flag("-.", dot_flag_value, "Conflict flag '-.'");
++        has_conflict = true;
++    }
++
++    // Build argc/argv
++    std::vector<const char*> cargs;
++    cargs.push_back("test_prog");
++    for(const auto& a : args) {
++        cargs.push_back(a.c_str());
++    }
++
++    std::string exception_type;
++    std::string exception_msg;
++    bool caught_exception = false;
++    int exit_code = 0;
++    std::vector<double> result_values;
++
++    try {
++        app.parse(static_cast<int>(cargs.size()), cargs.data());
++        result_values = float_values;
++    } catch(const CLI::Error& e) {
++        caught_exception = true;
++        exception_type = e.get_name();
++        exception_msg = e.what();
++        exit_code = e.get_exit_code();
++    } catch(const std::exception& e) {
++        caught_exception = true;
++        exception_type = "std::exception";
++        exception_msg = e.what();
++        exit_code = 1;
++    } catch(...) {
++        caught_exception = true;
++        exception_type = "unknown";
++        exception_msg = "unknown exception";
++        exit_code = 1;
++    }
++
++    // Output JSON result
++    std::cout << "{";
++    std::cout << "\"ok\": " << (caught_exception ? "false" : "true") << ", ";
++    std::cout << "\"exit_code\": " << exit_code << ", ";
++
++    if(caught_exception) {
++        std::cout << "\"status\": \"fail\", ";
++        std::cout << "\"exception_type\": \"" << json_escape(exception_type) << "\", ";
++        std::cout << "\"exception_msg\": \"" << json_escape(exception_msg) << "\"";
++    } else {
++        std::cout << "\"status\": \"pass\", ";
++        std::cout << "\"numeric_outputs\": {";
++        std::cout << "\"result_values\": [";
++        for(size_t i = 0; i < result_values.size(); i++) {
++            if(i > 0) std::cout << ", ";
++            std::cout << double_to_json(result_values[i]);
++        }
++        std::cout << "]";
++        // Report conflict option values
++        if(has_conflict) {
++            std::cout << ", \"dot_str_value\": \"" << json_escape(dot_str_value) << "\"";
++            std::cout << ", \"dot_flag_value\": \"" << json_escape(dot_flag_value) << "\"";
++        }
++        std::cout << "}";
++    }
++
++    std::cout << "}" << std::endl;
++    return 0;
++}
++'''
++
++
++def build_harness():
++    """Compile the C++ test harness."""
++    src_path = "tests/brata_harness.cpp"
++    bin_path = "tests/brata_harness"
++
++    # Write source
++    with open(src_path, "w") as f:
++        f.write(CPP_HARNESS_SRC)
++
++    # Compile
++    result = subprocess.run(
++        ["g++", "-std=c++11", "-I", "include", "-o", bin_path, src_path],
++        capture_output=True, text=True
++    )
++    if result.returncode != 0:
++        print(f"Compilation failed: {result.stderr}", file=sys.stderr)
++        sys.exit(1)
++    print(f"Built {bin_path}")
++    return bin_path
++
++
++def main():
++    # Handle --build-only flag
++    if len(sys.argv) > 1 and sys.argv[1] == "--build-only":
++        build_harness()
++        return
++
++    os.makedirs("brata_results", exist_ok=True)
++
++    # Build the C++ harness
++    harness_bin = build_harness()
++
++    # Read corpus
++    with open(CORPUS_FILE, "r") as f:
++        lines = f.readlines()
++
++    results = []
++    for line in lines:
++        line = line.strip()
++        if not line:
++            continue
++        try:
++            case = json.loads(line)
++        except json.JSONDecodeError as e:
++            print(f"Invalid JSON in corpus: {e}", file=sys.stderr)
++            continue
++
++        case_id = case.get("case_id", "unknown")
++        expected_values = case.get("expected_values", [])
++        expect_exception = case.get("expect_exception", False)
++        expected_exception_type = case.get("exception_type", "")
++        conflict_option = case.get("conflict_option", "")
++
++        # Run the test program with the JSON case as argument
++        proc = subprocess.run(
++            [harness_bin, line],
++            capture_output=True, text=True, timeout=10
++        )
++
++        # Parse the output JSON
++        try:
++            result = json.loads(proc.stdout.strip())
++        except (json.JSONDecodeError, ValueError):
++            result = {
++                "ok": False,
++                "exit_code": proc.returncode,
++                "status": "error",
++                "exception_type": "parse_error",
++                "exception_msg": (proc.stderr[:200] if proc.stderr else "Could not parse output")
++            }
++
++        result["case_id"] = case_id
++
++        # Determine pass/fail based on expected behavior
++        if expect_exception:
++            if result.get("status") == "fail" and result.get("exception_type", ""):
++                if expected_exception_type:
++                    if expected_exception_type in result.get("exception_type", ""):
++                        result["status"] = "pass"
++                        result["ok"] = True
++                    else:
++                        result["status"] = "fail"
++                        result["ok"] = False
++                else:
++                    result["status"] = "pass"
++                    result["ok"] = True
++            elif result.get("status") == "pass":
++                result["status"] = "fail"
++                result["ok"] = False
++                result["exception_type"] = "missing_exception"
++                result["exception_msg"] = "Expected an exception but parsing succeeded"
++        else:
++            if result.get("status") == "pass":
++                numeric_outputs = result.get("numeric_outputs", {})
++                result_values = numeric_outputs.get("result_values", []) if numeric_outputs else []
++
++                if expected_values and len(result_values) == len(expected_values):
++                    all_match = True
++                    for i, (rv, ev) in enumerate(zip(result_values, expected_values)):
++                        if abs(rv - ev) > 1e-9 and (abs(rv - ev) / max(1.0, abs(ev))) > 1e-9:
++                            all_match = False
++                            break
++                    if not all_match:
++                        result["status"] = "fail"
++                        result["ok"] = False
++                        result["value_mismatch"] = True
++                        result["expected_values"] = expected_values
++                elif expected_values and len(result_values) != len(expected_values):
++                    result["status"] = "fail"
++                    result["ok"] = False
++                    result["value_count_mismatch"] = True
++                    result["expected_values"] = expected_values
++
++                # Record conflict option values for oracle comparison
++                if conflict_option and numeric_outputs:
++                    if conflict_option == "string":
++                        result["dot_str_value"] = numeric_outputs.get("dot_str_value", "")
++                    elif conflict_option == "flag":
++                        result["dot_flag_value"] = numeric_outputs.get("dot_flag_value", "")
++
++            elif result.get("status") == "fail":
++                result["status"] = "fail"
++                result["ok"] = False
++
++        results.append(result)
++
++    # Write results
++    with open(RESULTS_FILE, "w") as f:
++        for r in results:
++            f.write(json.dumps(r) + "\n")
++
++    print(f"Processed {len(results)} cases, results written to {RESULTS_FILE}")
++
++
++if __name__ == "__main__":
++    main()

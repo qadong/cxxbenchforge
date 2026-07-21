@@ -1,0 +1,622 @@
+--- a/symengine/tests/eval/CMakeLists.txt
++++ b/symengine/tests/eval/CMakeLists.txt
+@@ -29,3 +29,6 @@
+ add_executable(test_lambda_double test_lambda_double.cpp)
+ target_link_libraries(test_lambda_double symengine catch)
+ add_test(test_lambda_double ${PROJECT_BINARY_DIR}/test_lambda_double)
++add_executable(brata_replay_harness ../../../tests/brata_replay_harness.cpp)
++target_link_libraries(brata_replay_harness symengine)
++add_test(brata_replay_harness ${PROJECT_BINARY_DIR}/brata_replay_harness)
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,179 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for LambdaRealDoubleVisitor CSE move-safety testing.
++
++Each case describes a CSE-enabled expression with multiple outputs,
++input values, and expected results. The replay harness will:
++  1. Initialize a LambdaRealDoubleVisitor with CSE
++  2. Move-construct or move-assign to another visitor
++  3. Destroy the source
++  4. Call the moved-to visitor and compare with expected values
++
++This targets the dangling-reference bug where cse_intermediate_results
++is captured by reference in lambdas, causing use-after-free after move.
++"""
++
++import json
++import os
++import sys
++
++CASES = []
++
++def add_case(case_id, symbols, inputs, desc):
++    """Add a test case.
++    
++    symbols: list of symbol names
++    inputs: list of float input values
++    desc: description of the case
++    """
++    CASES.append({
++        "case_id": case_id,
++        "symbols": symbols,
++        "inputs": inputs,
++        "description": desc
++    })
++
++# === Seed case from the original issue ===
++# r = x + y*z + (y*z)^2
++# s = 2*x + y*z + (y*z)^2
++add_case(
++    "cse_seed_issue",
++    ["x", "y", "z"],
++    [1.5, 2.0, 3.0],
++    "Original issue seed: two expressions sharing common subexpression y*z"
++)
++
++# === Boundary: single output with CSE ===
++add_case(
++    "cse_single_output",
++    ["x", "y", "z"],
++    [1.5, 2.0, 3.0],
++    "Single output with CSE: one expression with shared subexpression"
++)
++
++# === Boundary: three outputs sharing CSE ===
++add_case(
++    "cse_three_outputs",
++    ["x", "y", "z"],
++    [1.5, 2.0, 3.0],
++    "Three outputs sharing y*z as common subexpression"
++)
++
++# === Boundary: different input values ===
++add_case(
++    "cse_negative_inputs",
++    ["x", "y", "z"],
++    [-1.0, 2.0, -3.0],
++    "Negative input values to test sign handling"
++)
++
++# === Boundary: zero inputs ===
++add_case(
++    "cse_zero_inputs",
++    ["x", "y", "z"],
++    [0.0, 0.0, 0.0],
++    "Zero input values"
++)
++
++# === Boundary: single symbol repeated ===
++add_case(
++    "cse_single_symbol",
++    ["x"],
++    [2.0],
++    "Single symbol with repeated powers"
++)
++
++# === Boundary: two symbols with shared subexpression ===
++add_case(
++    "cse_two_symbols",
++    ["a", "b"],
++    [3.0, 4.0],
++    "Two symbols sharing a*b as common subexpression"
++)
++
++# === Boundary: deeply nested shared subexpression ===
++add_case(
++    "cse_deeply_nested",
++    ["x", "y"],
++    [1.0, 2.0],
++    "Deeply nested shared subexpression (x+y)"
++)
++
++# === Boundary: many outputs (5) sharing CSE ===
++add_case(
++    "cse_many_outputs",
++    ["x", "y", "z"],
++    [1.5, 2.0, 3.0],
++    "Five outputs sharing y*z as common subexpression"
++)
++
++# === Boundary: move assignment (not just move construction) ===
++add_case(
++    "cse_move_assignment",
++    ["x", "y", "z"],
++    [1.5, 2.0, 3.0],
++    "Move assignment test: v2 = std::move(v) then destroy v"
++)
++
++# === Boundary: multiple moves in sequence ===
++add_case(
++    "cse_multiple_moves",
++    ["x", "y", "z"],
++    [1.5, 2.0, 3.0],
++    "Multiple moves in sequence: v -> v2 -> v3, destroy all sources"
++)
++
++# === Boundary: move to already-initialized visitor ===
++add_case(
++    "cse_move_to_initialized",
++    ["x", "y", "z"],
++    [1.5, 2.0, 3.0],
++    "Move to a visitor that was already initialized with different expression"
++)
++
++# === Boundary: large expression with many terms ===
++add_case(
++    "cse_large_expr",
++    ["x", "y", "z"],
++    [1.5, 2.0, 3.0],
++    "Large expression with many terms and shared subexpressions"
++)
++
++# === Boundary: fractional inputs ===
++add_case(
++    "cse_fractional_inputs",
++    ["x", "y", "z"],
++    [0.25, 1.5, 2.0],
++    "Fractional input values"
++)
++
++# === Boundary: large values (near overflow) ===
++add_case(
++    "cse_large_values",
++    ["x", "y", "z"],
++    [1e100, 1e50, 1e50],
++    "Large values near double precision limits"
++)
++
++# === Boundary: small values (near underflow) ===
++add_case(
++    "cse_small_values",
++    ["x", "y", "z"],
++    [1e-200, 1e-100, 1e-100],
++    "Very small values near underflow"
++)
++
++
++def main():
++    corpus_dir = os.environ.get("BRATA_CORPUS_DIR", "brata_corpus")
++    os.makedirs(corpus_dir, exist_ok=True)
++    corpus_path = os.path.join(corpus_dir, "corpus.jsonl")
++    
++    with open(corpus_path, "w") as f:
++        for case in CASES:
++            f.write(json.dumps(case) + "\n")
++    
++    print(f"Generated {len(CASES)} cases to {corpus_path}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_replay_harness.cpp
++++ b/tests/brata_replay_harness.cpp
+@@ -0,0 +1,428 @@
++// BRATA Replay Harness for LambdaRealDoubleVisitor CSE move-safety.
++//
++// Reads corpus.jsonl, runs each case through a move-then-call sequence,
++// and writes case_results.jsonl with semantic numeric outputs.
++//
++// The key invariant tested (metamorphic relation):
++//   After move-constructing or move-assigning a LambdaRealDoubleVisitor
++//   that uses CSE, and destroying the source, the moved-to visitor must
++//   still produce the same results as before the move.
++//
++// This targets the dangling-reference bug where cse_intermediate_results
++// is captured by reference in lambdas, causing use-after-free after move.
++//
++// To make the dangling reference reliably observable, we:
++// 1. Use heap-allocated visitors that are explicitly deleted
++// 2. Allocate and free memory between destroy and call
++// 3. Make multiple calls after the move with different inputs
++
++#include <cmath>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstring>
++#include <memory>
++#include <algorithm>
++
++#include <symengine/lambda_double.h>
++#include <symengine/symengine_exception.h>
++
++using namespace SymEngine;
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++// Simple JSON number formatting
++std::string fmt_double(double v)
++{
++    std::ostringstream oss;
++    oss.precision(17);
++    oss << v;
++    return oss.str();
++}
++
++// Parse a JSON string value
++std::string parse_json_string(const std::string &line, const std::string &key)
++{
++    std::string search = "\"" + key + "\": \"";
++    auto pos = line.find(search);
++    if (pos == std::string::npos) return "";
++    pos += search.size();
++    auto end = line.find("\"", pos);
++    if (end == std::string::npos) return "";
++    return line.substr(pos, end - pos);
++}
++
++// Parse a JSON array of strings
++std::vector<std::string> parse_json_string_array(const std::string &line, const std::string &key)
++{
++    std::vector<std::string> result;
++    std::string search = "\"" + key + "\": [";
++    auto pos = line.find(search);
++    if (pos == std::string::npos) return result;
++    pos += search.size();
++    auto end = line.find("]", pos);
++    if (end == std::string::npos) return result;
++    std::string content = line.substr(pos, end - pos);
++    size_t i = 0;
++    while (i < content.size()) {
++        while (i < content.size() && (content[i] == ' ' || content[i] == '\t')) i++;
++        if (i >= content.size()) break;
++        if (content[i] == '"') {
++            i++;
++            size_t start = i;
++            while (i < content.size() && content[i] != '"') {
++                if (content[i] == '\\') i++;
++                i++;
++            }
++            result.push_back(content.substr(start, i - start));
++            i++;
++        } else if (content[i] == ',') {
++            i++;
++        } else {
++            i++;
++        }
++    }
++    return result;
++}
++
++// Parse a JSON array of doubles
++std::vector<double> parse_json_double_array(const std::string &line, const std::string &key)
++{
++    std::vector<double> result;
++    std::string search = "\"" + key + "\": [";
++    auto pos = line.find(search);
++    if (pos == std::string::npos) return result;
++    pos += search.size();
++    auto end = line.find("]", pos);
++    if (end == std::string::npos) return result;
++    std::string content = line.substr(pos, end - pos);
++    size_t i = 0;
++    while (i < content.size()) {
++        while (i < content.size() && (content[i] == ' ' || content[i] == '\t' || content[i] == ',')) i++;
++        if (i >= content.size()) break;
++        char *endp = nullptr;
++        double v = strtod(content.c_str() + i, &endp);
++        if (endp == content.c_str() + i) break;
++        result.push_back(v);
++        i = endp - content.c_str();
++    }
++    return result;
++}
++
++// Parse case_id string
++std::string parse_case_id(const std::string &line)
++{
++    return parse_json_string(line, "case_id");
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::vector<double> numeric_outputs;
++    std::vector<double> expected_outputs;
++    std::string exception_type;
++    std::string exception_msg;
++};
++
++std::string result_to_json(const CaseResult &cr)
++{
++    std::ostringstream oss;
++    oss << "{";
++    oss << "\"case_id\": \"" << json_escape(cr.case_id) << "\", ";
++    oss << "\"ok\": " << (cr.ok ? "true" : "false") << ", ";
++    oss << "\"exit_code\": " << cr.exit_code << ", ";
++    oss << "\"status\": \"" << json_escape(cr.status) << "\"";
++    
++    if (!cr.numeric_outputs.empty()) {
++        oss << ", \"numeric_outputs\": [";
++        for (size_t i = 0; i < cr.numeric_outputs.size(); i++) {
++            if (i > 0) oss << ", ";
++            oss << fmt_double(cr.numeric_outputs[i]);
++        }
++        oss << "]";
++    }
++    
++    if (!cr.expected_outputs.empty()) {
++        oss << ", \"expected_outputs\": [";
++        for (size_t i = 0; i < cr.expected_outputs.size(); i++) {
++            if (i > 0) oss << ", ";
++            oss << fmt_double(cr.expected_outputs[i]);
++        }
++        oss << "]";
++    }
++    
++    if (!cr.exception_type.empty()) {
++        oss << ", \"exception_type\": \"" << json_escape(cr.exception_type) << "\"";
++    }
++    if (!cr.exception_msg.empty()) {
++        oss << ", \"exception_msg\": \"" << json_escape(cr.exception_msg) << "\"";
++    }
++    
++    oss << "}";
++    return oss.str();
++}
++
++// Force memory pressure to increase chance of dangling reference manifesting
++void force_memory_pressure()
++{
++    for (int trial = 0; trial < 5; trial++) {
++        std::vector<double*> ptrs;
++        for (int i = 0; i < 500; i++) {
++            double *p = new double[4096];
++            for (int j = 0; j < 4096; j++) {
++                p[j] = static_cast<double>(i * 4096 + j);
++            }
++            ptrs.push_back(p);
++        }
++        // Free all
++        for (auto *p : ptrs) {
++            delete[] p;
++        }
++    }
++}
++
++// Build expressions based on case_id pattern and symbol count
++vec_basic build_expressions(const std::string &case_id,
++                            const std::vector<RCP<const Basic>> &symbols)
++{
++    vec_basic outputs;
++    size_t n = symbols.size();
++    
++    if (n >= 3) {
++        auto yz = mul(symbols[1], symbols[2]);
++        auto r = add(symbols[0], add(yz, pow(yz, integer(2))));
++        auto s = add(mul(integer(2), symbols[0]), add(yz, pow(yz, integer(2))));
++        
++        if (case_id.find("single_output") != std::string::npos) {
++            outputs = {r};
++        } else if (case_id.find("three_outputs") != std::string::npos) {
++            auto r2 = add(symbols[0], pow(yz, integer(2)));
++            auto r3 = add(symbols[0], add(yz, pow(yz, integer(2))));
++            outputs = {add(symbols[0], yz), r2, r3};
++        } else if (case_id.find("many_outputs") != std::string::npos) {
++            auto r2 = add(symbols[0], pow(yz, integer(2)));
++            auto r3 = add(symbols[0], pow(yz, integer(3)));
++            auto r4 = add(symbols[0], pow(yz, integer(4)));
++            auto r5 = add(symbols[0], add(yz, add(pow(yz, integer(2)), pow(yz, integer(3)))));
++            outputs = {add(symbols[0], yz), r2, r3, r4, r5};
++        } else if (case_id.find("large_expr") != std::string::npos) {
++            auto r = add(symbols[0], add(symbols[1], add(symbols[2],
++                add(mul(symbols[0], symbols[1]), add(mul(symbols[1], symbols[2]),
++                add(mul(symbols[2], symbols[0]), mul(symbols[0], mul(symbols[1], symbols[2]))))))));
++            outputs = {r};
++        } else {
++            outputs = {r, s};
++        }
++    } else if (n == 2) {
++        auto ab = mul(symbols[0], symbols[1]);
++        outputs = {add(ab, symbols[0]), add(ab, symbols[1])};
++    } else {
++        auto x = symbols[0];
++        outputs = {add(x, add(pow(x, integer(2)), pow(x, integer(3))))};
++    }
++    
++    return outputs;
++}
++
++// Test a single case with move-then-call pattern
++CaseResult run_case(const std::string &case_id,
++                    const std::vector<std::string> &symbol_names,
++                    const std::vector<double> &inputs)
++{
++    CaseResult cr;
++    cr.case_id = case_id;
++    cr.exit_code = 0;
++    cr.status = "pass";
++    cr.ok = true;
++
++    try {
++        // Build symbol objects
++        std::vector<RCP<const Basic>> symbols;
++        for (const auto &name : symbol_names) {
++            symbols.push_back(symbol(name));
++        }
++
++        // Build expressions
++        vec_basic outputs = build_expressions(case_id, symbols);
++        size_t num_outputs = outputs.size();
++
++        // Phase 1: Initialize source visitor with CSE and get expected values
++        auto v_src = std::unique_ptr<LambdaRealDoubleVisitor>(
++            new LambdaRealDoubleVisitor());
++        v_src->init(symbols, outputs, true);
++
++        // Compute expected values from source before move
++        std::vector<double> expected(num_outputs, 0.0);
++        v_src->call(expected.data(), inputs.data());
++        cr.expected_outputs = expected;
++
++        // Phase 2: Move to destination
++        auto v_dest = std::unique_ptr<LambdaRealDoubleVisitor>(
++            new LambdaRealDoubleVisitor());
++        
++        if (case_id.find("move_assignment") != std::string::npos) {
++            auto dummy = add(symbols[0], integer(1));
++            v_dest->init(symbols, {dummy}, false);
++            *v_dest = std::move(*v_src);
++        } else {
++            *v_dest = std::move(*v_src);
++        }
++        
++        // Explicitly destroy the source
++        v_src.reset();
++        
++        // Force memory pressure to increase chance of dangling reference
++        force_memory_pressure();
++
++        // Phase 3: Call moved-to visitor multiple times
++        // Multiple calls increase the chance of detecting a dangling reference
++        std::vector<double> after_move_out(num_outputs, 0.0);
++        
++        // Call 1: original inputs
++        v_dest->call(after_move_out.data(), inputs.data());
++        
++        // Call 2: modified inputs
++        std::vector<double> inputs2 = inputs;
++        for (auto &v : inputs2) v *= 2.0;
++        std::vector<double> out2(num_outputs, 0.0);
++        v_dest->call(out2.data(), inputs2.data());
++        
++        // Call 3: original inputs again
++        std::vector<double> out3(num_outputs, 0.0);
++        v_dest->call(out3.data(), inputs.data());
++        
++        // Use the third call as the result
++        cr.numeric_outputs = out3;
++
++        // Check all calls
++        bool all_ok = true;
++        for (size_t i = 0; i < num_outputs; i++) {
++            if (std::fabs(after_move_out[i] - expected[i]) > 1e-12) {
++                all_ok = false;
++            }
++            if (std::fabs(out3[i] - expected[i]) > 1e-12) {
++                all_ok = false;
++            }
++        }
++        
++        if (!all_ok) {
++            cr.status = "fail";
++            cr.ok = false;
++            cr.exit_code = 1;
++        }
++
++    } catch (const SymEngineException &e) {
++        cr.status = "error";
++        cr.ok = false;
++        cr.exit_code = 2;
++        cr.exception_type = "SymEngineException";
++        cr.exception_msg = e.what();
++    } catch (const std::exception &e) {
++        cr.status = "error";
++        cr.ok = false;
++        cr.exit_code = 2;
++        cr.exception_type = "std::exception";
++        cr.exception_msg = e.what();
++    } catch (...) {
++        cr.status = "error";
++        cr.ok = false;
++        cr.exit_code = 2;
++        cr.exception_type = "unknown";
++        cr.exception_msg = "Unknown exception";
++    }
++
++    return cr;
++}
++
++int main(int argc, char *argv[])
++{
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    if (argc > 1) {
++        corpus_path = argv[1];
++    }
++
++    std::ifstream corpus_file(corpus_path);
++    if (!corpus_file.is_open()) {
++        std::cerr << "ERROR: Cannot open corpus file: " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::string results_dir = "brata_results";
++    std::string results_path = results_dir + "/case_results.jsonl";
++    
++    int mkdir_ret = system(("mkdir -p " + results_dir).c_str());
++    (void)mkdir_ret;
++
++    std::ofstream results_file(results_path);
++    if (!results_file.is_open()) {
++        std::cerr << "ERROR: Cannot open results file: " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++
++    while (std::getline(corpus_file, line)) {
++        line_num++;
++        if (line.empty()) continue;
++
++        std::string case_id = parse_case_id(line);
++        if (case_id.empty()) {
++            case_id = "line_" + std::to_string(line_num);
++        }
++
++        auto symbols = parse_json_string_array(line, "symbols");
++        auto inputs = parse_json_double_array(line, "inputs");
++
++        if (symbols.empty() || inputs.empty()) {
++            CaseResult cr;
++            cr.case_id = case_id;
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "error";
++            cr.exception_msg = "Failed to parse case from corpus";
++            results_file << result_to_json(cr) << "\n";
++            error_count++;
++            continue;
++        }
++
++        CaseResult cr = run_case(case_id, symbols, inputs);
++        results_file << result_to_json(cr) << "\n";
++
++        if (cr.status == "pass") pass_count++;
++        else if (cr.status == "fail") fail_count++;
++        else error_count++;
++    }
++
++    corpus_file.close();
++    results_file.close();
++
++    std::cerr << "RESULTS: " << pass_count << " passed, " << fail_count << " failed, "
++              << error_count << " errors (" << line_num << " cases)" << std::endl;
++
++    return (fail_count > 0 || error_count > 0) ? 1 : 0;
++}

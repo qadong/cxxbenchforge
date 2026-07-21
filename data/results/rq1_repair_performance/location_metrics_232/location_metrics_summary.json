@@ -1,0 +1,326 @@
+[
+  {
+    "instances": 232,
+    "denominator_all": 232,
+    "with_prediction": 196,
+    "file": {
+      "denominator": 231,
+      "correct": 65,
+      "accuracy": 0.281385,
+      "accuracy_all_instances": 0.280172
+    },
+    "function": {
+      "denominator": 228,
+      "correct": 38,
+      "accuracy": 0.166667,
+      "accuracy_all_instances": 0.163793
+    },
+    "line": {
+      "denominator": 231,
+      "correct": 22,
+      "accuracy": 0.095238,
+      "accuracy_all_instances": 0.094828
+    },
+    "prediction": "agentless_gpt5",
+    "prediction_path": "results/patch_location_metrics/combined_232_predictions/agentless_gpt5.jsonl",
+    "source_only": true,
+    "exclude_tests": true
+  },
+  {
+    "instances": 232,
+    "denominator_all": 232,
+    "with_prediction": 190,
+    "file": {
+      "denominator": 231,
+      "correct": 64,
+      "accuracy": 0.277056,
+      "accuracy_all_instances": 0.275862
+    },
+    "function": {
+      "denominator": 228,
+      "correct": 36,
+      "accuracy": 0.157895,
+      "accuracy_all_instances": 0.155172
+    },
+    "line": {
+      "denominator": 231,
+      "correct": 23,
+      "accuracy": 0.099567,
+      "accuracy_all_instances": 0.099138
+    },
+    "prediction": "agentless_ds_v4",
+    "prediction_path": "results/patch_location_metrics/combined_232_predictions/agentless_ds_v4.jsonl",
+    "source_only": true,
+    "exclude_tests": true
+  },
+  {
+    "instances": 232,
+    "denominator_all": 232,
+    "with_prediction": 185,
+    "file": {
+      "denominator": 231,
+      "correct": 59,
+      "accuracy": 0.255411,
+      "accuracy_all_instances": 0.25431
+    },
+    "function": {
+      "denominator": 228,
+      "correct": 30,
+      "accuracy": 0.131579,
+      "accuracy_all_instances": 0.12931
+    },
+    "line": {
+      "denominator": 231,
+      "correct": 20,
+      "accuracy": 0.08658,
+      "accuracy_all_instances": 0.086207
+    },
+    "prediction": "agentless_ds_v3.2",
+    "prediction_path": "results/patch_location_metrics/combined_232_predictions/agentless_ds_v3.2.jsonl",
+    "source_only": true,
+    "exclude_tests": true
+  },
+  {
+    "instances": 232,
+    "denominator_all": 232,
+    "with_prediction": 194,
+    "file": {
+      "denominator": 231,
+      "correct": 65,
+      "accuracy": 0.281385,
+      "accuracy_all_instances": 0.280172
+    },
+    "function": {
+      "denominator": 228,
+      "correct": 39,
+      "accuracy": 0.171053,
+      "accuracy_all_instances": 0.168103
+    },
+    "line": {
+      "denominator": 231,
+      "correct": 19,
+      "accuracy": 0.082251,
+      "accuracy_all_instances": 0.081897
+    },
+    "prediction": "agentless_qwen3",
+    "prediction_path": "results/patch_location_metrics/combined_232_predictions/agentless_qwen3.jsonl",
+    "source_only": true,
+    "exclude_tests": true
+  },
+  {
+    "instances": 232,
+    "denominator_all": 232,
+    "with_prediction": 175,
+    "file": {
+      "denominator": 231,
+      "correct": 90,
+      "accuracy": 0.38961,
+      "accuracy_all_instances": 0.387931
+    },
+    "function": {
+      "denominator": 228,
+      "correct": 53,
+      "accuracy": 0.232456,
+      "accuracy_all_instances": 0.228448
+    },
+    "line": {
+      "denominator": 231,
+      "correct": 32,
+      "accuracy": 0.138528,
+      "accuracy_all_instances": 0.137931
+    },
+    "prediction": "openhands_gpt5_patch",
+    "prediction_path": "results/patch_location_metrics/combined_232_predictions/openhands_gpt5_patch.jsonl",
+    "source_only": true,
+    "exclude_tests": true
+  },
+  {
+    "instances": 232,
+    "denominator_all": 232,
+    "with_prediction": 147,
+    "file": {
+      "denominator": 231,
+      "correct": 88,
+      "accuracy": 0.380952,
+      "accuracy_all_instances": 0.37931
+    },
+    "function": {
+      "denominator": 228,
+      "correct": 54,
+      "accuracy": 0.236842,
+      "accuracy_all_instances": 0.232759
+    },
+    "line": {
+      "denominator": 231,
+      "correct": 39,
+      "accuracy": 0.168831,
+      "accuracy_all_instances": 0.168103
+    },
+    "prediction": "openhands_ds_v4_flash",
+    "prediction_path": "results/patch_location_metrics/combined_232_predictions/openhands_ds_v4_flash.jsonl",
+    "source_only": true,
+    "exclude_tests": true
+  },
+  {
+    "instances": 232,
+    "denominator_all": 232,
+    "with_prediction": 211,
+    "file": {
+      "denominator": 231,
+      "correct": 113,
+      "accuracy": 0.489177,
+      "accuracy_all_instances": 0.487069
+    },
+    "function": {
+      "denominator": 228,
+      "correct": 65,
+      "accuracy": 0.285088,
+      "accuracy_all_instances": 0.280172
+    },
+    "line": {
+      "denominator": 231,
+      "correct": 39,
+      "accuracy": 0.168831,
+      "accuracy_all_instances": 0.168103
+    },
+    "prediction": "openhands_ds_v32_patch",
+    "prediction_path": "results/patch_location_metrics/combined_232_predictions/openhands_ds_v32_patch.jsonl",
+    "source_only": true,
+    "exclude_tests": true
+  },
+  {
+    "instances": 232,
+    "denominator_all": 232,
+    "with_prediction": 142,
+    "file": {
+      "denominator": 231,
+      "correct": 63,
+      "accuracy": 0.272727,
+      "accuracy_all_instances": 0.271552
+    },
+    "function": {
+      "denominator": 228,
+      "correct": 34,
+      "accuracy": 0.149123,
+      "accuracy_all_instances": 0.146552
+    },
+    "line": {
+      "denominator": 231,
+      "correct": 26,
+      "accuracy": 0.112554,
+      "accuracy_all_instances": 0.112069
+    },
+    "prediction": "openhands_qwen3_patch",
+    "prediction_path": "results/patch_location_metrics/combined_232_predictions/openhands_qwen3_patch.jsonl",
+    "source_only": true,
+    "exclude_tests": true
+  },
+  {
+    "instances": 232,
+    "denominator_all": 232,
+    "with_prediction": 228,
+    "file": {
+      "denominator": 231,
+      "correct": 88,
+      "accuracy": 0.380952,
+      "accuracy_all_instances": 0.37931
+    },
+    "function": {
+      "denominator": 228,
+      "correct": 55,
+      "accuracy": 0.241228,
+      "accuracy_all_instances": 0.237069
+    },
+    "line": {
+      "denominator": 231,
+      "correct": 27,
+      "accuracy": 0.116883,
+      "accuracy_all_instances": 0.116379
+    },
+    "prediction": "mswe_gpt-5_patch",
+    "prediction_path": "results/patch_location_metrics/combined_232_predictions/mswe_gpt-5_patch.jsonl",
+    "source_only": true,
+    "exclude_tests": true
+  },
+  {
+    "instances": 232,
+    "denominator_all": 232,
+    "with_prediction": 112,
+    "file": {
+      "denominator": 231,
+      "correct": 68,
+      "accuracy": 0.294372,
+      "accuracy_all_instances": 0.293103
+    },
+    "function": {
+      "denominator": 228,
+      "correct": 48,
+      "accuracy": 0.210526,
+      "accuracy_all_instances": 0.206897
+    },
+    "line": {
+      "denominator": 231,
+      "correct": 31,
+      "accuracy": 0.134199,
+      "accuracy_all_instances": 0.133621
+    },
+    "prediction": "mswe_ds_v4_flash_patch",
+    "prediction_path": "results/patch_location_metrics/combined_232_predictions/mswe_ds_v4_flash_patch.jsonl",
+    "source_only": true,
+    "exclude_tests": true
+  },
+  {
+    "instances": 232,
+    "denominator_all": 232,
+    "with_prediction": 161,
+    "file": {
+      "denominator": 231,
+      "correct": 83,
+      "accuracy": 0.359307,
+      "accuracy_all_instances": 0.357759
+    },
+    "function": {
+      "denominator": 228,
+      "correct": 47,
+      "accuracy": 0.20614,
+      "accuracy_all_instances": 0.202586
+    },
+    "line": {
+      "denominator": 231,
+      "correct": 28,
+      "accuracy": 0.121212,
+      "accuracy_all_instances": 0.12069
+    },
+    "prediction": "mswe_dsv32_patch",
+    "prediction_path": "results/patch_location_metrics/combined_232_predictions/mswe_dsv32_patch.jsonl",
+    "source_only": true,
+    "exclude_tests": true
+  },
+  {
+    "instances": 232,
+    "denominator_all": 232,
+    "with_prediction": 180,
+    "file": {
+      "denominator": 231,
+      "correct": 85,
+      "accuracy": 0.367965,
+      "accuracy_all_instances": 0.366379
+    },
+    "function": {
+      "denominator": 228,
+      "correct": 48,
+      "accuracy": 0.210526,
+      "accuracy_all_instances": 0.206897
+    },
+    "line": {
+      "denominator": 231,
+      "correct": 31,
+      "accuracy": 0.134199,
+      "accuracy_all_instances": 0.133621
+    },
+    "prediction": "mswe_qwen3_patch",
+    "prediction_path": "results/patch_location_metrics/combined_232_predictions/mswe_qwen3_patch.jsonl",
+    "source_only": true,
+    "exclude_tests": true
+  }
+]

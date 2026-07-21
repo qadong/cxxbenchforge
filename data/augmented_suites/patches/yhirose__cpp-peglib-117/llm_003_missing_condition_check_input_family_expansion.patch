@@ -1,0 +1,473 @@
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -11,3 +11,7 @@
+ target_link_libraries(test-main ${add_link_deps})
+ 
+ add_test(TestMain test-main)
++
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness ${add_link_deps})
++
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,199 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing custom AST types in cpp-peglib."""
++
++import json
++import os
++
++
++def make_case(case_id, grammar, input_str, has_action=False,
++              expect_parse=True, expect_custom=True, expect_nodes=-1):
++    return {
++        "case_id": case_id,
++        "grammar": grammar,
++        "input": input_str,
++        "has_action": has_action,
++        "expect_parse": expect_parse,
++        "expect_custom": expect_custom,
++        "expect_nodes": expect_nodes
++    }
++
++
++def main():
++    cases = []
++
++    # BOUNDARY FAMILY 1: Basic grammar with custom AST
++    cases.append(make_case(
++        "basic_custom_ast",
++        "ROOT <- TEXT\nTEXT <- [a-zA-Z]+",
++        "hello",
++        has_action=False,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=1
++    ))
++
++    # BOUNDARY FAMILY 2: Grammar with pre-existing action (mutant trigger)
++    cases.append(make_case(
++        "action_preserved",
++        "ROOT <- TEXT\nTEXT <- [a-z]+",
++        "hello",
++        has_action=True,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=1
++    ))
++
++    # BOUNDARY FAMILY 3: Empty input
++    cases.append(make_case(
++        "empty_input",
++        "ROOT <- ''",
++        "",
++        has_action=False,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=0
++    ))
++
++    # BOUNDARY FAMILY 4: Single character input
++    cases.append(make_case(
++        "single_char",
++        "ROOT <- [a-z]",
++        "x",
++        has_action=False,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=0
++    ))
++
++    # BOUNDARY FAMILY 5: Multiple rules, no actions
++    cases.append(make_case(
++        "multi_rule_no_action",
++        "ROOT <- EXPR\nEXPR <- NUMBER OPERATOR NUMBER\nNUMBER <- [0-9]+\nOPERATOR <- '+' / '-' / '*'",
++        "3+5",
++        has_action=False,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=1
++    ))
++
++    # BOUNDARY FAMILY 6: Grammar with action on ROOT (mutant trigger 2)
++    cases.append(make_case(
++        "non_root_action",
++        "ROOT <- EXPR\nEXPR <- NUMBER\nNUMBER <- [0-9]+",
++        "42",
++        has_action=True,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=1
++    ))
++
++    # BOUNDARY FAMILY 7: Grammar with choice
++    cases.append(make_case(
++        "choice_rule",
++        "ROOT <- YES / NO\nYES <- 'yes'\nNO <- 'no'",
++        "yes",
++        has_action=False,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=1
++    ))
++
++    # BOUNDARY FAMILY 8: Grammar with repetition (terminal)
++    cases.append(make_case(
++        "repetition_rule",
++        "ROOT <- [a-z]+",
++        "abcdef",
++        has_action=False,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=0
++    ))
++
++    # BOUNDARY FAMILY 9: Malformed input (should fail parse)
++    cases.append(make_case(
++        "malformed_input",
++        "ROOT <- [0-9]+",
++        "abc",
++        has_action=False,
++        expect_parse=False,
++        expect_custom=True,
++        expect_nodes=0
++    ))
++
++    # BOUNDARY FAMILY 10: Grammar with action on ROOT (mutant trigger 3)
++    cases.append(make_case(
++        "action_different_type",
++        "ROOT <- TEXT\nTEXT <- [a-z]+",
++        "test",
++        has_action=True,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=1
++    ))
++
++    # BOUNDARY FAMILY 11: Grammar with multiple rules and action
++    cases.append(make_case(
++        "multiple_actions",
++        "ROOT <- GREETING NAME\nGREETING <- 'hello' / 'hi'\nNAME <- [a-z]+\n%whitespace <- [ \\t]*",
++        "hello world",
++        has_action=True,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=2
++    ))
++
++    # BOUNDARY FAMILY 12: Deeply nested grammar
++    cases.append(make_case(
++        "deeply_nested",
++        "ROOT <- A\nA <- B\nB <- C\nC <- D\nD <- 'x'",
++        "x",
++        has_action=False,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=1
++    ))
++
++    # BOUNDARY FAMILY 13: Grammar with ignored rules
++    cases.append(make_case(
++        "ignored_rules",
++        "ROOT <- ~TEXT*\nTEXT <- [a-z]+",
++        "abc",
++        has_action=False,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=0
++    ))
++
++    # BOUNDARY FAMILY 14: Grammar with multiple TEXT tokens (no whitespace needed)
++    cases.append(make_case(
++        "multi_text",
++        "ROOT <- TEXT\nTEXT <- [a-z]+",
++        "hello",
++        has_action=False,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=1
++    ))
++
++    # BOUNDARY FAMILY 15: Grammar with action on subrule (no action on ROOT)
++    cases.append(make_case(
++        "action_on_subrule",
++        "ROOT <- EXPR\nEXPR <- NUMBER\nNUMBER <- [0-9]+",
++        "42",
++        has_action=False,
++        expect_parse=True,
++        expect_custom=True,
++        expect_nodes=1
++    ))
++
++    # Write corpus
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case, ensure_ascii=False) + "\n")
++
++    print(f"Generated {len(cases)} test cases in brata_corpus/corpus.jsonl")
++
++
++if __name__ == "__main__":
++    main()
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,258 @@
++#include <peglib.h>
++#include <iostream>
++#include <fstream>
++#include <string>
++#include <memory>
++#include <cstdlib>
++
++using namespace peg;
++
++struct MyAnnotation {
++    int custom_data = 42;
++};
++using CustomAst = AstBase<MyAnnotation>;
++
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++int main() {
++    // Use absolute paths as required by the framework protocol
++    const char *corpus_path = "/home/cpp-peglib/brata_corpus/corpus.jsonl";
++    const char *results_path = "/home/cpp-peglib/brata_results/case_results.jsonl";
++
++    std::ifstream corpus(corpus_path);
++    if (!corpus) {
++        std::cout << "ERROR: Cannot open corpus at " << corpus_path << std::endl;
++        return 1;
++    }
++
++    system("mkdir -p /home/cpp-peglib/brata_results");
++
++    std::string line;
++    int case_num = 0;
++    int failures = 0;
++
++    // Collect all results in memory first, then write at the end
++    std::string results_buffer;
++
++    while (std::getline(corpus, line)) {
++        if (line.empty()) continue;
++
++        auto get_str = [&](const std::string &field) -> std::string {
++            std::string s = "\"" + field + "\": \"";
++            auto p = line.find(s);
++            if (p == std::string::npos) {
++                s = "\"" + field + "\":\"";
++                p = line.find(s);
++                if (p == std::string::npos) return "";
++            }
++            p += s.size();
++            std::string v;
++            while (p < line.size() && line[p] != '"') {
++                if (line[p] == '\\' && p+1 < line.size()) {
++                    if (line[p+1] == 'n') v += '\n';
++                    else if (line[p+1] == '"') v += '"';
++                    else if (line[p+1] == '\\') v += '\\';
++                    else { v += line[p]; v += line[p+1]; }
++                    p += 2;
++                } else {
++                    v += line[p];
++                    p++;
++                }
++            }
++            return v;
++        };
++
++        auto get_bool = [&](const std::string &field, bool def) -> bool {
++            std::string s = "\"" + field + "\":";
++            auto p = line.find(s);
++            if (p == std::string::npos) return def;
++            p += s.size();
++            while (p < line.size() && line[p] == ' ') p++;
++            if (line.substr(p, 4) == "true") return true;
++            if (line.substr(p, 5) == "false") return false;
++            return def;
++        };
++
++        auto get_int = [&](const std::string &field, int def) -> int {
++            std::string s = "\"" + field + "\":";
++            auto p = line.find(s);
++            if (p == std::string::npos) return def;
++            p += s.size();
++            while (p < line.size() && line[p] == ' ') p++;
++            int v = 0, neg = 0;
++            if (p < line.size() && line[p] == '-') { neg = 1; p++; }
++            while (p < line.size() && line[p] >= '0' && line[p] <= '9') {
++                v = v * 10 + (line[p] - '0');
++                p++;
++            }
++            return neg ? -v : v;
++        };
++
++        std::string grammar = get_str("grammar");
++        std::string input = get_str("input");
++        bool has_action = get_bool("has_action", false);
++        bool expect_parse = get_bool("expect_parse", true);
++        int expect_nodes = get_int("expect_nodes", -1);
++
++        if (grammar.empty()) { case_num++; continue; }
++
++        std::string cid = "case_" + std::to_string(case_num);
++
++        // Build result JSON for this case
++        std::string result_json;
++
++        try {
++            parser p(grammar.c_str());
++            if (!p) {
++                result_json = "{\"case_id\":\"" + cid + "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\",\"exception_type\":\"grammar_error\"}\n";
++                failures++;
++                results_buffer += result_json;
++                case_num++;
++                continue;
++            }
++
++            int action_cnt = 0;
++            if (has_action) {
++                p["ROOT"] = [&action_cnt](const SemanticValues & /*sv*/, any & /*dt*/) -> any {
++                    action_cnt++;
++                    return any();
++                };
++            }
++
++            p.enable_ast<CustomAst>();
++
++            if (has_action) {
++                bool ret = p.parse(input.c_str());
++
++                if (ret != expect_parse) {
++                    result_json = "{\"case_id\":\"" + cid + "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\",\"exception_type\":\"parse_mismatch\"}\n";
++                    failures++;
++                    results_buffer += result_json;
++                    case_num++;
++                    continue;
++                }
++
++                if (!ret) {
++                    result_json = "{\"case_id\":\"" + cid + "\",\"ok\":true,\"exit_code\":0,\"status\":\"pass\",\"serialized_outputs\":{\"ast_text\":\"expected_fail\"},\"numeric_outputs\":{\"node_count\":0,\"action_count\":" + std::to_string(action_cnt) + "}}\n";
++                    results_buffer += result_json;
++                    case_num++;
++                    continue;
++                }
++
++                if (action_cnt == 0) {
++                    result_json = "{\"case_id\":\"" + cid + "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\",\"exception_type\":\"action_overwritten\"}\n";
++                    failures++;
++                    results_buffer += result_json;
++                    case_num++;
++                    continue;
++                }
++
++                result_json = "{\"case_id\":\"" + cid + "\",\"ok\":true,\"exit_code\":0,\"status\":\"pass\",\"serialized_outputs\":{\"ast_text\":\"action_preserved\"},\"numeric_outputs\":{\"node_count\":0,\"action_count\":" + std::to_string(action_cnt) + "}}\n";
++                results_buffer += result_json;
++                case_num++;
++                continue;
++            }
++
++            // No predefined action - parse into CustomAst
++            std::shared_ptr<CustomAst> ast;
++            bool ret = p.parse(input.c_str(), ast);
++
++            if (ret != expect_parse) {
++                result_json = "{\"case_id\":\"" + cid + "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\",\"exception_type\":\"parse_mismatch\"}\n";
++                failures++;
++                results_buffer += result_json;
++                case_num++;
++                continue;
++            }
++
++            if (!ret) {
++                result_json = "{\"case_id\":\"" + cid + "\",\"ok\":true,\"exit_code\":0,\"status\":\"pass\",\"serialized_outputs\":{\"ast_text\":\"expected_fail\"},\"numeric_outputs\":{\"node_count\":0}}\n";
++                results_buffer += result_json;
++                case_num++;
++                continue;
++            }
++
++            if (!ast) {
++                result_json = "{\"case_id\":\"" + cid + "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\",\"exception_type\":\"null_ast\"}\n";
++                failures++;
++                results_buffer += result_json;
++                case_num++;
++                continue;
++            }
++
++            if (ast->custom_data != 42) {
++                result_json = "{\"case_id\":\"" + cid + "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\",\"exception_type\":\"wrong_type\"}\n";
++                failures++;
++                results_buffer += result_json;
++                case_num++;
++                continue;
++            }
++
++            int nc = static_cast<int>(ast->nodes.size());
++            if (expect_nodes >= 0 && nc != expect_nodes) {
++                result_json = "{\"case_id\":\"" + cid + "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\",\"exception_type\":\"node_count\"}\n";
++                failures++;
++                results_buffer += result_json;
++                case_num++;
++                continue;
++            }
++
++            std::string ast_str = ast_to_s(ast);
++            result_json = "{\"case_id\":\"" + cid + "\",\"ok\":true,\"exit_code\":0,\"status\":\"pass\",\"serialized_outputs\":{\"ast_text\":\"" + json_escape(ast_str) + "\"},\"numeric_outputs\":{\"node_count\":" + std::to_string(nc) + "}}\n";
++            results_buffer += result_json;
++
++        } catch (const std::exception &e) {
++            result_json = "{\"case_id\":\"" + cid + "\",\"ok\":false,\"exit_code\":1,\"status\":\"error\",\"exception_type\":\"exception\",\"exception_msg\":\"" + json_escape(e.what()) + "\"}\n";
++            failures++;
++            results_buffer += result_json;
++        } catch (...) {
++            result_json = "{\"case_id\":\"" + cid + "\",\"ok\":false,\"exit_code\":1,\"status\":\"error\",\"exception_type\":\"unknown\"}\n";
++            failures++;
++            results_buffer += result_json;
++        }
++        case_num++;
++    }
++
++    if (case_num == 0) {
++        std::cout << "ERROR: No test cases" << std::endl;
++        return 1;
++    }
++
++    // Write all results at once and flush - ALWAYS write even if there are failures
++    {
++        std::ofstream result_os(results_path);
++        if (!result_os) {
++            std::cout << "ERROR: Cannot open results file at " << results_path << std::endl;
++            return 1;
++        }
++        result_os << results_buffer;
++        result_os.flush();
++        result_os.close();
++    }
++
++    std::cout << "Total: " << case_num << " cases, " << failures << " failures" << std::endl;
++
++    // Always exit with 0 so the framework can read the results file
++    // The results file contains the actual pass/fail information
++    return 0;
++}

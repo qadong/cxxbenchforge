@@ -1,0 +1,388 @@
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,103 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for mcf_graph.add_edge precondition testing.
++
++Generation mode: seed_mutation
++We start from the known issue seeds (negative cap, negative cost) and
++systematically mutate across boundary families to cover:
++  - Negative capacity (cap < 0)
++  - Negative cost (cost < 0)
++  - Invalid 'to' index (to catch the mutant that removed the to-assertion)
++  - Valid edge cases (cap=0, cost=0, self-loop)
++  - Extreme values (INT_MIN)
++  - Invalid 'from' index
++  - Combined invalid inputs
++
++The oracle uses crash_tag to distinguish assertion failures from UB crashes.
++For invalid 'to':
++  - Golden: crash_tag = "assert_to" (from assert(0 <= to && to < _n))
++  - Mutant (llm_001_partial_state_update): crash_tag differs because the
++    assert was removed; the code hits UB (bad_alloc, segfault, asan, etc.)
++"""
++
++import json
++import os
++import sys
++
++INT_MIN = -2147483648
++
++def make_case(case_id, n, from_node, to_node, cap, cost, expect_death):
++    return {
++        "case_id": case_id,
++        "n": n,
++        "from": from_node,
++        "to": to_node,
++        "cap": cap,
++        "cost": cost,
++        "expect_death": expect_death
++    }
++
++def generate():
++    cases = []
++
++    # === Negative capacity (bg_negative_cap) ===
++    # These should abort on golden track (assert(0 <= cap))
++    # Both golden and mutant have this assertion, so crash_tag = "assert_cap" on both
++    cases.append(make_case("neg_cap_minus1", 2, 0, 1, -1, 0, True))
++    cases.append(make_case("neg_cap_intmin", 2, 0, 1, INT_MIN, 0, True))
++    cases.append(make_case("neg_cap_neg5", 2, 0, 1, -5, 0, True))
++
++    # === Negative cost (bg_negative_cost) ===
++    # Both golden and mutant have this assertion, so crash_tag = "assert_cost" on both
++    cases.append(make_case("neg_cost_minus1", 2, 0, 1, 0, -1, True))
++    cases.append(make_case("neg_cost_intmin", 2, 0, 1, 0, INT_MIN, True))
++    cases.append(make_case("neg_cost_neg10", 2, 0, 1, 1, -10, True))
++
++    # === Both negative cap and cost ===
++    # First assertion hit is assert(0 <= cap) on both
++    cases.append(make_case("neg_both", 2, 0, 1, -1, -1, True))
++
++    # === Invalid 'to' index (targets llm_001_partial_state_update) ===
++    # Golden: assert(0 <= to && to < _n) → crash_tag = "assert_to"
++    # Mutant: assert removed, hits UB → crash_tag differs (bad_alloc, asan, segfault, etc.)
++    cases.append(make_case("invalid_to_neg1", 2, 0, -1, 1, 1, True))
++    cases.append(make_case("invalid_to_oob", 2, 0, 5, 1, 1, True))
++    cases.append(make_case("invalid_to_large", 2, 0, 100, 1, 1, True))
++    # to = n (one past end) - might produce different UB on mutant
++    cases.append(make_case("invalid_to_nplus0", 10, 0, 10, 1, 1, True))
++    # to = n+1
++    cases.append(make_case("invalid_to_nplus1", 10, 0, 11, 1, 1, True))
++
++    # === Invalid 'from' index ===
++    # Both golden and mutant have assert(0 <= from && from < _n)
++    cases.append(make_case("invalid_from_neg1", 2, -1, 0, 1, 1, True))
++    cases.append(make_case("invalid_from_oob", 2, 5, 0, 1, 1, True))
++
++    # === Valid inputs (should NOT abort) ===
++    # cap=0 is valid (distinguishes from rule_2 mutant that requires cap>=1)
++    cases.append(make_case("valid_cap0_cost0", 2, 0, 1, 0, 0, False))
++    cases.append(make_case("valid_cap1_cost1", 2, 0, 1, 1, 1, False))
++    cases.append(make_case("valid_cap10_cost5", 2, 0, 1, 10, 5, False))
++    cases.append(make_case("valid_self_loop", 2, 0, 0, 1, 1, False))
++    cases.append(make_case("valid_cap0_cost5", 2, 0, 1, 0, 5, False))
++    cases.append(make_case("valid_cap5_cost0", 2, 0, 1, 5, 0, False))
++
++    # === Edge: zero-vertex graph (n=0) ===
++    # add_edge on n=0 graph: from=0 is invalid (0 < 0 is false)
++    cases.append(make_case("zero_graph", 0, 0, 0, 1, 1, True))
++
++    # === Edge: single-vertex graph ===
++    cases.append(make_case("single_node_self_loop", 1, 0, 0, 1, 1, False))
++
++    return cases
++
++def main():
++    cases = generate()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for c in cases:
++            f.write(json.dumps(c) + "\n")
++    print(f"Generated {len(cases)} test cases to brata_corpus/corpus.jsonl")
++
++if __name__ == "__main__":
++    main()
++
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,279 @@
++#include <atcoder/mincostflow>
++
++#include <climits>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <unistd.h>
++#include <sys/wait.h>
++
++using namespace atcoder;
++
++// JSON string escape helper
++static std::string json_escape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x",
++                             static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct TestCase {
++    std::string case_id;
++    int n;
++    int from;
++    int to;
++    long long cap;
++    long long cost;
++    bool expect_death;
++};
++
++static std::vector<TestCase> read_corpus(const std::string& path) {
++    std::vector<TestCase> cases;
++    std::ifstream ifs(path);
++    if (!ifs) {
++        std::cerr << "Cannot open " << path << std::endl;
++        return cases;
++    }
++    std::string line;
++    while (std::getline(ifs, line)) {
++        if (line.empty()) continue;
++        TestCase tc;
++        tc.n = 0; tc.from = 0; tc.to = 0;
++        tc.cap = 0; tc.cost = 0; tc.expect_death = false;
++
++        // Simple JSON field extraction helpers
++        auto find_str_field = [&](const std::string& key) -> std::string {
++            std::string pat = "\"" + key + "\":\"";
++            auto pos = line.find(pat);
++            if (pos == std::string::npos) return "";
++            pos += pat.size();
++            std::string val;
++            while (pos < line.size() && line[pos] != '"') {
++                if (line[pos] == '\\' && pos + 1 < line.size()) {
++                    if (line[pos+1] == '"') val += '"';
++                    else if (line[pos+1] == '\\') val += '\\';
++                    else if (line[pos+1] == 'n') val += '\n';
++                    else { val += line[pos+1]; }
++                    pos += 2;
++                } else {
++                    val += line[pos++];
++                }
++            }
++            return val;
++        };
++
++        auto find_int_field = [&](const std::string& key) -> long long {
++            std::string pat = "\"" + key + "\":";
++            auto pos = line.find(pat);
++            if (pos == std::string::npos) return 0;
++            pos += pat.size();
++            // skip whitespace
++            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++            long long val = 0;
++            bool neg = false;
++            if (pos < line.size() && line[pos] == '-') { neg = true; pos++; }
++            while (pos < line.size() && line[pos] >= '0' && line[pos] <= '9') {
++                val = val * 10 + (line[pos] - '0');
++                pos++;
++            }
++            return neg ? -val : val;
++        };
++
++        auto find_bool_field = [&](const std::string& key) -> bool {
++            std::string pat = "\"" + key + "\":";
++            auto pos = line.find(pat);
++            if (pos == std::string::npos) return false;
++            pos += pat.size();
++            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++            return (line.substr(pos, 4) == "true");
++        };
++
++        tc.case_id = find_str_field("case_id");
++        tc.n = static_cast<int>(find_int_field("n"));
++        tc.from = static_cast<int>(find_int_field("from"));
++        tc.to = static_cast<int>(find_int_field("to"));
++        tc.cap = find_int_field("cap");
++        tc.cost = find_int_field("cost");
++        tc.expect_death = find_bool_field("expect_death");
++        cases.push_back(tc);
++    }
++    return cases;
++}
++
++// Classify crash type from captured stderr and signal info
++static std::string classify_crash(const std::string& child_stderr, int sig) {
++    if (child_stderr.find("assert(0 <= to") != std::string::npos) {
++        return "assert_to";
++    }
++    if (child_stderr.find("assert(0 <= from") != std::string::npos) {
++        return "assert_from";
++    }
++    if (child_stderr.find("assert(0 <= cap") != std::string::npos) {
++        return "assert_cap";
++    }
++    if (child_stderr.find("assert(0 <= cost") != std::string::npos) {
++        return "assert_cost";
++    }
++    if (child_stderr.find("bad_alloc") != std::string::npos) {
++        return "bad_alloc";
++    }
++    if (child_stderr.find("AddressSanitizer") != std::string::npos) {
++        return "asan";
++    }
++    if (child_stderr.find("Assertion") != std::string::npos) {
++        return "assert_other";
++    }
++    if (sig == SIGSEGV) {
++        return "segfault";
++    }
++    if (sig == SIGABRT) {
++        return "abort_unknown";
++    }
++    if (sig != 0) {
++        return "signal_other";
++    }
++    return "none";
++}
++
++static std::string run_case(const TestCase& tc) {
++    int stderr_pipe[2];
++    if (pipe(stderr_pipe) != 0) {
++        return "{\"case_id\":\"" + json_escape(tc.case_id) +
++               "\",\"ok\":false,\"exit_code\":1,\"status\":\"error\",\"reason\":\"pipe_failed\"}";
++    }
++
++    pid_t pid = fork();
++    if (pid == 0) {
++        // Child process: redirect stderr to pipe, then execute add_edge
++        close(stderr_pipe[0]);
++        dup2(stderr_pipe[1], STDERR_FILENO);
++        close(stderr_pipe[1]);
++
++        mcf_graph<long long, long long> g(tc.n);
++        g.add_edge(tc.from, tc.to, tc.cap, tc.cost);
++        // If we reach here, no assertion failure occurred
++        _exit(0);
++    } else if (pid > 0) {
++        close(stderr_pipe[1]);
++
++        // Read child's stderr
++        std::string child_stderr;
++        char buf[4096];
++        ssize_t n;
++        while ((n = read(stderr_pipe[0], buf, sizeof(buf) - 1)) > 0) {
++            buf[n] = '\0';
++            child_stderr += buf;
++        }
++        close(stderr_pipe[0]);
++
++        int status;
++        waitpid(pid, &status, 0);
++        bool died = false;
++        int sig = 0;
++        std::string signal_name;
++        if (WIFSIGNALED(status)) {
++            sig = WTERMSIG(status);
++            if (sig == SIGABRT) {
++                died = true;
++                signal_name = "SIGABRT";
++            } else if (sig == SIGSEGV) {
++                died = true;
++                signal_name = "SIGSEGV";
++            } else if (sig == SIGTRAP) {
++                died = true;
++                signal_name = "SIGTRAP";
++            } else if (sig == SIGILL) {
++                died = true;
++                signal_name = "SIGILL";
++            }
++        }
++        if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
++            died = true;
++        }
++
++        std::string crash_tag = classify_crash(child_stderr, sig);
++
++        std::ostringstream oss;
++        oss << "{";
++        oss << "\"case_id\":\"" << json_escape(tc.case_id) << "\",";
++        oss << "\"ok\":" << (tc.expect_death == died ? "true" : "false") << ",";
++        oss << "\"exit_code\":0,";
++        if (tc.expect_death == died) {
++            oss << "\"status\":\"pass\"";
++        } else if (tc.expect_death && !died) {
++            oss << "\"status\":\"fail\",\"reason\":\"expected_death_but_survived\"";
++        } else {
++            oss << "\"status\":\"fail\",\"reason\":\"unexpected_death\"";
++        }
++        oss << ",\"expect_death\":" << (tc.expect_death ? "true" : "false");
++        oss << ",\"actual_died\":" << (died ? "true" : "false");
++        if (!signal_name.empty()) {
++            oss << ",\"signal\":\"" << json_escape(signal_name) << "\"";
++        }
++        oss << ",\"crash_tag\":\"" << json_escape(crash_tag) << "\"";
++        oss << ",\"n\":" << tc.n;
++        oss << ",\"from\":" << tc.from;
++        oss << ",\"to\":" << tc.to;
++        oss << ",\"cap\":" << tc.cap;
++        oss << ",\"cost\":" << tc.cost;
++        oss << "}";
++        return oss.str();
++    }
++    close(stderr_pipe[0]);
++    close(stderr_pipe[1]);
++    return "{\"case_id\":\"" + json_escape(tc.case_id) +
++           "\",\"ok\":false,\"exit_code\":1,\"status\":\"error\",\"reason\":\"fork_failed\"}";
++}
++
++int main(int argc, char* argv[]) {
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++
++    if (argc > 1) corpus_path = argv[1];
++    if (argc > 2) results_path = argv[2];
++
++    auto cases = read_corpus(corpus_path);
++    if (cases.empty()) {
++        std::cerr << "No test cases found in " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::ofstream ofs(results_path);
++    if (!ofs) {
++        std::cerr << "Cannot open " << results_path << " for writing" << std::endl;
++        return 1;
++    }
++
++    for (const auto& tc : cases) {
++        std::string result = run_case(tc);
++        ofs << result << "\n";
++    }
++
++    ofs.close();
++    std::cerr << "Wrote " << cases.size() << " results to " << results_path << std::endl;
++    return 0;
++}
++

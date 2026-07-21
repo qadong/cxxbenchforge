@@ -1,0 +1,411 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -10,3 +10,12 @@
+ ################################################################################
+ add_subdirectory(unit)
+ add_subdirectory(xmltester)
++
++# BRATA replay harness
++add_executable(brata_replay_harness brata_replay_harness.cpp)
++target_link_libraries(brata_replay_harness PRIVATE geos)
++target_include_directories(brata_replay_harness
++  PRIVATE
++    $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/..>
++    $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/../include>)
++
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,157 @@
++#!/usr/bin/env python3
++"""
++BRATA corpus generator for WKT EMPTY token whitespace issue (GH-1025).
++
++Generates WKT strings with various whitespace patterns around EMPTY tokens,
++targeting the tokenizer's delimiter search logic in StringTokenizer::peekNextToken().
++
++The fix changes 'iter - str.begin()' to 'pos + 1' in peekNextToken().
++The mutant rule_4 changes to 'pos + 0'. Since str[pos] is never a delimiter
++(whitespace is skipped, and delimiters are caught by the switch),
++pos+0 and pos+1 are equivalent for find_first_of in this context.
++
++However, we still need comprehensive coverage to verify the fix works.
++We add cases that specifically trigger peekNextToken() with iter at whitespace,
++which is the scenario that the original bug failed on.
++"""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++all_cases = []
++case_id = 0
++
++def add_cases(cases, family):
++    global case_id
++    for wkt in cases:
++        all_cases.append({
++            "case_id": f"case_{case_id}",
++            "wkt": wkt,
++            "family": family
++        })
++        case_id += 1
++
++# 1. Original issue seeds
++add_cases([
++    "MULTIPOINT( EMPTY, (10 10), (20 20))",
++    "MULTIPOINT(EMPTY, (10 10), (20 20))",
++], "issue_seed")
++
++# 2. Whitespace before EMPTY - triggers peekNextToken with iter at whitespace
++add_cases([
++    "MULTIPOINT( EMPTY, (10 10), (20 20))",
++    "MULTIPOINT(  EMPTY, (10 10), (20 20))",
++    "MULTIPOINT(   EMPTY, (10 10), (20 20))",
++    "MULTIPOINT(\tEMPTY, (10 10), (20 20))",
++    "MULTIPOINT( \t EMPTY, (10 10), (20 20))",
++], "whitespace_before_EMPTY")
++
++# 3. EMPTY in different positions
++add_cases([
++    "MULTIPOINT( EMPTY, (10 10), (20 20))",
++    "MULTIPOINT((10 10),  EMPTY, (20 20))",
++    "MULTIPOINT((10 10), (20 20),  EMPTY)",
++    "MULTIPOINT( EMPTY,  EMPTY,  EMPTY)",
++], "EMPTY_position")
++
++# 4. Whitespace after EMPTY
++add_cases([
++    "MULTIPOINT(EMPTY , (10 10), (20 20))",
++    "MULTIPOINT(EMPTY  , (10 10), (20 20))",
++    "MULTIPOINT(EMPTY\t, (10 10), (20 20))",
++], "whitespace_after_EMPTY")
++
++# 5. Whitespace both before and after
++add_cases([
++    "MULTIPOINT( EMPTY , (10 10), (20 20))",
++    "MULTIPOINT(  EMPTY  , (10 10), (20 20))",
++    "MULTIPOINT(\tEMPTY\t, (10 10), (20 20))",
++], "whitespace_both")
++
++# 6. Other geometry types
++add_cases([
++    "GEOMETRYCOLLECTION( EMPTY, POINT(0 0))",
++    "GEOMETRYCOLLECTION(POINT(0 0),  EMPTY)",
++    "MULTILINESTRING( EMPTY, LINESTRING(0 0, 1 1))",
++    "MULTILINESTRING(LINESTRING(0 0, 1 1),  EMPTY)",
++    "MULTIPOLYGON( EMPTY, POLYGON((0 0, 0 1, 1 1, 1 0, 0 0)))",
++    "MULTIPOLYGON(POLYGON((0 0, 0 1, 1 1, 1 0, 0 0)),  EMPTY)",
++], "other_geom_types")
++
++# 7. Nested EMPTY
++add_cases([
++    "GEOMETRYCOLLECTION( EMPTY, GEOMETRYCOLLECTION(POINT(0 0),  EMPTY))",
++    "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION( EMPTY, POINT(0 0)), POINT(1 1))",
++], "nested_EMPTY")
++
++# 8. Decimal coordinates with EMPTY
++add_cases([
++    "MULTIPOINT( EMPTY, (10.5 10.5), (20.5 20.5))",
++    "MULTIPOINT((10.5 10.5),  EMPTY, (20.5 20.5))",
++], "decimal_with_EMPTY")
++
++# 9. Newlines before EMPTY
++add_cases([
++    "MULTIPOINT(\nEMPTY, (10 10), (20 20))",
++    "MULTIPOINT(\r\nEMPTY, (10 10), (20 20))",
++], "multi_whitespace")
++
++# 10. Single geometry EMPTY with whitespace
++add_cases([
++    "POINT( EMPTY )",
++    " POINT( EMPTY ) ",
++    "LINESTRING( EMPTY )",
++    "POLYGON( EMPTY )",
++], "single_EMPTY_ws")
++
++# 11. Parenthesized EMPTY
++add_cases([
++    "MULTIPOINT(( EMPTY ), (10 10), (20 20))",
++    "MULTIPOINT((10 10), ( EMPTY ), (20 20))",
++    "MULTIPOINT((10 10), (20 20), ( EMPTY ))",
++], "parenthesized_EMPTY")
++
++# 12. Whitespace before opener after comma
++add_cases([
++    "MULTIPOINT( EMPTY,  (10 10), (20 20))",
++    "MULTIPOINT( EMPTY, (10 10),  (20 20))",
++], "ws_before_opener")
++
++# 13. Multiple EMPTY with various whitespace
++add_cases([
++    "MULTIPOINT(  EMPTY  ,  EMPTY  ,  EMPTY  )",
++    "MULTIPOINT(\tEMPTY\t,\tEMPTY\t,\tEMPTY\t)",
++], "multi_EMPTY_ws")
++
++# 14. Leading/trailing whitespace
++add_cases([
++    "  MULTIPOINT( EMPTY, (10 10), (20 20))  ",
++    "\tMULTIPOINT( EMPTY, (10 10), (20 20))\t",
++], "leading_trailing_ws")
++
++# 15. EMPTY with ZM dimensions
++add_cases([
++    "MULTIPOINT Z( EMPTY, (10 10 1), (20 20 2))",
++    "MULTIPOINT Z ( EMPTY, (10 10 1), (20 20 2))",
++], "EMPTY_ZM_ws")
++
++# 16. Edge: EMPTY as the only geometry with whitespace
++add_cases([
++    "MULTIPOINT( EMPTY )",
++    "MULTIPOINT(  EMPTY  )",
++], "EMPTY_only")
++
++# 17. Edge: whitespace between every token
++add_cases([
++    "MULTIPOINT ( EMPTY , ( 10 10 ) , ( 20 20 ) )",
++], "whitespace_everywhere")
++
++# Write corpus
++os.makedirs(CORPUS_DIR, exist_ok=True)
++with open(CORPUS_FILE, "w") as f:
++    for case in all_cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(all_cases)} corpus cases to {CORPUS_FILE}")
+--- a/tests/brata_replay_harness.cpp
++++ b/tests/brata_replay_harness.cpp
+@@ -0,0 +1,233 @@
++/**
++ * BRATA replay harness for WKT EMPTY token whitespace issue (GH-1025).
++ *
++ * Reads corpus.jsonl, parses each WKT string using geos::io::WKTReader,
++ * and writes case_results.jsonl with semantic observations.
++ *
++ * Uses only public pre-existing APIs (WKTReader, Geometry::isEmpty,
++ * Geometry::getNumGeometries, WKTWriter).
++ */
++#include <geos/io/WKTReader.h>
++#include <geos/io/WKTWriter.h>
++#include <geos/geom/Geometry.h>
++#include <geos/geom/GeometryFactory.h>
++#include <geos/geom/PrecisionModel.h>
++#include <geos/io/ParseException.h>
++#include <geos/util/GEOSException.h>
++
++#include <iostream>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <memory>
++#include <cstring>
++#include <cmath>
++
++// JSON escape helper
++static std::string
++json_escape(const std::string& s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b";  break;
++            case '\f': out += "\\f";  break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x",
++                                 static_cast<unsigned>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++static std::string
++json_str(const std::string& s)
++{
++    return "\"" + json_escape(s) + "\"";
++}
++
++int
++main()
++{
++    const std::string corpus_path = "brata_corpus/corpus.jsonl";
++    const std::string results_path = "brata_results/case_results.jsonl";
++
++    std::ifstream corpus(corpus_path);
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: cannot open " << corpus_path << std::endl;
++        return 1;
++    }
++
++    geos::geom::PrecisionModel pm(1.0);
++    auto gf = geos::geom::GeometryFactory::create(&pm);
++    geos::io::WKTReader reader(gf.get());
++    geos::io::WKTWriter writer;
++
++    {
++        int ret = system("mkdir -p brata_results");
++        (void)ret;
++    }
++
++    std::ofstream results(results_path);
++    if (!results.is_open()) {
++        std::cerr << "ERROR: cannot open " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    int success_count = 0;
++    int fail_count = 0;
++
++    while (std::getline(corpus, line)) {
++        line_num++;
++
++        auto find_json_str = [](const std::string& text,
++                                const std::string& key) -> std::string {
++            std::string search = "\"" + key + "\": \"";
++            auto pos = text.find(search);
++            if (pos == std::string::npos) return "";
++            pos += search.size();
++            auto end = text.find("\"", pos);
++            if (end == std::string::npos) return "";
++            std::string val;
++            for (auto i = pos; i < end; i++) {
++                if (text[i] == '\\' && i + 1 < end) {
++                    i++;
++                    if (text[i] == '"') val += '"';
++                    else if (text[i] == '\\') val += '\\';
++                    else if (text[i] == 'n') val += '\n';
++                    else if (text[i] == 't') val += '\t';
++                    else { val += '\\'; val += text[i]; }
++                } else {
++                    val += text[i];
++                }
++            }
++            return val;
++        };
++
++        std::string case_id = find_json_str(line, "case_id");
++        std::string wkt = find_json_str(line, "wkt");
++
++        if (case_id.empty() || wkt.empty()) {
++            std::cerr << "WARNING: malformed line " << line_num << std::endl;
++            continue;
++        }
++
++        std::size_t num_geoms = 0;
++        bool geom_is_empty = false;
++        std::string wkt_roundtrip;
++        std::string geom_type;
++        std::string exception_type;
++        std::string exception_msg;
++        std::string sub_geoms_json;
++
++        try {
++            auto geom = reader.read(wkt);
++            num_geoms = geom->getNumGeometries();
++            geom_is_empty = geom->isEmpty();
++            geom_type = geom->getGeometryType();
++            wkt_roundtrip = writer.write(geom.get());
++
++            // Build per-sub-geometry info
++            std::string sub_geoms = "[";
++            for (std::size_t i = 0; i < num_geoms; i++) {
++                if (i > 0) sub_geoms += ",";
++                const auto* sub = geom->getGeometryN(i);
++                bool sub_empty = sub ? sub->isEmpty() : true;
++                std::string sub_type = sub ? sub->getGeometryType() : "unknown";
++                sub_geoms += "{";
++                sub_geoms += json_str("index") + ":" + json_str(std::to_string(i));
++                sub_geoms += "," + json_str("type") + ":" + json_str(sub_type);
++                sub_geoms += "," + json_str("is_empty") + ":" + (sub_empty ? "true" : "false");
++                sub_geoms += "}";
++            }
++            sub_geoms += "]";
++            sub_geoms_json = sub_geoms;
++
++            results << "{"
++                    << json_str("case_id") << ":" << json_str(case_id) << ","
++                    << json_str("ok") << ":true,"
++                    << json_str("exit_code") << ":0,"
++                    << json_str("status") << ":" << json_str("pass") << ","
++                    << json_str("serialized_outputs") << ":{"
++                    << json_str("wkt_roundtrip") << ":" << json_str(wkt_roundtrip) << ","
++                    << json_str("geom_type") << ":" << json_str(geom_type) << ","
++                    << json_str("sub_geometries") << ":" << sub_geoms_json
++                    << "},"
++                    << json_str("numeric_outputs") << ":{"
++                    << json_str("num_geometries") << ":" << num_geoms
++                    << "},"
++                    << json_str("boolean_outputs") << ":{"
++                    << json_str("is_empty") << ":" << (geom_is_empty ? "true" : "false")
++                    << "}"
++                    << "}\n";
++
++            success_count++;
++
++        } catch (const geos::io::ParseException& e) {
++            exception_type = "ParseException";
++            exception_msg = e.what();
++
++            results << "{"
++                    << json_str("case_id") << ":" << json_str(case_id) << ","
++                    << json_str("ok") << ":false,"
++                    << json_str("exit_code") << ":1,"
++                    << json_str("status") << ":" << json_str("fail") << ","
++                    << json_str("exception_type") << ":" << json_str(exception_type) << ","
++                    << json_str("exception_msg") << ":" << json_str(exception_msg)
++                    << "}\n";
++            fail_count++;
++
++        } catch (const geos::util::GEOSException& e) {
++            exception_type = "GEOSException";
++            exception_msg = e.what();
++
++            results << "{"
++                    << json_str("case_id") << ":" << json_str(case_id) << ","
++                    << json_str("ok") << ":false,"
++                    << json_str("exit_code") << ":1,"
++                    << json_str("status") << ":" << json_str("error") << ","
++                    << json_str("exception_type") << ":" << json_str(exception_type) << ","
++                    << json_str("exception_msg") << ":" << json_str(exception_msg)
++                    << "}\n";
++            fail_count++;
++
++        } catch (const std::exception& e) {
++            exception_type = "std::exception";
++            exception_msg = e.what();
++
++            results << "{"
++                    << json_str("case_id") << ":" << json_str(case_id) << ","
++                    << json_str("ok") << ":false,"
++                    << json_str("exit_code") << ":1,"
++                    << json_str("status") << ":" << json_str("error") << ","
++                    << json_str("exception_type") << ":" << json_str(exception_type) << ","
++                    << json_str("exception_msg") << ":" << json_str(exception_msg)
++                    << "}\n";
++            fail_count++;
++        }
++    }
++
++    corpus.close();
++    results.close();
++
++    std::cerr << "Processed " << line_num << " lines: "
++              << success_count << " success, " << fail_count << " fail"
++              << std::endl;
++
++    return 0;
++}

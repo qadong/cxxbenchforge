@@ -1,0 +1,734 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,326 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA config-clear behavior testing.
++
++Each case encodes a scenario for the C++ harness to execute.
++Boundary families covered:
++  - set_config() with no arguments after setting a config option
++  - set_config() with no arguments as first call
++  - set_config() with empty string explicitly
++  - set_config() called multiple times in sequence
++  - Config file that exists vs does not exist
++  - Config file with valid content vs invalid content
++  - Config file with values that would override options if read
++  - set_config() with different option names and filenames
++  - set_config() with config_required=true then cleared
++  - set_config() with config_required=false then cleared
++"""
++
++import json
++import os
++import tempfile
++
++def make_case(case_id, description, config_ops, create_config=False, config_content="", 
++              config_filename="test_config.ini", expect_parse_success=True,
++              expected_volume=0, expect_config_read=False):
++    """Create a corpus case.
++    
++    config_ops: list of dicts, each with keys:
++        - action: "set" or "clear"
++        - option_name (for "set"): the config option name
++        - filename (for "set"): default filename
++        - config_required (for "set"): bool
++    """
++    return {
++        "case_id": case_id,
++        "description": description,
++        "config_ops": config_ops,
++        "create_config": create_config,
++        "config_content": config_content,
++        "config_filename": config_filename,
++        "expect_parse_success": expect_parse_success,
++        "expected_volume": expected_volume,
++        "expect_config_read": expect_config_read
++    }
++
++cases = []
++
++# Case 1: Original issue - set_config then clear, no config file exists
++cases.append(make_case(
++    "clear_after_set_no_file",
++    "set_config with file, then clear, no config file exists",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "nonexistent.ini", "config_required": False},
++        {"action": "clear"}
++    ],
++    create_config=False,
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 2: set_config then clear, config file exists with values
++cases.append(make_case(
++    "clear_after_set_file_exists",
++    "set_config with file that exists, then clear, config file should not be read",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "brata_test_config.ini", "config_required": False},
++        {"action": "clear"}
++    ],
++    create_config=True,
++    config_content="volume=42\n",
++    config_filename="brata_test_config.ini",
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 3: set_config with config_required=true then clear
++cases.append(make_case(
++    "clear_after_set_required",
++    "set_config with config_required=true, then clear, no config file",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "required.ini", "config_required": True},
++        {"action": "clear"}
++    ],
++    create_config=False,
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 4: Clear without prior set (no-op clear)
++cases.append(make_case(
++    "clear_without_prior_set",
++    "set_config() with no prior config set (first call is clear)",
++    config_ops=[
++        {"action": "clear"}
++    ],
++    create_config=False,
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 5: set_config with empty string explicitly
++cases.append(make_case(
++    "set_config_empty_string",
++    "set_config with empty option_name explicitly",
++    config_ops=[
++        {"action": "set", "option_name": "", "filename": "some.ini", "config_required": False}
++    ],
++    create_config=False,
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 6: Multiple clears in sequence
++cases.append(make_case(
++    "multiple_clears",
++    "set_config then clear twice",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "multi.ini", "config_required": False},
++        {"action": "clear"},
++        {"action": "clear"}
++    ],
++    create_config=False,
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 7: set, clear, set again, clear
++cases.append(make_case(
++    "set_clear_set_clear",
++    "set_config, clear, set_config again, clear again",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "first.ini", "config_required": False},
++        {"action": "clear"},
++        {"action": "set", "option_name": "--config", "filename": "second.ini", "config_required": False},
++        {"action": "clear"}
++    ],
++    create_config=False,
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 8: set, clear, set (no clear) - config should be read from new file
++cases.append(make_case(
++    "set_clear_set_no_clear",
++    "set_config, clear, set_config again (no clear), config file exists with override value",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "first.ini", "config_required": False},
++        {"action": "clear"},
++        {"action": "set", "option_name": "--config", "filename": "brata_test_config2.ini", "config_required": False}
++    ],
++    create_config=True,
++    config_content="volume=99\n",
++    config_filename="brata_test_config2.ini",
++    expect_parse_success=True,
++    expected_volume=99,
++    expect_config_read=True
++))
++
++# Case 9: set_config with config_required=true, no clear, file doesn't exist - should fail
++cases.append(make_case(
++    "set_required_no_file_no_clear",
++    "set_config with config_required=true, no clear, file doesn't exist - should throw",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "missing_required.ini", "config_required": True}
++    ],
++    create_config=False,
++    expect_parse_success=False,
++    expected_volume=0,
++    expect_config_read=True
++))
++
++# Case 10: set_config with config_required=true, clear, then file doesn't exist - should succeed
++cases.append(make_case(
++    "set_required_clear_no_file",
++    "set_config with config_required=true, clear, file doesn't exist - should succeed",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "missing_required.ini", "config_required": True},
++        {"action": "clear"}
++    ],
++    create_config=False,
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 11: set_config with different option name
++cases.append(make_case(
++    "different_option_name",
++    "set_config with custom option name, then clear",
++    config_ops=[
++        {"action": "set", "option_name": "-c,--cfg", "filename": "custom.ini", "config_required": False},
++        {"action": "clear"}
++    ],
++    create_config=False,
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 12: set_config with config_required=false, file exists, no clear - should read
++cases.append(make_case(
++    "set_not_required_file_exists_no_clear",
++    "set_config with config_required=false, file exists, no clear - should read config",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "brata_test_config3.ini", "config_required": False}
++    ],
++    create_config=True,
++    config_content="volume=77\n",
++    config_filename="brata_test_config3.ini",
++    expect_parse_success=True,
++    expected_volume=77,
++    expect_config_read=True
++))
++
++# Case 13: set_config with config_required=false, file doesn't exist, no clear - should silently skip
++cases.append(make_case(
++    "set_not_required_no_file_no_clear",
++    "set_config with config_required=false, file doesn't exist, no clear - should silently skip",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "nonexistent_skip.ini", "config_required": False}
++    ],
++    create_config=False,
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 14: set, clear, then set with config_required=true, file exists
++cases.append(make_case(
++    "set_clear_set_required_file_exists",
++    "set_config, clear, set_config with required=true, file exists - should read",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "old.ini", "config_required": False},
++        {"action": "clear"},
++        {"action": "set", "option_name": "--config", "filename": "brata_test_config4.ini", "config_required": True}
++    ],
++    create_config=True,
++    config_content="volume=33\n",
++    config_filename="brata_test_config4.ini",
++    expect_parse_success=True,
++    expected_volume=33,
++    expect_config_read=True
++))
++
++# Case 15: set with --config flag passed on command line, then clear
++cases.append(make_case(
++    "set_with_flag_then_clear",
++    "set_config with file, pass --config flag on command line, then clear before parse",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "flag.ini", "config_required": False},
++        {"action": "clear"}
++    ],
++    create_config=True,
++    config_content="volume=55\n",
++    config_filename="flag.ini",
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 16: MUTANT KILLER - set_config then clear, file named "x" exists with override value
++# The mutant (rule_5) sets config_name_ = "x" instead of "" after clear.
++# If config_name_ is "x", the app will read file "x" and override volume.
++# If config_name_ is "" (correct), the app will NOT read any file.
++cases.append(make_case(
++    "mutant_killer_file_x",
++    "set_config with file, clear, file named 'x' exists with override - mutant killer",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "somefile.ini", "config_required": False},
++        {"action": "clear"}
++    ],
++    create_config=True,
++    config_content="volume=999\n",
++    config_filename="x",
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 17: MUTANT KILLER 2 - set_config then clear, file named "x" exists, different option name
++cases.append(make_case(
++    "mutant_killer_file_x_diff_name",
++    "set_config with custom option name, clear, file 'x' exists - mutant killer variant",
++    config_ops=[
++        {"action": "set", "option_name": "-c,--cfg", "filename": "myconfig.ini", "config_required": False},
++        {"action": "clear"}
++    ],
++    create_config=True,
++    config_content="volume=888\n",
++    config_filename="x",
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Case 18: MUTANT KILLER 3 - set_config, clear, set again, clear, file "x" exists
++cases.append(make_case(
++    "mutant_killer_file_x_multi",
++    "set_config, clear, set again, clear, file 'x' exists - mutant killer multi-clear",
++    config_ops=[
++        {"action": "set", "option_name": "--config", "filename": "a.ini", "config_required": False},
++        {"action": "clear"},
++        {"action": "set", "option_name": "--config", "filename": "b.ini", "config_required": False},
++        {"action": "clear"}
++    ],
++    create_config=True,
++    config_content="volume=777\n",
++    config_filename="x",
++    expect_parse_success=True,
++    expected_volume=0,
++    expect_config_read=False
++))
++
++# Write corpus
++os.makedirs("brata_corpus", exist_ok=True)
++with open("brata_corpus/corpus.jsonl", "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} corpus cases")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,402 @@
++// BRATA Harness for config-clear behavior testing
++// Reads corpus.jsonl, executes each case, writes case_results.jsonl
++
++#include "CLI/CLI.hpp"
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cstring>
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if(static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// Simple JSON value writer
++struct JsonWriter {
++    std::ostringstream ss;
++    bool first_field = true;
++    
++    void start_object() { ss << "{"; first_field = true; }
++    void end_object() { ss << "}"; }
++    
++    void field(const std::string &name, const std::string &value, bool is_string = true) {
++        if(!first_field) ss << ",";
++        first_field = false;
++        ss << "\"" << json_escape(name) << "\":";
++        if(is_string) {
++            ss << "\"" << json_escape(value) << "\"";
++        } else {
++            ss << value;
++        }
++    }
++    
++    void field_int(const std::string &name, int value) {
++        field(name, std::to_string(value), false);
++    }
++    
++    void field_bool(const std::string &name, bool value) {
++        field(name, value ? "true" : "false", false);
++    }
++    
++    std::string str() { return ss.str(); }
++};
++
++// Trim whitespace
++std::string trim(const std::string &s) {
++    size_t start = s.find_first_not_of(" \t\r\n");
++    if(start == std::string::npos) return "";
++    size_t end = s.find_last_not_of(" \t\r\n");
++    return s.substr(start, end - start + 1);
++}
++
++// Parse a JSON string value (assumes well-formed)
++std::string parse_json_string(const std::string &s, size_t &pos) {
++    if(pos >= s.size() || s[pos] != '"') return "";
++    pos++; // skip opening quote
++    std::string result;
++    while(pos < s.size() && s[pos] != '"') {
++        if(s[pos] == '\\') {
++            pos++;
++            if(pos >= s.size()) break;
++            switch(s[pos]) {
++                case '"': result += '"'; break;
++                case '\\': result += '\\'; break;
++                case 'n': result += '\n'; break;
++                case 't': result += '\t'; break;
++                case 'r': result += '\r'; break;
++                default: result += s[pos];
++            }
++        } else {
++            result += s[pos];
++        }
++        pos++;
++    }
++    if(pos < s.size()) pos++; // skip closing quote
++    return result;
++}
++
++// Parse a JSON boolean
++bool parse_json_bool(const std::string &s, size_t &pos) {
++    if(s.substr(pos, 4) == "true") { pos += 4; return true; }
++    if(s.substr(pos, 5) == "false") { pos += 5; return false; }
++    return false;
++}
++
++// Parse a JSON number (int)
++int parse_json_int(const std::string &s, size_t &pos) {
++    int sign = 1;
++    if(pos < s.size() && s[pos] == '-') { sign = -1; pos++; }
++    int val = 0;
++    while(pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
++        val = val * 10 + (s[pos] - '0');
++        pos++;
++    }
++    return sign * val;
++}
++
++// Skip whitespace and commas
++void skip_ws(const std::string &s, size_t &pos) {
++    while(pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r' || s[pos] == ','))
++        pos++;
++}
++
++// Parse a JSON object field value (string, bool, int, or nested object/array as string)
++std::string parse_json_value(const std::string &s, size_t &pos) {
++    skip_ws(s, pos);
++    if(pos >= s.size()) return "";
++    if(s[pos] == '"') return parse_json_string(s, pos);
++    if(s[pos] == 't' || s[pos] == 'f') return parse_json_bool(s, pos) ? "true" : "false";
++    if(s[pos] == '-' || (s[pos] >= '0' && s[pos] <= '9')) return std::to_string(parse_json_int(s, pos));
++    // For arrays or objects, just skip
++    if(s[pos] == '[' || s[pos] == '{') {
++        int depth = 1;
++        size_t start = pos;
++        pos++;
++        while(pos < s.size() && depth > 0) {
++            if(s[pos] == '{' || s[pos] == '[') depth++;
++            else if(s[pos] == '}' || s[pos] == ']') depth--;
++            if(depth > 0) pos++;
++        }
++        if(pos < s.size()) pos++;
++        return s.substr(start, pos - start);
++    }
++    return "";
++}
++
++struct ConfigOp {
++    std::string action;
++    std::string option_name;
++    std::string filename;
++    bool config_required;
++};
++
++struct TestCase {
++    std::string case_id;
++    std::vector<ConfigOp> config_ops;
++    bool create_config;
++    std::string config_content;
++    std::string config_filename;
++    bool expect_parse_success;
++    int expected_volume;
++    bool expect_config_read;
++};
++
++TestCase parse_case(const std::string &line) {
++    TestCase tc;
++    size_t pos = 0;
++    skip_ws(line, pos);
++    if(pos >= line.size() || line[pos] != '{') return tc;
++    pos++; // skip {
++    
++    while(pos < line.size()) {
++        skip_ws(line, pos);
++        if(pos >= line.size() || line[pos] == '}') break;
++        
++        std::string key = parse_json_string(line, pos);
++        skip_ws(line, pos);
++        if(pos < line.size() && line[pos] == ':') pos++;
++        skip_ws(line, pos);
++        
++        if(key == "case_id") {
++            tc.case_id = parse_json_string(line, pos);
++        } else if(key == "create_config") {
++            tc.create_config = (parse_json_value(line, pos) == "true");
++        } else if(key == "config_content") {
++            tc.config_content = parse_json_string(line, pos);
++        } else if(key == "config_filename") {
++            tc.config_filename = parse_json_string(line, pos);
++        } else if(key == "expect_parse_success") {
++            tc.expect_parse_success = (parse_json_value(line, pos) == "true");
++        } else if(key == "expected_volume") {
++            std::string val = parse_json_value(line, pos);
++            tc.expected_volume = std::stoi(val);
++        } else if(key == "expect_config_read") {
++            tc.expect_config_read = (parse_json_value(line, pos) == "true");
++        } else if(key == "config_ops") {
++            // Parse array of objects
++            skip_ws(line, pos);
++            if(pos < line.size() && line[pos] == '[') {
++                pos++; // skip [
++                while(pos < line.size()) {
++                    skip_ws(line, pos);
++                    if(pos >= line.size() || line[pos] == ']') break;
++                    if(line[pos] == '{') {
++                        pos++; // skip {
++                        ConfigOp op;
++                        op.config_required = false;
++                        while(pos < line.size()) {
++                            skip_ws(line, pos);
++                            if(pos >= line.size() || line[pos] == '}') break;
++                            std::string k = parse_json_string(line, pos);
++                            skip_ws(line, pos);
++                            if(pos < line.size() && line[pos] == ':') pos++;
++                            skip_ws(line, pos);
++                            if(k == "action") {
++                                op.action = parse_json_string(line, pos);
++                            } else if(k == "option_name") {
++                                op.option_name = parse_json_string(line, pos);
++                            } else if(k == "filename") {
++                                op.filename = parse_json_string(line, pos);
++                            } else if(k == "config_required") {
++                                op.config_required = (parse_json_value(line, pos) == "true");
++                            } else {
++                                parse_json_value(line, pos);
++                            }
++                        }
++                        if(pos < line.size() && line[pos] == '}') pos++;
++                        tc.config_ops.push_back(op);
++                    } else {
++                        pos++;
++                    }
++                }
++                if(pos < line.size() && line[pos] == ']') pos++;
++            }
++        } else {
++            parse_json_value(line, pos);
++        }
++    }
++    return tc;
++}
++
++int main() {
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if(!corpus.is_open()) {
++        std::cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++    
++    std::ofstream results("brata_results/case_results.jsonl");
++    if(!results.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++    
++    std::string line;
++    int case_num = 0;
++    int passed = 0;
++    int failed = 0;
++    
++    while(std::getline(corpus, line)) {
++        line = trim(line);
++        if(line.empty()) continue;
++        
++        TestCase tc = parse_case(line);
++        if(tc.case_id.empty()) {
++            tc.case_id = "case_" + std::to_string(case_num);
++        }
++        
++        case_num++;
++        
++        // Create config file if needed
++        if(tc.create_config && !tc.config_filename.empty()) {
++            std::ofstream cfg(tc.config_filename);
++            if(cfg.is_open()) {
++                cfg << tc.config_content;
++                cfg.close();
++            }
++        }
++        
++        // Build the App
++        CLI::App app("Test App");
++        int volume = 0;
++        app.add_option("--volume", volume, "volume setting");
++        
++        // Apply config operations
++        for(const auto &op : tc.config_ops) {
++            if(op.action == "set") {
++                app.set_config(op.option_name, op.filename, "Read an ini file", op.config_required);
++            } else if(op.action == "clear") {
++                app.set_config(); // Clear with no arguments
++            }
++        }
++        
++        // Execute parse
++        bool parse_success = true;
++        std::string exception_type;
++        std::string exception_msg;
++        int exit_code = 0;
++        
++        try {
++            std::vector<std::string> args;
++            // No command-line args - just parse with empty args
++            app.parse(args);
++        } catch(const CLI::FileError &e) {
++            parse_success = false;
++            exception_type = "FileError";
++            exception_msg = e.what();
++            exit_code = 1;
++        } catch(const CLI::Error &e) {
++            parse_success = false;
++            exception_type = "CLIError";
++            exception_msg = e.what();
++            exit_code = 1;
++        } catch(const std::exception &e) {
++            parse_success = false;
++            exception_type = "Exception";
++            exception_msg = e.what();
++            exit_code = 1;
++        } catch(...) {
++            parse_success = false;
++            exception_type = "Unknown";
++            exception_msg = "Unknown exception";
++            exit_code = 1;
++        }
++        
++        // Clean up config file
++        if(tc.create_config && !tc.config_filename.empty()) {
++            std::remove(tc.config_filename.c_str());
++        }
++        
++        // Determine result
++        bool ok = true;
++        std::string status = "pass";
++        
++        // Check parse success expectation
++        if(tc.expect_parse_success && !parse_success) {
++            ok = false;
++            status = "fail";
++        }
++        if(!tc.expect_parse_success && parse_success) {
++            ok = false;
++            status = "fail";
++        }
++        
++        // Check volume expectation
++        if(volume != tc.expected_volume) {
++            ok = false;
++            status = "fail";
++        }
++        
++        // Check volume expectation (this is the main semantic check)
++        if(volume != tc.expected_volume) {
++            ok = false;
++            status = "fail";
++        }
++        
++        if(ok) passed++; else failed++;
++
++        // Write result
++        JsonWriter jw;
++        jw.start_object();
++        jw.field("case_id", tc.case_id);
++        jw.field_bool("ok", ok);
++        jw.field_int("exit_code", exit_code);
++        jw.field("status", status);
++        jw.field("exception_type", exception_type);
++        jw.field("exception_msg", exception_msg);
++
++        // Numeric outputs
++        jw.ss << ",\"numeric_outputs\":{";
++        jw.ss << "\"volume\":" << volume;
++        jw.ss << ",\"expected_volume\":" << tc.expected_volume;
++        jw.ss << "}";
++
++        jw.field_bool("parse_success", parse_success);
++        jw.field_bool("expect_parse_success", tc.expect_parse_success);
++        jw.field_bool("expect_config_read", tc.expect_config_read);
++        jw.end_object();
++
++        results << jw.str() << std::endl;
++        
++        // Debug output
++        std::cerr << "CASE " << tc.case_id << ": " << status << " (volume=" << volume 
++                  << ", expected=" << tc.expected_volume 
++                  << ", parse_success=" << parse_success
++                  << ", exception=" << exception_type << ")" << std::endl;
++    }
++    
++    corpus.close();
++    results.close();
++
++    std::cerr << "BRATA Harness: " << case_num << " cases, " << passed << " passed, " << failed << " failed" << std::endl;
++
++    // Always return 0 so the framework can compare case_results.jsonl
++    // Test failures are recorded in the JSON output, not the exit code
++    return 0;
++}

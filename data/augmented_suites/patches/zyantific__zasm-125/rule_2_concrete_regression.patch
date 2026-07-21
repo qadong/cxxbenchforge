@@ -1,0 +1,633 @@
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,129 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for base+index memory operand encoding test.
++
++The issue: Mem::ptr(base, index) set scale=0 instead of scale=1,
++causing ImpossibleInstruction for valid x86 addressing modes.
++
++This generator produces cases that exercise the two-argument base+index
++constructor (both with and without segment override), covering:
++  - Multiple register pairs (including edge cases like same reg, RSP as base)
++  - Multiple bit sizes (8, 16, 32, 64)
++  - Multiple instructions (mov, lea, add, cmp)
++  - Segment overrides (none, fs, gs)
++  - Both AMD64 and I386 modes
++"""
++
++import json
++import os
++
++REGS_AMD64 = {
++    "rax": "rax", "rbx": "rbx", "rcx": "rcx", "rdx": "rdx",
++    "rsi": "rsi", "rdi": "rdi", "rbp": "rbp", "rsp": "rsp",
++    "r8": "r8", "r9": "r9", "r10": "r10", "r11": "r11",
++    "r12": "r12", "r13": "r13", "r14": "r14", "r15": "r15",
++}
++
++REGS_I386 = {
++    "eax": "eax", "ebx": "ebx", "ecx": "ecx", "edx": "edx",
++    "esi": "esi", "edi": "edi", "ebp": "ebp", "esp": "esp",
++}
++
++
++def generate_cases():
++    cases = []
++    case_id = 0
++
++    # Register pairs for AMD64
++    amd64_pairs = [
++        ("rax", "rbp"),  # Original issue case
++        ("rax", "rcx"),
++        ("rbx", "rdx"),
++        ("rsi", "rcx"),  # From issue description
++        ("rdi", "rbx"),
++        ("r8", "r9"),
++        ("r10", "r11"),
++        ("r12", "r13"),
++        ("rax", "rax"),  # Same base and index (edge case)
++        ("rbx", "rbx"),
++        ("rsp", "rcx"),  # RSP as base (requires SIB)
++        ("rbp", "rdx"),  # RBP as base
++        ("r12", "r14"),  # R12 as base (requires SIB encoding)
++        ("r15", "r8"),
++    ]
++
++    # Register pairs for I386
++    i386_pairs = [
++        ("eax", "ebx"),
++        ("ecx", "edx"),
++        ("esi", "edi"),
++        ("eax", "ecx"),
++        ("ebx", "eax"),
++        ("ebp", "ecx"),
++        ("esp", "ebx"),  # ESP as base
++        ("eax", "eax"),  # Same reg
++    ]
++
++    instructions = ["mov", "lea", "add", "cmp"]
++    bit_sizes_amd64 = [8, 16, 32, 64]
++    bit_sizes_i386 = [8, 16, 32]
++
++    # AMD64 cases
++    for base_name, index_name in amd64_pairs:
++        for instr in instructions:
++            for bs in bit_sizes_amd64:
++                # Without segment
++                cases.append({
++                    "case_id": f"case_{case_id}",
++                    "mode": "AMD64",
++                    "base_reg": base_name,
++                    "index_reg": index_name,
++                    "bit_size": bs,
++                    "instruction": instr,
++                    "segment": None,
++                })
++                case_id += 1
++
++                # With segment override (fs, gs)
++                for seg in ["fs", "gs"]:
++                    cases.append({
++                        "case_id": f"case_{case_id}",
++                        "mode": "AMD64",
++                        "base_reg": base_name,
++                        "index_reg": index_name,
++                        "bit_size": bs,
++                        "instruction": instr,
++                        "segment": seg,
++                    })
++                    case_id += 1
++
++    # I386 cases
++    for base_name, index_name in i386_pairs:
++        for instr in instructions:
++            for bs in bit_sizes_i386:
++                cases.append({
++                    "case_id": f"case_{case_id}",
++                    "mode": "I386",
++                    "base_reg": base_name,
++                    "index_reg": index_name,
++                    "bit_size": bs,
++                    "instruction": instr,
++                    "segment": None,
++                })
++                case_id += 1
++
++    return cases
++
++
++def main():
++    cases = generate_cases()
++    corpus_dir = "/home/zasm/brata_corpus"
++    os.makedirs(corpus_dir, exist_ok=True)
++    corpus_path = os.path.join(corpus_dir, "corpus.jsonl")
++    with open(corpus_path, "w") as f:
++        for c in cases:
++            f.write(json.dumps(c) + "\n")
++    print(f"Generated {len(cases)} corpus cases to {corpus_path}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,498 @@
++// BRATA Replay Harness for zasm issue #125
++// Tests that Mem::ptr(base, index) produces correct x86 encoding (scale=1).
++//
++// Uses metamorphic relation:
++//   ptr(bitSize, base, index) should produce identical encoding as
++//   ptr(bitSize, base, index, 1, 0)
++//
++// Also tests the segment-overload:
++//   ptr(bitSize, seg, base, index) should produce identical encoding as
++//   ptr(bitSize, seg, base, index, 1, 0)
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include <zasm/zasm.hpp>
++
++// ---------------------------------------------------------------------------
++// Minimal JSON writer (no external dependency)
++// ---------------------------------------------------------------------------
++static std::string jsonEscape(const std::string& s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (auto ch : s)
++    {
++        switch (ch)
++        {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(ch) < 0x20)
++                {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
++                    out += buf;
++                }
++                else
++                {
++                    out += ch;
++                }
++        }
++    }
++    return out;
++}
++
++static std::string bytesToHex(const std::uint8_t* data, std::size_t len)
++{
++    std::string hex;
++    hex.reserve(len * 3);
++    for (std::size_t i = 0; i < len; ++i)
++    {
++        char buf[4];
++        std::snprintf(buf, sizeof(buf), "%02X", data[i]);
++        hex += buf;
++        if (i + 1 < len)
++            hex += ' ';
++    }
++    return hex;
++}
++
++// ---------------------------------------------------------------------------
++// Register lookup helpers
++// ---------------------------------------------------------------------------
++static zasm::x86::Gp findGp(const std::string& name, zasm::MachineMode mode)
++{
++    using namespace zasm::x86;
++
++    struct RegEntry
++    {
++        const char* name;
++        const Gp64* gp64;
++        const Gp32* gp32;
++        const Gp16* gp16;
++        const Gp8* gp8;
++    };
++
++    // clang-format off
++    static const RegEntry regs[] = {
++        {"rax", &rax, &eax, &ax, &al},
++        {"rbx", &rbx, &ebx, &bx, &bl},
++        {"rcx", &rcx, &ecx, &cx, &cl},
++        {"rdx", &rdx, &edx, &dx, &dl},
++        {"rsi", &rsi, &esi, &si, &sil},
++        {"rdi", &rdi, &edi, &di, &dil},
++        {"rbp", &rbp, &ebp, &bp, &bpl},
++        {"rsp", &rsp, &esp, &sp, &spl},
++        {"r8",  &r8,  &r8d, &r8w, &r8b},
++        {"r9",  &r9,  &r9d, &r9w, &r9b},
++        {"r10", &r10, &r10d, &r10w, &r10b},
++        {"r11", &r11, &r11d, &r11w, &r11b},
++        {"r12", &r12, &r12d, &r12w, &r12b},
++        {"r13", &r13, &r13d, &r13w, &r13b},
++        {"r14", &r14, &r14d, &r14w, &r14b},
++        {"r15", &r15, &r15d, &r15w, &r15b},
++        {"eax", nullptr, &eax, &ax, &al},
++        {"ebx", nullptr, &ebx, &bx, &bl},
++        {"ecx", nullptr, &ecx, &cx, &cl},
++        {"edx", nullptr, &edx, &dx, &dl},
++        {"esi", nullptr, &esi, &si, &sil},
++        {"edi", nullptr, &edi, &di, &dil},
++        {"ebp", nullptr, &ebp, &bp, &bpl},
++        {"esp", nullptr, &esp, &sp, &spl},
++    };
++    // clang-format on
++
++    for (const auto& r : regs)
++    {
++        if (name == r.name)
++        {
++            if (mode == zasm::MachineMode::AMD64 && r.gp64)
++                return *r.gp64;
++            if (r.gp32)
++                return *r.gp32;
++            if (r.gp16)
++                return *r.gp16;
++            if (r.gp8)
++                return *r.gp8;
++        }
++    }
++    return zasm::x86::Gp{};
++}
++
++static zasm::x86::Seg findSeg(const std::string& name)
++{
++    using namespace zasm::x86;
++    if (name == "fs") return fs;
++    if (name == "gs") return gs;
++    if (name == "es") return es;
++    if (name == "ds") return ds;
++    if (name == "ss") return ss;
++    if (name == "cs") return cs;
++    return {};
++}
++
++static zasm::BitSize parseBitSize(int bs)
++{
++    using namespace zasm;
++    switch (bs)
++    {
++        case 8:  return BitSize::_8;
++        case 16: return BitSize::_16;
++        case 32: return BitSize::_32;
++        case 64: return BitSize::_64;
++        default: return BitSize::_8;
++    }
++}
++
++static zasm::MachineMode parseMode(const std::string& mode)
++{
++    if (mode == "I386") return zasm::MachineMode::I386;
++    return zasm::MachineMode::AMD64;
++}
++
++// ---------------------------------------------------------------------------
++// Assemble and serialize a single instruction
++// ---------------------------------------------------------------------------
++struct SerializeResult
++{
++    bool success = false;
++    std::vector<std::uint8_t> bytes;
++    std::string errorMsg;
++};
++
++static SerializeResult assembleAndSerialize(
++    zasm::MachineMode mode,
++    const std::string& instr,
++    const zasm::x86::Gp& dstReg,
++    const zasm::Mem& memOp)
++{
++    using namespace zasm;
++    using namespace zasm::x86;
++
++    Program program(mode);
++    Assembler a(program);
++
++    Error err = Error::None;
++
++    if (instr == "mov")
++    {
++        err = a.mov(dstReg, memOp);
++    }
++    else if (instr == "lea")
++    {
++        err = a.lea(dstReg, memOp);
++    }
++    else if (instr == "add")
++    {
++        err = a.add(dstReg, memOp);
++    }
++    else if (instr == "cmp")
++    {
++        err = a.cmp(dstReg, memOp);
++    }
++    else
++    {
++        return {false, {}, "unknown instruction: " + instr};
++    }
++
++    if (err != Error::None)
++    {
++        return {false, {}, "assembly failed: " + std::string(getErrorName(err))};
++    }
++
++    Serializer serializer;
++    err = serializer.serialize(program, 0x140015000);
++    if (err != Error::None)
++    {
++        return {false, {}, "serialization failed: " + std::string(getErrorName(err))};
++    }
++
++    std::size_t codeSize = serializer.getCodeSize();
++    const auto* code = serializer.getCode();
++    if (code == nullptr || codeSize == 0)
++    {
++        return {false, {}, "no code produced"};
++    }
++
++    std::vector<std::uint8_t> bytes(code, code + codeSize);
++    return {true, std::move(bytes), ""};
++}
++
++// ---------------------------------------------------------------------------
++// Build a Mem operand using the 2-arg form (the potentially buggy path)
++// ---------------------------------------------------------------------------
++static zasm::Mem buildMem2Arg(
++    zasm::BitSize bs,
++    const zasm::x86::Gp& base,
++    const zasm::x86::Gp& index,
++    const std::string& segName)
++{
++    using namespace zasm::x86;
++
++    if (segName.empty())
++    {
++        return ptr(bs, base, index);
++    }
++    else
++    {
++        auto seg = findSeg(segName);
++        return ptr(bs, seg, base, index);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Build a Mem operand using the 4-arg form (explicit scale=1, disp=0)
++// ---------------------------------------------------------------------------
++static zasm::Mem buildMem4Arg(
++    zasm::BitSize bs,
++    const zasm::x86::Gp& base,
++    const zasm::x86::Gp& index,
++    const std::string& segName)
++{
++    using namespace zasm::x86;
++
++    if (segName.empty())
++    {
++        return ptr(bs, base, index, 1, 0);
++    }
++    else
++    {
++        auto seg = findSeg(segName);
++        return ptr(bs, seg, base, index, 1, 0);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Main: read corpus, run cases, write results
++// ---------------------------------------------------------------------------
++int main(int argc, char* argv[])
++{
++    const char* corpusPath = "/home/zasm/brata_corpus/corpus.jsonl";
++    const char* resultsPath = "/home/zasm/brata_results/case_results.jsonl";
++
++    if (argc > 1) corpusPath = argv[1];
++    if (argc > 2) resultsPath = argv[2];
++
++    std::fprintf(stderr, "BRATA: reading corpus from %s\n", corpusPath);
++    std::fprintf(stderr, "BRATA: writing results to %s\n", resultsPath);
++
++    std::ifstream corpusFile(corpusPath);
++    if (!corpusFile.is_open())
++    {
++        std::fprintf(stderr, "ERROR: cannot open corpus: %s\n", corpusPath);
++        return 1;
++    }
++
++    // Ensure results directory exists
++    std::string resultsDir = resultsPath;
++    auto slashPos = resultsDir.rfind('/');
++    if (slashPos != std::string::npos)
++    {
++        resultsDir = resultsDir.substr(0, slashPos);
++        std::string mkdirCmd = "mkdir -p " + resultsDir;
++        std::system(mkdirCmd.c_str());
++    }
++
++    std::ofstream resultsFile(resultsPath);
++    if (!resultsFile.is_open())
++    {
++        std::fprintf(stderr, "ERROR: cannot open results file: %s\n", resultsPath);
++        return 1;
++    }
++
++    int totalCases = 0;
++    int passedCases = 0;
++    int failedCases = 0;
++    int errorCases = 0;
++
++    std::string line;
++    while (std::getline(corpusFile, line))
++    {
++        if (line.empty())
++            continue;
++
++        totalCases++;
++
++        // Minimal JSON parsing (we know the structure)
++        auto findStr = [&](const std::string& key) -> std::string {
++            auto pos = line.find("\"" + key + "\"");
++            if (pos == std::string::npos) return {};
++            pos = line.find(':', pos);
++            if (pos == std::string::npos) return {};
++            pos++; // skip ':'
++            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++            if (pos >= line.size()) return {};
++            if (line[pos] == '"')
++            {
++                pos++; // skip opening quote
++                std::string val;
++                while (pos < line.size() && line[pos] != '"')
++                {
++                    if (line[pos] == '\\' && pos + 1 < line.size())
++                    {
++                        val += line[pos + 1];
++                        pos += 2;
++                    }
++                    else
++                    {
++                        val += line[pos];
++                        pos++;
++                    }
++                }
++                return val;
++            }
++            // number or null
++            std::string val;
++            while (pos < line.size() && line[pos] != ',' && line[pos] != '}' && line[pos] != ' ')
++            {
++                val += line[pos];
++                pos++;
++            }
++            return val;
++        };
++
++        auto findInt = [&](const std::string& key) -> int {
++            auto s = findStr(key);
++            if (s.empty()) return 0;
++            return std::stoi(s);
++        };
++
++        auto findBoolOrNull = [&](const std::string& key) -> bool {
++            auto s = findStr(key);
++            return !s.empty() && s != "null";
++        };
++
++        std::string caseId = findStr("case_id");
++        std::string modeStr = findStr("mode");
++        std::string baseRegName = findStr("base_reg");
++        std::string indexRegName = findStr("index_reg");
++        int bitSizeVal = findInt("bit_size");
++        std::string instrName = findStr("instruction");
++        std::string segName = findStr("segment");
++        bool hasSeg = findBoolOrNull("segment");
++
++        if (!hasSeg)
++            segName.clear();
++
++        auto mode = parseMode(modeStr);
++        auto bs = parseBitSize(bitSizeVal);
++
++        auto baseReg = findGp(baseRegName, mode);
++        auto indexReg = findGp(indexRegName, mode);
++
++        // Determine destination register based on bit size and mode
++        zasm::x86::Gp dstReg;
++        {
++            using namespace zasm::x86;
++            if (mode == zasm::MachineMode::AMD64)
++            {
++                if (bitSizeVal == 64) dstReg = rax;
++                else if (bitSizeVal == 32) dstReg = eax;
++                else if (bitSizeVal == 16) dstReg = ax;
++                else dstReg = al;
++            }
++            else
++            {
++                if (bitSizeVal == 32) dstReg = eax;
++                else if (bitSizeVal == 16) dstReg = ax;
++                else dstReg = al;
++            }
++        }
++
++        // Build the two memory operands
++        auto mem2Arg = buildMem2Arg(bs, baseReg, indexReg, segName);
++        auto mem4Arg = buildMem4Arg(bs, baseReg, indexReg, segName);
++
++        // Assemble and serialize both
++        auto res2 = assembleAndSerialize(mode, instrName, dstReg, mem2Arg);
++        auto res4 = assembleAndSerialize(mode, instrName, dstReg, mem4Arg);
++
++        // Determine result
++        bool ok = false;
++        std::string status;
++        std::string errorMsg;
++        std::string bytes2Str;
++        std::string bytes4Str;
++
++        if (!res2.success)
++        {
++            status = "error";
++            errorMsg = "2-arg form: " + res2.errorMsg;
++            ok = false;
++            errorCases++;
++        }
++        else if (!res4.success)
++        {
++            status = "error";
++            errorMsg = "4-arg form: " + res4.errorMsg;
++            ok = false;
++            errorCases++;
++        }
++        else
++        {
++            bytes2Str = bytesToHex(res2.bytes.data(), res2.bytes.size());
++            bytes4Str = bytesToHex(res4.bytes.data(), res4.bytes.size());
++
++            if (res2.bytes == res4.bytes)
++            {
++                status = "pass";
++                ok = true;
++                passedCases++;
++            }
++            else
++            {
++                status = "fail";
++                errorMsg = "encoding mismatch: 2-arg=[" + bytes2Str + "] vs 4-arg=[" + bytes4Str + "]";
++                ok = false;
++                failedCases++;
++            }
++        }
++
++        // Build JSON result
++        std::string resultJson;
++        resultJson += "{\"case_id\":\"" + jsonEscape(caseId) + "\"";
++        resultJson += ",\"ok\":" + std::string(ok ? "true" : "false");
++        resultJson += ",\"exit_code\":0";
++        resultJson += ",\"status\":\"" + jsonEscape(status) + "\"";
++        resultJson += ",\"mode\":\"" + jsonEscape(modeStr) + "\"";
++        resultJson += ",\"base_reg\":\"" + jsonEscape(baseRegName) + "\"";
++        resultJson += ",\"index_reg\":\"" + jsonEscape(indexRegName) + "\"";
++        resultJson += ",\"bit_size\":" + std::to_string(bitSizeVal);
++        resultJson += ",\"instruction\":\"" + jsonEscape(instrName) + "\"";
++
++        if (!segName.empty())
++            resultJson += ",\"segment\":\"" + jsonEscape(segName) + "\"";
++
++        if (!bytes2Str.empty())
++            resultJson += ",\"serialized_outputs\":{\"bytes_2arg\":\"" + jsonEscape(bytes2Str) + "\",\"bytes_4arg\":\"" + jsonEscape(bytes4Str) + "\"}";
++
++        if (!errorMsg.empty())
++            resultJson += ",\"exception_msg\":\"" + jsonEscape(errorMsg) + "\"";
++
++        resultJson += "}\n";
++
++        resultsFile << resultJson;
++    }
++
++    resultsFile.close();
++
++    std::fprintf(stderr, "BRATA harness complete: %d total, %d passed, %d failed, %d errors\n",
++                totalCases, passedCases, failedCases, errorCases);
++
++    // Flush to ensure results are written
++    std::fflush(stderr);
++
++    return failedCases > 0 ? 1 : 0;
++}

@@ -1,0 +1,468 @@
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -28,7 +28,9 @@
+ add_subdirectory(eoftest)
+ add_subdirectory(t8n)
+ add_subdirectory(unittests)
++add_subdirectory(brata)
+ 
++set(targets evmone-bench evmone-bench-internal evmone-eofparse evmone-blockchaintest evmone-precompiles-bench evmone-state evmone-statetest evmone-eoftest evmone-t8n evmone-unittests evmone-brata-harness)
+ set(targets evmone-bench evmone-bench-internal evmone-eofparse evmone-blockchaintest evmone-precompiles-bench evmone-state evmone-statetest evmone-eoftest evmone-t8n evmone-unittests)
+ 
+ if(EVMONE_FUZZING)
+--- a/test/brata/CMakeLists.txt
++++ b/test/brata/CMakeLists.txt
+@@ -0,0 +1,9 @@
++# evmone: Fast Ethereum Virtual Machine implementation
++# Copyright 2024 The evmone Authors.
++# SPDX-License-Identifier: Apache-2.0
++
++add_executable(evmone-brata-harness
++    ${CMAKE_CURRENT_SOURCE_DIR}/../brata_replay_harness.cpp
++)
++target_link_libraries(evmone-brata-harness PRIVATE evmone nlohmann_json::nlohmann_json)
++target_include_directories(evmone-brata-harness PRIVATE ${evmone_private_include_dir})
+--- a/test/brata_corpus_gen.py
++++ b/test/brata_corpus_gen.py
+@@ -0,0 +1,196 @@
++#!/usr/bin/env python3
++"""Corpus generator for EXCHANGE instruction semantic differential testing.
++
++EXCHANGE encoding: immediate byte with high nibble = h, low nibble = l.
++The instruction computes:
++  n = h + 1
++  m = l + 1
++Then swaps stack[n] with stack[n+m] (0-indexed from top).
++
++Note: EXCHANGE has stack_height_required=0 and stack_height_change=0 in traits,
++so runtime stack underflow is NOT checked. Stack underflow is only checked
++during EOF validation.
++
++Uses ret_top() (mstore(0) + return(0, 32)) to return the top stack element.
++"""
++
++import json
++import os
++
++
++def push_instruction(val: int) -> str:
++    """Generate PUSH instruction bytecode to push a value."""
++    if val == 0:
++        return "5f"  # PUSH0
++    hex_val = format(val, "x")
++    if len(hex_val) % 2:
++        hex_val = "0" + hex_val
++    num_bytes = len(hex_val) // 2
++    if num_bytes > 32:
++        num_bytes = 32
++        hex_val = hex_val[-64:]
++    opcode = 0x5f + num_bytes
++    return format(opcode, "02x") + hex_val.zfill(num_bytes * 2)
++
++
++def ret_top_hex() -> str:
++    """Generate bytecode for ret_top(): mstore(0) + return(0, 32)."""
++    return "5f52" + "60206000f3"
++
++
++def eof_wrap(code_hex: str, max_stack_height: int) -> str:
++    """Wrap bytecode in an EOF container."""
++    code_bytes = bytes.fromhex(code_hex)
++    code_size = len(code_bytes)
++    assert code_size <= 0xFFFF
++
++    header = "ef0001"
++    types_size = 4
++    header += "01" + format(types_size, "04x")
++    header += "02" + format(1, "04x")
++    header += format(code_size, "04x")
++    header += "04" + format(0, "04x")
++    header += "00"
++    header += "00" + "80" + format(max_stack_height, "04x")
++    return header + code_hex
++
++
++def make_exchange_case(case_id: str, h: int, l: int, stack_values: list,
++                       description: str = "") -> dict:
++    imm_byte = (h << 4) | l
++    imm_hex = format(imm_byte, "02x")
++
++    n = h + 1
++    m = l + 1
++
++    pushes_hex = ""
++    for v in stack_values:
++        pushes_hex += push_instruction(v)
++
++    body_hex = pushes_hex + "e8" + imm_hex + ret_top_hex()
++    actual_depth = len(stack_values)
++    code_hex = eof_wrap(body_hex, actual_depth)
++
++    return {
++        "case_id": case_id,
++        "h": h,
++        "l": l,
++        "n": n,
++        "m": m,
++        "imm_byte": imm_hex,
++        "stack_values": stack_values,
++        "code_hex": code_hex,
++        "description": description or f"EXCHANGE h={h}, l={l} (n={n}, m={m}) swap stack[{n}] <-> stack[{n+m}]"
++    }
++
++
++def generate_corpus() -> list:
++    cases = []
++
++    # Family 1: All (h,l) combinations with minimal stack depth
++    for h in range(16):
++        for l in range(16):
++            n = h + 1
++            m = l + 1
++            depth = n + m + 1
++            stack_vals = list(range(1, depth + 1))
++            cases.append(make_exchange_case(
++                f"exchange_h{h}_l{l}", h, l, stack_vals,
++                description=f"EXCHANGE h={h}, l={l} (n={n}, m={m}) with minimal stack depth {depth}"
++            ))
++
++    # Family 2: Boundary edge cases
++    cases.append(make_exchange_case(
++        "edge_minimal", 0, 0, [10, 20, 30],
++        description="EXCHANGE h=0, l=0 (n=1, m=1): swap stack[1] with stack[2]"
++    ))
++
++    depth = 1 + 16 + 1
++    stack_vals = list(range(1, depth + 1))
++    cases.append(make_exchange_case(
++        "edge_n1_m16", 0, 15, stack_vals,
++        description="EXCHANGE h=0, l=15 (n=1, m=16): swap stack[1] with stack[17]"
++    ))
++
++    depth = 16 + 1 + 1
++    stack_vals = list(range(1, depth + 1))
++    cases.append(make_exchange_case(
++        "edge_n16_m1", 15, 0, stack_vals,
++        description="EXCHANGE h=15, l=0 (n=16, m=1): swap stack[16] with stack[17]"
++    ))
++
++    depth = 16 + 16 + 1
++    stack_vals = list(range(1, depth + 1))
++    cases.append(make_exchange_case(
++        "edge_n16_m16", 15, 15, stack_vals,
++        description="EXCHANGE h=15, l=15 (n=16, m=16): swap stack[16] with stack[32]"
++    ))
++
++    # Family 3: Stack much larger than required
++    stack_vals = list(range(1, 31))
++    cases.append(make_exchange_case(
++        "deep_stack_h5_l3", 5, 3, stack_vals,
++        description="EXCHANGE h=5, l=3 (n=6, m=4) with 30 stack items"
++    ))
++
++    stack_vals = list(range(1, 51))
++    cases.append(make_exchange_case(
++        "deep_stack_h0_l7", 0, 7, stack_vals,
++        description="EXCHANGE h=0, l=7 (n=1, m=8) with 50 stack items"
++    ))
++
++    # Family 4: Duplicate values
++    cases.append(make_exchange_case(
++        "duplicate_values", 2, 3, [42, 42, 42, 42, 42, 42, 42, 42],
++        description="EXCHANGE h=2, l=3 with all duplicate values"
++    ))
++
++    cases.append(make_exchange_case(
++        "some_duplicates", 1, 2, [1, 2, 2, 3, 4, 5],
++        description="EXCHANGE h=1, l=2 with some duplicate values"
++    ))
++
++    # Family 5: Large 256-bit values
++    large_val = (1 << 255) + 1
++    cases.append(make_exchange_case(
++        "large_values", 0, 2, [1, large_val, 3, 4],
++        description="EXCHANGE h=0, l=2 with large 256-bit value"
++    ))
++
++    max_val = (1 << 256) - 1
++    cases.append(make_exchange_case(
++        "max_values", 1, 1, [1, max_val, 3],
++        description="EXCHANGE h=1, l=1 with max uint256 value"
++    ))
++
++    # Family 6: Underflow cases with minimal items (need at least 1 for PUSH0)
++    cases.append(make_exchange_case(
++        "underflow_1item", 0, 0, [1],
++        description="EXCHANGE h=0, l=0 with only 1 item (needs 3 per EOF)"
++    ))
++
++    cases.append(make_exchange_case(
++        "underflow_2items", 0, 0, [1, 2],
++        description="EXCHANGE h=0, l=0 with only 2 items (needs 3 per EOF)"
++    ))
++
++    # Family 7: Gas metering
++    cases.append(make_exchange_case(
++        "gas_basic", 0, 1, [10, 20, 30],
++        description="EXCHANGE h=0, l=1 - gas cost check"
++    ))
++
++    return cases
++
++
++def main():
++    cases = generate_corpus()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} test cases to brata_corpus/corpus.jsonl")
++
++
++if __name__ == "__main__":
++    main()
+--- a/test/brata_replay_harness.cpp
++++ b/test/brata_replay_harness.cpp
+@@ -0,0 +1,242 @@
++// evmone: Fast Ethereum Virtual Machine implementation
++// Copyright 2024 The evmone Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <evmc/evmc.hpp>
++#include <evmc/evmc.h>
++#include <evmc/mocked_host.hpp>
++#include <evmone/evmone.h>
++#include <evmone/eof.hpp>
++#include <nlohmann/json.hpp>
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <vector>
++#include <cstdint>
++
++using namespace evmone;
++
++namespace
++{
++
++std::string bytes_to_hex(const uint8_t* data, size_t size)
++{
++    static const char hex_chars[] = "0123456789abcdef";
++    std::string out(size * 2, '\0');
++    for (size_t i = 0; i < size; ++i)
++    {
++        out[i * 2] = hex_chars[data[i] >> 4];
++        out[i * 2 + 1] = hex_chars[data[i] & 0x0f];
++    }
++    return out;
++}
++
++std::vector<uint8_t> hex_to_bytes(const std::string& hex)
++{
++    std::vector<uint8_t> bytes;
++    bytes.reserve(hex.size() / 2);
++    for (size_t i = 0; i < hex.size(); i += 2)
++    {
++        auto byte = static_cast<uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16));
++        bytes.push_back(byte);
++    }
++    return bytes;
++}
++
++struct CaseResult
++{
++    std::string case_id;
++    bool ok = false;
++    int exit_code = 0;
++    std::string status = "error";
++    std::string exception_type;
++    std::string exception_msg;
++    std::string serialized_output;
++    int64_t gas_used = 0;
++    int64_t gas_left = 0;
++    int h = 0;
++    int l = 0;
++    int n = 0;
++    int m = 0;
++    std::string description;
++
++    nlohmann::json to_json() const
++    {
++        nlohmann::json j;
++        j["case_id"] = case_id;
++        j["ok"] = ok;
++        j["exit_code"] = exit_code;
++        j["status"] = status;
++        if (!exception_type.empty())
++            j["exception_type"] = exception_type;
++        if (!exception_msg.empty())
++            j["exception_msg"] = exception_msg;
++        if (!serialized_output.empty())
++            j["serialized_output"] = serialized_output;
++        j["gas_used"] = gas_used;
++        j["gas_left"] = gas_left;
++        j["h"] = h;
++        j["l"] = l;
++        j["n"] = n;
++        j["m"] = m;
++        if (!description.empty())
++            j["description"] = description;
++        return j;
++    }
++};
++
++CaseResult execute_case(
++    evmc::VM& vm, const nlohmann::json& case_json, evmc_revision rev)
++{
++    CaseResult result;
++    try
++    {
++        result.case_id = case_json["case_id"].get<std::string>();
++        result.h = case_json.value("h", 0);
++        result.l = case_json.value("l", 0);
++        result.n = case_json.value("n", 0);
++        result.m = case_json.value("m", 0);
++        result.description = case_json.value("description", "");
++
++        auto code_hex = case_json["code_hex"].get<std::string>();
++        auto code_vec = hex_to_bytes(code_hex);
++        bytes_view code(code_vec.data(), code_vec.size());
++
++        evmc_message msg{};
++        msg.gas = 1000000;
++
++        evmc::MockedHost host;
++        if (rev >= EVMC_BERLIN)
++        {
++            host.access_account(msg.sender);
++            host.access_account(msg.recipient);
++        }
++
++        auto res = vm.execute(host, rev, msg, code.data(), code.size());
++
++        result.gas_used = msg.gas - res.gas_left;
++        result.gas_left = res.gas_left;
++
++        if (res.status_code == EVMC_UNDEFINED_INSTRUCTION)
++        {
++            result.status = "fail";
++            result.exception_type = "EVMC_UNDEFINED_INSTRUCTION";
++            result.exception_msg = "EXCHANGE is undefined instruction";
++            result.exit_code = 1;
++            return result;
++        }
++
++        if (res.status_code == EVMC_CONTRACT_VALIDATION_FAILURE)
++        {
++            result.status = "fail";
++            result.exception_type = "EVMC_CONTRACT_VALIDATION_FAILURE";
++            result.exception_msg = "Contract validation failure";
++            result.exit_code = 1;
++            return result;
++        }
++
++        if (res.status_code == EVMC_SUCCESS)
++        {
++            if (res.output_size > 0)
++            {
++                result.serialized_output = bytes_to_hex(res.output_data, res.output_size);
++            }
++            result.status = "pass";
++            result.ok = true;
++            result.exit_code = 0;
++            return result;
++        }
++        else
++        {
++            result.status = "fail";
++            result.exception_type = std::to_string(static_cast<int>(res.status_code));
++            result.exception_msg = "Execution failed with status " +
++                std::to_string(static_cast<int>(res.status_code));
++            result.exit_code = 1;
++            return result;
++        }
++    }
++    catch (const std::exception& ex)
++    {
++        result.status = "error";
++        result.exception_type = "exception";
++        result.exception_msg = ex.what();
++        result.exit_code = -1;
++        return result;
++    }
++    return result;
++}
++
++}  // namespace
++
++int main()
++{
++    try
++    {
++        evmc::VM vm{evmc_create_evmone()};
++        const auto rev = EVMC_PRAGUE;
++
++        std::ifstream corpus_file("brata_corpus/corpus.jsonl");
++        if (!corpus_file.is_open())
++        {
++            std::cerr << "ERROR: Cannot open brata_corpus/corpus.jsonl" << std::endl;
++            return 1;
++        }
++
++        std::vector<CaseResult> results;
++        std::string line;
++        while (std::getline(corpus_file, line))
++        {
++            if (line.empty())
++                continue;
++
++            try
++            {
++                auto case_json = nlohmann::json::parse(line);
++                auto result = execute_case(vm, case_json, rev);
++                results.push_back(std::move(result));
++            }
++            catch (const std::exception& ex)
++            {
++                CaseResult err_result;
++                err_result.case_id = "parse_error";
++                err_result.status = "error";
++                err_result.exception_type = "parse_error";
++                err_result.exception_msg = ex.what();
++                err_result.exit_code = -1;
++                results.push_back(std::move(err_result));
++            }
++        }
++
++        std::ofstream results_file("brata_results/case_results.jsonl");
++        if (!results_file.is_open())
++        {
++            std::cerr << "ERROR: Cannot open brata_results/case_results.jsonl" << std::endl;
++            return 1;
++        }
++
++        for (const auto& r : results)
++        {
++            results_file << r.to_json().dump() << "\n";
++        }
++
++        std::cout << "Processed " << results.size() << " cases." << std::endl;
++
++        int pass_count = 0, fail_count = 0, error_count = 0;
++        for (const auto& r : results)
++        {
++            if (r.status == "pass") ++pass_count;
++            else if (r.status == "fail") ++fail_count;
++            else ++error_count;
++        }
++        std::cout << "Pass: " << pass_count << ", Fail: " << fail_count
++                  << ", Error: " << error_count << std::endl;
++
++        return (error_count == 0 && fail_count == 0) ? 0 : 1;
++    }
++    catch (const std::exception& ex)
++    {
++        std::cerr << "FATAL: " << ex.what() << std::endl;
++        return 1;
++    }
++}

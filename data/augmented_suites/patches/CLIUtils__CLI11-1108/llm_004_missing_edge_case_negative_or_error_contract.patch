@@ -1,0 +1,433 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,179 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA positional parsing boundary test.
++
++Targets the mutant that changes get_items_expected_min() -> get_items_expected_max()
++in the positional parsing loop (App_inl.hpp line ~1734).
++
++The observable difference:
++  - Golden (max): positional option consumes args until count reaches expected_max
++  - Mutant (min): positional option stops consuming at expected_min, leaving extras
++
++We test multiple expected ranges and argument counts to expose the boundary.
++"""
++import json
++import os
++
++def generate_cases():
++    cases = []
++
++    # === Core boundary cases: expected(2,4) ===
++    # These directly target the mutant
++    for expected_min, expected_max in [(2, 4), (1, 3), (1, 5), (3, 5), (0, 2)]:
++        # Exactly at min
++        cases.append({
++            "case_id": f"pos_{expected_min}_{expected_max}_at_min",
++            "expected_min": expected_min,
++            "expected_max": expected_max,
++            "args": [f"val{i}" for i in range(expected_min)],
++            "allow_extra_args": False
++        })
++        # Between min and max
++        if expected_max > expected_min + 1:
++            mid = (expected_min + expected_max) // 2
++            cases.append({
++                "case_id": f"pos_{expected_min}_{expected_max}_mid",
++                "expected_min": expected_min,
++                "expected_max": expected_max,
++                "args": [f"val{i}" for i in range(mid)],
++                "allow_extra_args": False
++            })
++        # Exactly at max - THIS IS THE KEY CASE for the mutant
++        cases.append({
++            "case_id": f"pos_{expected_min}_{expected_max}_at_max",
++            "expected_min": expected_min,
++            "expected_max": expected_max,
++            "args": [f"val{i}" for i in range(expected_max)],
++            "allow_extra_args": False
++        })
++        # One below min
++        if expected_min > 0:
++            cases.append({
++                "case_id": f"pos_{expected_min}_{expected_max}_below_min",
++                "expected_min": expected_min,
++                "expected_max": expected_max,
++                "args": [f"val{i}" for i in range(expected_min - 1)],
++                "allow_extra_args": False
++            })
++        # One above max
++        cases.append({
++            "case_id": f"pos_{expected_min}_{expected_max}_above_max",
++            "expected_min": expected_min,
++            "expected_max": expected_max,
++            "args": [f"val{i}" for i in range(expected_max + 1)],
++            "allow_extra_args": False
++        })
++
++    # === With allow_extra_args (should always succeed) ===
++    for expected_min, expected_max in [(2, 4), (1, 3)]:
++        cases.append({
++            "case_id": f"allow_extra_{expected_min}_{expected_max}_at_max",
++            "expected_min": expected_min,
++            "expected_max": expected_max,
++            "args": [f"val{i}" for i in range(expected_max)],
++            "allow_extra_args": True
++        })
++        cases.append({
++            "case_id": f"allow_extra_{expected_min}_{expected_max}_above_max",
++            "expected_min": expected_min,
++            "expected_max": expected_max,
++            "args": [f"val{i}" for i in range(expected_max + 2)],
++            "allow_extra_args": True
++        })
++
++    # === Edge: expected(0,0) - no args expected ===
++    cases.append({
++        "case_id": "pos_0_0_no_args",
++        "expected_min": 0,
++        "expected_max": 0,
++        "args": [],
++        "allow_extra_args": False
++    })
++    cases.append({
++        "case_id": "pos_0_0_with_arg",
++        "expected_min": 0,
++        "expected_max": 0,
++        "args": ["unexpected"],
++        "allow_extra_args": False
++    })
++
++    # === Edge: expected(1,1) - single arg ===
++    cases.append({
++        "case_id": "pos_1_1_one_arg",
++        "expected_min": 1,
++        "expected_max": 1,
++        "args": ["only"],
++        "allow_extra_args": False
++    })
++    cases.append({
++        "case_id": "pos_1_1_two_args",
++        "expected_min": 1,
++        "expected_max": 1,
++        "args": ["first", "second"],
++        "allow_extra_args": False
++    })
++
++    # === Edge: expected(0, N) - optional positional ===
++    cases.append({
++        "case_id": "pos_0_3_no_args",
++        "expected_min": 0,
++        "expected_max": 3,
++        "args": [],
++        "allow_extra_args": False
++    })
++    cases.append({
++        "case_id": "pos_0_3_one_arg",
++        "expected_min": 0,
++        "expected_max": 3,
++        "args": ["one"],
++        "allow_extra_args": False
++    })
++    cases.append({
++        "case_id": "pos_0_3_three_args",
++        "expected_min": 0,
++        "expected_max": 3,
++        "args": ["one", "two", "three"],
++        "allow_extra_args": False
++    })
++    cases.append({
++        "case_id": "pos_0_3_four_args",
++        "expected_min": 0,
++        "expected_max": 3,
++        "args": ["one", "two", "three", "four"],
++        "allow_extra_args": False
++    })
++
++    # === Large ranges ===
++    cases.append({
++        "case_id": "pos_1_10_at_5",
++        "expected_min": 1,
++        "expected_max": 10,
++        "args": [f"v{i}" for i in range(5)],
++        "allow_extra_args": False
++    })
++    cases.append({
++        "case_id": "pos_1_10_at_10",
++        "expected_min": 1,
++        "expected_max": 10,
++        "args": [f"v{i}" for i in range(10)],
++        "allow_extra_args": False
++    })
++    cases.append({
++        "case_id": "pos_1_10_at_11",
++        "expected_min": 1,
++        "expected_max": 10,
++        "args": [f"v{i}" for i in range(11)],
++        "allow_extra_args": False
++    })
++
++    return cases
++
++def main():
++    cases = generate_cases()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for c in cases:
++            f.write(json.dumps(c) + "\n")
++    print(f"Generated {len(cases)} corpus cases")
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,248 @@
++// BRATA harness for Option::expected(min, max) positional parsing boundary
++// Reads corpus.jsonl, parses CLI arguments, writes case_results.jsonl
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstring>
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if(static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    int num_args_consumed;
++    int remaining_size;
++    std::string consumed_args;
++};
++
++std::string result_to_json(const CaseResult &r) {
++    std::ostringstream os;
++    os << "{"
++       << "\"case_id\":\"" << json_escape(r.case_id) << "\","
++       << "\"ok\":" << (r.ok ? "true" : "false") << ","
++       << "\"exit_code\":" << r.exit_code << ","
++       << "\"status\":\"" << json_escape(r.status) << "\","
++       << "\"exception_type\":\"" << json_escape(r.exception_type) << "\","
++       << "\"exception_msg\":\"" << json_escape(r.exception_msg) << "\","
++       << "\"num_args_consumed\":" << r.num_args_consumed << ","
++       << "\"remaining_size\":" << r.remaining_size << ","
++       << "\"consumed_args\":\"" << json_escape(r.consumed_args) << "\""
++       << "}";
++    return os.str();
++}
++
++int main(int argc, char *argv[]) {
++    // Determine corpus path
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    if(argc > 1) {
++        corpus_path = argv[1];
++    }
++
++    std::ifstream infile(corpus_path);
++    if(!infile.is_open()) {
++        std::cerr << "ERROR: Cannot open " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::ofstream outfile("brata_results/case_results.jsonl");
++    if(!outfile.is_open()) {
++        std::cerr << "ERROR: Cannot open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    while(std::getline(infile, line)) {
++        ++line_num;
++        if(line.empty() || line[0] == '#') {
++            continue;
++        }
++
++        // Parse JSON line manually (simple parser for our known format)
++        // Expected format: {"case_id":"...", "expected_min":N, "expected_max":N, "args":["a","b",...], "allow_extra_args":bool}
++        auto find_str = [&](const std::string &key) -> std::string {
++            auto pos = line.find("\"" + key + "\"");
++            if(pos == std::string::npos) return "";
++            pos = line.find(':', pos);
++            if(pos == std::string::npos) return "";
++            pos = line.find('"', pos);
++            if(pos == std::string::npos) return "";
++            auto start = pos + 1;
++            auto end = line.find('"', start);
++            if(end == std::string::npos) return "";
++            return line.substr(start, end - start);
++        };
++
++        auto find_int = [&](const std::string &key) -> int {
++            auto pos = line.find("\"" + key + "\"");
++            if(pos == std::string::npos) return 0;
++            pos = line.find(':', pos);
++            if(pos == std::string::npos) return 0;
++            pos = line.find_first_of("0123456789-", pos);
++            if(pos == std::string::npos) return 0;
++            char *endp = nullptr;
++            return static_cast<int>(strtol(line.c_str() + pos, &endp, 10));
++        };
++
++        auto find_bool = [&](const std::string &key) -> bool {
++            auto pos = line.find("\"" + key + "\"");
++            if(pos == std::string::npos) return false;
++            pos = line.find(':', pos);
++            if(pos == std::string::npos) return false;
++            auto sub = line.substr(pos);
++            return sub.find("true") != std::string::npos;
++        };
++
++        // Parse args array
++        auto find_args = [&]() -> std::vector<std::string> {
++            std::vector<std::string> result;
++            auto pos = line.find("\"args\"");
++            if(pos == std::string::npos) return result;
++            pos = line.find('[', pos);
++            if(pos == std::string::npos) return result;
++            ++pos;
++            while(pos < line.size()) {
++                while(pos < line.size() && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\n')) ++pos;
++                if(pos >= line.size() || line[pos] == ']') break;
++                if(line[pos] == ',') { ++pos; continue; }
++                if(line[pos] == '"') {
++                    auto start = pos + 1;
++                    auto end = start;
++                    while(end < line.size() && line[end] != '"') {
++                        if(line[end] == '\\') ++end;
++                        ++end;
++                    }
++                    result.push_back(line.substr(start, end - start));
++                    pos = end + 1;
++                } else {
++                    break;
++                }
++            }
++            return result;
++        };
++
++        std::string case_id = find_str("case_id");
++        if(case_id.empty()) {
++            case_id = "case_" + std::to_string(line_num);
++        }
++        int expected_min = find_int("expected_min");
++        int expected_max = find_int("expected_max");
++        bool allow_extra_args = find_bool("allow_extra_args");
++        auto args = find_args();
++
++        CaseResult cr;
++        cr.case_id = case_id;
++        cr.exit_code = 0;
++        cr.num_args_consumed = 0;
++        cr.remaining_size = 0;
++        cr.consumed_args = "";
++
++        CLI::App app("BRATA positional parsing test");
++        CLI::Option *opt = nullptr;
++        try {
++            opt = app.add_option("args")->required()->expected(expected_min, expected_max);
++            if(allow_extra_args) {
++                opt->allow_extra_args();
++            }
++
++            // Parse: we need to reverse args for CLI11's internal format
++            std::vector<std::string> parse_args = args;
++            std::reverse(parse_args.begin(), parse_args.end());
++            app.parse(std::move(parse_args));
++
++            cr.ok = true;
++            cr.status = "pass";
++            cr.exception_type = "";
++            cr.exception_msg = "";
++            cr.num_args_consumed = static_cast<int>(opt->count());
++            cr.remaining_size = static_cast<int>(app.remaining_size());
++            // Build consumed args string
++            const auto &res = opt->results();
++            for(size_t i = 0; i < res.size(); ++i) {
++                if(i > 0) cr.consumed_args += ",";
++                cr.consumed_args += res[i];
++            }
++        }
++        catch(const CLI::ArgumentMismatch &e) {
++            cr.ok = false;
++            cr.status = "fail";
++            cr.exception_type = "CLI::ArgumentMismatch";
++            cr.exception_msg = e.what();
++            cr.exit_code = e.get_exit_code();
++            cr.remaining_size = static_cast<int>(app.remaining_size());
++        }
++        catch(const CLI::ExtrasError &e) {
++            cr.ok = false;
++            cr.status = "fail";
++            cr.exception_type = "CLI::ExtrasError";
++            cr.exception_msg = e.what();
++            cr.exit_code = e.get_exit_code();
++            cr.remaining_size = static_cast<int>(app.remaining_size());
++        }
++        catch(const CLI::RequiredError &e) {
++            cr.ok = false;
++            cr.status = "fail";
++            cr.exception_type = "CLI::RequiredError";
++            cr.exception_msg = e.what();
++            cr.exit_code = e.get_exit_code();
++            cr.remaining_size = static_cast<int>(app.remaining_size());
++        }
++        catch(const CLI::Error &e) {
++            cr.ok = false;
++            cr.status = "fail";
++            cr.exception_type = e.get_name();
++            cr.exception_msg = e.what();
++            cr.exit_code = e.get_exit_code();
++            cr.remaining_size = static_cast<int>(app.remaining_size());
++        }
++        catch(const std::exception &e) {
++            cr.ok = false;
++            cr.status = "error";
++            cr.exception_type = "std::exception";
++            cr.exception_msg = e.what();
++            cr.exit_code = 1;
++        }
++        catch(...) {
++            cr.ok = false;
++            cr.status = "error";
++            cr.exception_type = "unknown";
++            cr.exception_msg = "unknown exception";
++            cr.exit_code = 1;
++        }
++
++        outfile << result_to_json(cr) << std::endl;
++    }
++
++    infile.close();
++    outfile.close();
++    return 0;
++}

@@ -1,0 +1,608 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,238 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for WKT EMPTY token whitespace testing.
++
++Generation mode: seed_mutation with boundary expansion.
++We generate WKT strings with EMPTY tokens in various whitespace configurations,
++targeting the tokenizer's delimiter search logic in StringTokenizer::peekNextToken().
++
++NOTE: MULTILINESTRING( EMPTY, ...) and MULTIPOLYGON( EMPTY, ...) are excluded
++because the WKTReader treats leading EMPTY as meaning the entire collection is empty.
++POINT( EMPTY ), LINESTRING( EMPTY ), POLYGON( EMPTY ) are also excluded because
++the closing paren is not consumed after EMPTY in getCoordinates().
++"""
++
++import json
++import os
++
++CORPUS_FILE = os.environ.get("BRATA_CORPUS", "/home/geos/brata_corpus/corpus.jsonl")
++
++
++def generate_cases():
++    cases = []
++
++    # === Boundary Family 1: Whitespace before EMPTY (the core issue) ===
++    cases.append({
++        "case_id": "multipoint_space_before_EMPTY_first",
++        "wkt": "MULTIPOINT( EMPTY, (10 10), (20 20))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "Single space before EMPTY as first element"
++    })
++
++    cases.append({
++        "case_id": "multipoint_multi_space_before_EMPTY_first",
++        "wkt": "MULTIPOINT(  EMPTY, (10 10), (20 20))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "Multiple spaces before EMPTY as first element"
++    })
++
++    cases.append({
++        "case_id": "multipoint_tab_before_EMPTY_first",
++        "wkt": "MULTIPOINT(\tEMPTY, (10 10), (20 20))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "Tab before EMPTY as first element"
++    })
++
++    cases.append({
++        "case_id": "multipoint_no_space_before_EMPTY_first",
++        "wkt": "MULTIPOINT(EMPTY, (10 10), (20 20))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "No space before EMPTY as first element"
++    })
++
++    # === Boundary Family 2: EMPTY in middle/last position ===
++    cases.append({
++        "case_id": "multipoint_space_before_EMPTY_middle",
++        "wkt": "MULTIPOINT((10 10),  EMPTY, (20 20))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [1],
++        "description": "Multiple spaces before EMPTY in middle position"
++    })
++
++    cases.append({
++        "case_id": "multipoint_space_before_EMPTY_last",
++        "wkt": "MULTIPOINT((10 10), (20 20),  EMPTY)",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [2],
++        "description": "Multiple spaces before EMPTY as last element"
++    })
++
++    # === Boundary Family 3: EMPTY with trailing whitespace ===
++    cases.append({
++        "case_id": "multipoint_EMPTY_trailing_space",
++        "wkt": "MULTIPOINT(EMPTY , (10 10), (20 20))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "EMPTY with trailing space before comma"
++    })
++
++    # === Boundary Family 4: All EMPTY elements ===
++    cases.append({
++        "case_id": "multipoint_all_EMPTY_with_spaces",
++        "wkt": "MULTIPOINT( EMPTY,  EMPTY,  EMPTY)",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0, 1, 2],
++        "description": "All EMPTY elements with spaces before each"
++    })
++
++    # === Boundary Family 5: Single EMPTY element ===
++    cases.append({
++        "case_id": "multipoint_single_EMPTY_with_space",
++        "wkt": "MULTIPOINT( EMPTY)",
++        "expected_num_geoms": 1,
++        "expected_empty_indices": [0],
++        "description": "Single EMPTY element with space before"
++    })
++
++    cases.append({
++        "case_id": "multipoint_single_EMPTY_no_space",
++        "wkt": "MULTIPOINT(EMPTY)",
++        "expected_num_geoms": 1,
++        "expected_empty_indices": [0],
++        "description": "Single EMPTY element without space"
++    })
++
++    # === Boundary Family 6: Mixed whitespace ===
++    cases.append({
++        "case_id": "multipoint_mixed_whitespace",
++        "wkt": "MULTIPOINT(\t EMPTY, (10 10), (20 20))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "Mixed tab and space before EMPTY"
++    })
++
++    # === Boundary Family 7: Newline before EMPTY ===
++    cases.append({
++        "case_id": "multipoint_newline_before_EMPTY",
++        "wkt": "MULTIPOINT(\nEMPTY, (10 10), (20 20))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "Newline before EMPTY"
++    })
++
++    # === Boundary Family 8: Whitespace before and after EMPTY ===
++    cases.append({
++        "case_id": "multipoint_space_after_open_before_EMPTY",
++        "wkt": "MULTIPOINT(  EMPTY  , (10 10), (20 20))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "Multiple spaces before and after EMPTY"
++    })
++
++    # === Boundary Family 9: Z coordinates ===
++    cases.append({
++        "case_id": "multipoint_EMPTY_with_Z",
++        "wkt": "MULTIPOINT Z( EMPTY, (10 10 5), (20 20 10))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "EMPTY with space in Z-variant WKT"
++    })
++
++    # === Boundary Family 10: M coordinates ===
++    cases.append({
++        "case_id": "multipoint_EMPTY_with_M",
++        "wkt": "MULTIPOINT M( EMPTY, (10 10 1), (20 20 2))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "EMPTY with space in M-variant WKT"
++    })
++
++    # === Boundary Family 11: ZM coordinates ===
++    cases.append({
++        "case_id": "multipoint_EMPTY_with_ZM",
++        "wkt": "MULTIPOINT ZM( EMPTY, (10 10 5 1), (20 20 10 2))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "EMPTY with space in ZM-variant WKT"
++    })
++
++    # === Boundary Family 12: Nested EMPTY ===
++    cases.append({
++        "case_id": "geomcollection_nested_EMPTY",
++        "wkt": "GEOMETRYCOLLECTION(MULTIPOINT( EMPTY, (1 1)), POINT(2 2))",
++        "expected_num_geoms": 2,
++        "expected_empty_indices": [],
++        "description": "Nested EMPTY in sub-geometry with space"
++    })
++
++    # === Boundary Family 13: Decimal coordinates ===
++    cases.append({
++        "case_id": "multipoint_EMPTY_decimal_coords",
++        "wkt": "MULTIPOINT( EMPTY, (10.5 20.5), (30.25 40.75))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "EMPTY with space and decimal coordinates"
++    })
++
++    # === Boundary Family 14: Negative coordinates ===
++    cases.append({
++        "case_id": "multipoint_EMPTY_negative_coords",
++        "wkt": "MULTIPOINT( EMPTY, (-10 -20), (-30 -40))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "EMPTY with space and negative coordinates"
++    })
++
++    # === Boundary Family 15: Many elements ===
++    cases.append({
++        "case_id": "multipoint_EMPTY_many_elements",
++        "wkt": "MULTIPOINT( EMPTY, (1 1), (2 2), (3 3), (4 4), (5 5), (6 6), (7 7), (8 8), (9 9), (10 10))",
++        "expected_num_geoms": 11,
++        "expected_empty_indices": [0],
++        "description": "EMPTY with space followed by many coordinate elements"
++    })
++
++    # === Boundary Family 16: Carriage return ===
++    cases.append({
++        "case_id": "multipoint_cr_before_EMPTY",
++        "wkt": "MULTIPOINT(\rEMPTY, (10 10), (20 20))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "Carriage return before EMPTY"
++    })
++
++    # === Boundary Family 17: CRLF ===
++    cases.append({
++        "case_id": "multipoint_crlf_before_EMPTY",
++        "wkt": "MULTIPOINT(\r\nEMPTY, (10 10), (20 20))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "CRLF before EMPTY"
++    })
++
++    # === Boundary Family 18: Leading whitespace ===
++    cases.append({
++        "case_id": "leading_space_multipoint_EMPTY",
++        "wkt": " MULTIPOINT( EMPTY, (10 10), (20 20))",
++        "expected_num_geoms": 3,
++        "expected_empty_indices": [0],
++        "description": "Leading whitespace before geometry with EMPTY"
++    })
++
++    return cases
++
++
++def main():
++    cases = generate_cases()
++    os.makedirs(os.path.dirname(CORPUS_FILE), exist_ok=True)
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} corpus cases to {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_replay_harness.c
++++ b/tests/brata_replay_harness.c
+@@ -0,0 +1,364 @@
++/**
++ * brata_replay_harness.c
++ *
++ * Reads corpus.jsonl, parses each WKT string using the GEOS C API,
++ * and writes case_results.jsonl with semantic observations.
++ *
++ * Uses only public C API functions (GEOSWKTReader_read, GEOSGetNumGeometries,
++ * GEOSGetGeometryN, GEOSisEmpty, GEOSGeom_destroy, etc.)
++ */
++
++#include <geos_c.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++#include <sys/stat.h>
++
++/* JSON string escape helper for output */
++static void json_escape(FILE *fp, const char *s) {
++    fputc('"', fp);
++    for (; *s; s++) {
++        unsigned char c = (unsigned char)*s;
++        switch (c) {
++            case '"':  fputs("\\\"", fp); break;
++            case '\\': fputs("\\\\", fp); break;
++            case '\n': fputs("\\n", fp); break;
++            case '\r': fputs("\\r", fp); break;
++            case '\t': fputs("\\t", fp); break;
++            default:
++                if (c < 0x20) {
++                    fprintf(fp, "\\u%04x", c);
++                } else {
++                    fputc(c, fp);
++                }
++                break;
++        }
++    }
++    fputc('"', fp);
++}
++
++/* Write a JSON boolean */
++static void json_bool(FILE *fp, int val) {
++    fputs(val ? "true" : "false", fp);
++}
++
++/* Unescape a JSON string in-place.
++   Handles \", \\, \/, \n, \r, \t, \b, \f, \uXXXX */
++static void json_unescape(char *s) {
++    char *src = s;
++    char *dst = s;
++    while (*src) {
++        if (*src == '\\') {
++            src++;
++            switch (*src) {
++                case '"':  *dst++ = '"'; break;
++                case '\\': *dst++ = '\\'; break;
++                case '/':  *dst++ = '/'; break;
++                case 'n':  *dst++ = '\n'; break;
++                case 'r':  *dst++ = '\r'; break;
++                case 't':  *dst++ = '\t'; break;
++                case 'b':  *dst++ = '\b'; break;
++                case 'f':  *dst++ = '\f'; break;
++                case 'u': {
++                    /* Simple \uXXXX - only handles ASCII range */
++                    src++;
++                    unsigned int val = 0;
++                    for (int i = 0; i < 4 && *src; i++) {
++                        val <<= 4;
++                        if (*src >= '0' && *src <= '9') val |= (*src - '0');
++                        else if (*src >= 'a' && *src <= 'f') val |= (*src - 'a' + 10);
++                        else if (*src >= 'A' && *src <= 'F') val |= (*src - 'A' + 10);
++                        src++;
++                    }
++                    if (val < 128) {
++                        *dst++ = (char)val;
++                    } else {
++                        /* Multi-byte UTF-8 not supported, skip */
++                        *dst++ = '?';
++                    }
++                    break;
++                }
++                default:
++                    /* Unknown escape, keep as-is */
++                    *dst++ = '\\';
++                    if (*src) *dst++ = *src++;
++                    break;
++            }
++            if (*src) src++;
++        } else {
++            *dst++ = *src++;
++        }
++    }
++    *dst = '\0';
++}
++
++/* Maximum line length for reading corpus */
++#define MAX_LINE 4096
++
++/* Maximum number of sub-geometries */
++#define MAX_GEOMS 256
++
++int main(int argc, char *argv[]) {
++    const char *corpus_path;
++    const char *results_path;
++
++    if (argc >= 3) {
++        corpus_path = argv[1];
++        results_path = argv[2];
++    } else {
++        corpus_path = getenv("BRATA_CORPUS");
++        if (!corpus_path) corpus_path = "/home/geos/brata_corpus/corpus.jsonl";
++        results_path = getenv("BRATA_RESULTS");
++        if (!results_path) results_path = "/home/geos/brata_results/case_results.jsonl";
++    }
++
++    /* Initialize GEOS */
++    initGEOS(NULL, NULL);
++
++    /* Create WKT reader */
++    GEOSWKTReader *reader = GEOSWKTReader_create();
++    if (!reader) {
++        printf("ERROR: Failed to create WKT reader\n");
++        return 1;
++    }
++
++    /* Open corpus file */
++    FILE *corpus_fp = fopen(corpus_path, "r");
++    if (!corpus_fp) {
++        printf("ERROR: Cannot open corpus file: %s\n", corpus_path);
++        GEOSWKTReader_destroy(reader);
++        return 1;
++    }
++
++    /* Create results directory */
++    char results_dir[1024];
++    snprintf(results_dir, sizeof(results_dir), "%s", results_path);
++    char *last_slash = strrchr(results_dir, '/');
++    if (last_slash) {
++        *last_slash = '\0';
++        mkdir(results_dir, 0755);
++        *last_slash = '/';
++    }
++
++    FILE *results_fp = fopen(results_path, "w");
++    if (!results_fp) {
++        printf("ERROR: Cannot open results file: %s\n", results_path);
++        fclose(corpus_fp);
++        GEOSWKTReader_destroy(reader);
++        return 1;
++    }
++
++    char line[MAX_LINE];
++    int total_cases = 0;
++    int passed_cases = 0;
++    int failed_cases = 0;
++    int error_cases = 0;
++
++    while (fgets(line, sizeof(line), corpus_fp)) {
++        /* Trim trailing newline */
++        size_t len = strlen(line);
++        while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) {
++            line[--len] = '\0';
++        }
++
++        if (len == 0) continue;
++
++        /* Simple JSON parsing: extract case_id and wkt fields */
++        char case_id[256] = "";
++        char wkt[2048] = "";
++        int expected_num_geoms = 0;
++        int expected_empty_indices[MAX_GEOMS];
++        int num_expected_empty = 0;
++
++        const char *p = line;
++
++        /* Find case_id */
++        const char *cid_key = strstr(p, "\"case_id\"");
++        if (cid_key) {
++            const char *val_start = strchr(cid_key, ':');
++            if (val_start) {
++                val_start++;
++                while (*val_start && (*val_start == ' ' || *val_start == '\t')) val_start++;
++                if (*val_start == '"') {
++                    val_start++;
++                    const char *val_end = strchr(val_start, '"');
++                    if (val_end) {
++                        size_t cid_len = val_end - val_start;
++                        if (cid_len >= sizeof(case_id)) cid_len = sizeof(case_id) - 1;
++                        memcpy(case_id, val_start, cid_len);
++                        case_id[cid_len] = '\0';
++                        json_unescape(case_id);
++                    }
++                }
++            }
++        }
++
++        /* Find wkt */
++        const char *wkt_key = strstr(p, "\"wkt\"");
++        if (wkt_key) {
++            const char *val_start = strchr(wkt_key, ':');
++            if (val_start) {
++                val_start++;
++                while (*val_start && (*val_start == ' ' || *val_start == '\t')) val_start++;
++                if (*val_start == '"') {
++                    val_start++;
++                    const char *val_end = strchr(val_start, '"');
++                    if (val_end) {
++                        size_t wkt_len = val_end - val_start;
++                        if (wkt_len >= sizeof(wkt)) wkt_len = sizeof(wkt) - 1;
++                        memcpy(wkt, val_start, wkt_len);
++                        wkt[wkt_len] = '\0';
++                        json_unescape(wkt);
++                    }
++                }
++            }
++        }
++
++        /* Find expected_num_geoms */
++        const char *eng_key = strstr(p, "\"expected_num_geoms\"");
++        if (eng_key) {
++            const char *val_start = strchr(eng_key, ':');
++            if (val_start) {
++                val_start++;
++                while (*val_start && (*val_start == ' ' || *val_start == '\t')) val_start++;
++                expected_num_geoms = atoi(val_start);
++            }
++        }
++
++        /* Find expected_empty_indices */
++        const char *eei_key = strstr(p, "\"expected_empty_indices\"");
++        if (eei_key) {
++            const char *arr_start = strchr(eei_key, '[');
++            if (arr_start) {
++                arr_start++;
++                const char *arr_end = strchr(arr_start, ']');
++                if (arr_end) {
++                    const char *cp = arr_start;
++                    while (cp < arr_end) {
++                        while (cp < arr_end && (*cp == ' ' || *cp == ',')) cp++;
++                        if (cp < arr_end && (*cp >= '0' && *cp <= '9')) {
++                            expected_empty_indices[num_expected_empty++] = atoi(cp);
++                            while (cp < arr_end && *cp >= '0' && *cp <= '9') cp++;
++                        } else {
++                            break;
++                        }
++                    }
++                }
++            }
++        }
++
++        total_cases++;
++
++        /* Parse WKT */
++        GEOSGeometry *geom = GEOSWKTReader_read(reader, wkt);
++
++        if (!geom) {
++            failed_cases++;
++            printf("DEBUG_FAIL: case=%s reason=parse_error wkt=[%s]\n", case_id, wkt);
++            fprintf(results_fp, "{");
++            fprintf(results_fp, "\"case_id\":");
++            json_escape(results_fp, case_id);
++            fprintf(results_fp, ",\"ok\":false,\"exit_code\":1,\"status\":\"error\"");
++            fprintf(results_fp, ",\"exception_type\":\"ParseException\"");
++            fprintf(results_fp, ",\"exception_msg\":");
++            json_escape(results_fp, "Failed to parse WKT");
++            fprintf(results_fp, "}\n");
++            continue;
++        }
++
++        /* Get number of geometries */
++        int num_geoms = GEOSGetNumGeometries(geom);
++
++        /* Check emptiness of each sub-geometry */
++        int empty_indices[MAX_GEOMS];
++        int num_empty = 0;
++        int geom_ok = 1;
++
++        for (int i = 0; i < num_geoms && i < MAX_GEOMS; i++) {
++            const GEOSGeometry *sub = GEOSGetGeometryN(geom, i);
++            if (sub) {
++                char is_empty = GEOSisEmpty(sub);
++                if (is_empty == 2) {
++                    geom_ok = 0;
++                    break;
++                }
++                if (is_empty) {
++                    empty_indices[num_empty++] = i;
++                }
++            }
++        }
++
++        /* Check if num_geoms matches expected */
++        int num_geoms_ok = (num_geoms == expected_num_geoms);
++
++        /* Check if empty indices match expected */
++        int empty_match = 1;
++        if (num_empty != num_expected_empty) {
++            empty_match = 0;
++        } else {
++            for (int i = 0; i < num_empty; i++) {
++                if (empty_indices[i] != expected_empty_indices[i]) {
++                    empty_match = 0;
++                    break;
++                }
++            }
++        }
++
++        int ok = geom_ok && num_geoms_ok && empty_match;
++
++        if (!ok) {
++            printf("DEBUG_FAIL: case=%s ng=%d exp_ng=%d ne=%d exp_ne=%d\n",
++                   case_id, num_geoms, expected_num_geoms, num_empty, num_expected_empty);
++            fflush(stdout);
++        }
++
++        /* Write result */
++        fprintf(results_fp, "{");
++        fprintf(results_fp, "\"case_id\":");
++        json_escape(results_fp, case_id);
++        fprintf(results_fp, ",\"ok\":");
++        json_bool(results_fp, ok);
++        fprintf(results_fp, ",\"exit_code\":0,\"status\":");
++        json_escape(results_fp, ok ? "pass" : "fail");
++        fprintf(results_fp, ",\"numeric_outputs\":{");
++        fprintf(results_fp, "\"num_geometries\":%d", num_geoms);
++        fprintf(results_fp, ",\"expected_num_geometries\":%d", expected_num_geoms);
++        fprintf(results_fp, ",\"num_empty\":%d", num_empty);
++        fprintf(results_fp, ",\"expected_num_empty\":%d", num_expected_empty);
++        fprintf(results_fp, "}");
++
++        fprintf(results_fp, ",\"empty_indices\":[");
++        for (int i = 0; i < num_empty; i++) {
++            if (i > 0) fprintf(results_fp, ",");
++            fprintf(results_fp, "%d", empty_indices[i]);
++        }
++        fprintf(results_fp, "]");
++
++        fprintf(results_fp, ",\"expected_empty_indices\":[");
++        for (int i = 0; i < num_expected_empty; i++) {
++            if (i > 0) fprintf(results_fp, ",");
++            fprintf(results_fp, "%d", expected_empty_indices[i]);
++        }
++        fprintf(results_fp, "]");
++
++        fprintf(results_fp, "}\n");
++
++        if (ok) {
++            passed_cases++;
++        } else {
++            failed_cases++;
++        }
++
++        GEOSGeom_destroy(geom);
++    }
++
++    fclose(corpus_fp);
++    fclose(results_fp);
++    GEOSWKTReader_destroy(reader);
++
++    printf("RESULTS: %d total, %d passed, %d failed, %d errors\n",
++           total_cases, passed_cases, failed_cases, error_cases);
++
++    return (failed_cases > 0 || error_cases > 0) ? 1 : 0;
++}

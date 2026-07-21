@@ -1,0 +1,538 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,127 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for browseRecursive harness."""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++cases = [
++    # Case 0: Browse Server node with HasComponent reference type (finds 26 nodes)
++    # This is the primary case for detecting the mutant (loop starting at 1 instead of 0)
++    {
++        "case_id": "server_hascomponent_all",
++        "node_id": {"type": "numeric", "namespace": 0, "id": 2253},  # ObjectId::Server = 2253
++        "browse_direction": 0,  # Forward
++        "reference_type": {"type": "numeric", "namespace": 0, "id": 47},  # HasComponent = 47
++        "include_subtypes": True,
++        "node_class_mask": 0,  # UA_NODECLASS_UNSPECIFIED = 0 (all)
++        "result_mask": 63,  # UA_BROWSERESULTMASK_ALL
++        "expected_min_count": 20,
++        "expected_contains": [
++            {"type": "numeric", "namespace": 0, "id": 2256},  # Server_ServerStatus
++            {"type": "numeric", "namespace": 0, "id": 2261},  # Server_ServerStatus_BuildInfo
++            {"type": "numeric", "namespace": 0, "id": 2265},  # Server_ServerStatus_BuildInfo_SoftwareVersion
++        ]
++    },
++    # Case 1: Browse Server node with References (all) - should find many nodes
++    {
++        "case_id": "server_all_refs",
++        "node_id": {"type": "numeric", "namespace": 0, "id": 2253},  # ObjectId::Server
++        "browse_direction": 0,  # Forward
++        "reference_type": {"type": "numeric", "namespace": 0, "id": 31},  # References
++        "include_subtypes": True,
++        "node_class_mask": 0,  # Unspecified (all)
++        "result_mask": 63,
++        "expected_min_count": 20,
++        "expected_contains": [
++            {"type": "numeric", "namespace": 0, "id": 2256},  # Server_ServerStatus
++            {"type": "numeric", "namespace": 0, "id": 2261},  # Server_ServerStatus_BuildInfo
++        ]
++    },
++    # Case 2: Browse ObjectsFolder for all node classes
++    {
++        "case_id": "objects_folder_all",
++        "node_id": {"type": "numeric", "namespace": 0, "id": 84},  # ObjectId::ObjectsFolder
++        "browse_direction": 0,  # Forward
++        "reference_type": {"type": "numeric", "namespace": 0, "id": 31},  # References
++        "include_subtypes": True,
++        "node_class_mask": 0,  # Unspecified (all)
++        "result_mask": 63,
++        "expected_min_count": 100,
++        "expected_contains": []
++    },
++    # Case 3: Browse Server with Organizes reference type (should find 0)
++    {
++        "case_id": "server_organizes",
++        "node_id": {"type": "numeric", "namespace": 0, "id": 2253},  # ObjectId::Server
++        "browse_direction": 0,  # Forward
++        "reference_type": {"type": "numeric", "namespace": 0, "id": 35},  # Organizes = 35
++        "include_subtypes": True,
++        "node_class_mask": 0,  # Unspecified (all)
++        "result_mask": 63,
++        "expected_min_count": 0,
++        "expected_contains": []
++    },
++    # Case 4: Browse Server with includeSubtypes=false (should find 0)
++    {
++        "case_id": "server_no_subtypes",
++        "node_id": {"type": "numeric", "namespace": 0, "id": 2253},  # ObjectId::Server
++        "browse_direction": 0,  # Forward
++        "reference_type": {"type": "numeric", "namespace": 0, "id": 31},  # References
++        "include_subtypes": False,
++        "node_class_mask": 0,  # Unspecified (all)
++        "result_mask": 63,
++        "expected_min_count": 0,
++        "expected_contains": []
++    },
++    # Case 5: Browse Server for Object nodes
++    {
++        "case_id": "server_objects",
++        "node_id": {"type": "numeric", "namespace": 0, "id": 2253},  # ObjectId::Server
++        "browse_direction": 0,  # Forward
++        "reference_type": {"type": "numeric", "namespace": 0, "id": 31},  # References
++        "include_subtypes": True,
++        "node_class_mask": 1,  # UA_NODECLASS_OBJECT = 1
++        "result_mask": 63,
++        "expected_min_count": 5,
++        "expected_contains": []
++    },
++    # Case 6: Browse Server for Method nodes
++    {
++        "case_id": "server_methods",
++        "node_id": {"type": "numeric", "namespace": 0, "id": 2253},  # ObjectId::Server
++        "browse_direction": 0,  # Forward
++        "reference_type": {"type": "numeric", "namespace": 0, "id": 31},  # References
++        "include_subtypes": True,
++        "node_class_mask": 8,  # UA_NODECLASS_METHOD = 8
++        "result_mask": 63,
++        "expected_min_count": 5,
++        "expected_contains": []
++    },
++    # Case 7: Browse Server for Variable nodes
++    {
++        "case_id": "server_variables",
++        "node_id": {"type": "numeric", "namespace": 0, "id": 2253},  # ObjectId::Server
++        "browse_direction": 0,  # Forward
++        "reference_type": {"type": "numeric", "namespace": 0, "id": 31},  # References
++        "include_subtypes": True,
++        "node_class_mask": 4,  # UA_NODECLASS_VARIABLE = 4
++        "result_mask": 63,
++        "expected_min_count": 1,
++        "expected_contains": []
++    },
++]
++
++
++def main():
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} cases to {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,405 @@
++/**
++ * BRATA harness for browseRecursive semantic differential evaluation.
++ *
++ * Reads corpus from brata_corpus/corpus.jsonl, calls services::browseRecursive
++ * for each case, and writes results to brata_results/case_results.jsonl.
++ *
++ * The key oracle: verify that the result count matches expectations and that
++ * specific known nodes are present. This catches the mutant rule_4 where the
++ * loop starts at 1 instead of 0, skipping the first element.
++ */
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdint>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <sys/stat.h>
++
++#include "open62541pp/Server.h"
++#include "open62541pp/services/View.h"
++#include "open62541pp/types/Composed.h"
++#include "open62541pp/types/NodeId.h"
++
++using namespace opcua;
++
++static std::string jsonEscape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++static std::string jsonNumber(uint32_t v) {
++    return std::to_string(v);
++}
++
++struct CorpusCase {
++    std::string case_id;
++    uint16_t node_namespace;
++    uint32_t node_id_num;
++    uint32_t browse_direction;
++    uint16_t ref_type_namespace;
++    uint32_t ref_type_id;
++    bool include_subtypes;
++    uint32_t node_class_mask;
++    uint32_t result_mask;
++    uint32_t expected_min_count;
++    std::vector<std::pair<uint16_t, uint32_t>> expected_contains;
++};
++
++static std::string trim(const std::string& s) {
++    size_t start = 0;
++    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n'))
++        start++;
++    size_t end = s.size();
++    while (end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\r' || s[end-1] == '\n'))
++        end--;
++    return s.substr(start, end - start);
++}
++
++static std::string extractString(const std::string& json, const std::string& key) {
++    std::string search = "\"" + key + "\"";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) return "";
++    auto colon = json.find(':', pos);
++    if (colon == std::string::npos) return "";
++    auto valStart = json.find_first_not_of(" \t\r\n", colon + 1);
++    if (valStart == std::string::npos) return "";
++    if (json[valStart] == '"') {
++        valStart++;
++        std::string val;
++        bool escaped = false;
++        for (size_t i = valStart; i < json.size(); i++) {
++            if (escaped) {
++                if (json[i] == '"') val += '"';
++                else if (json[i] == '\\') val += '\\';
++                else if (json[i] == 'n') val += '\n';
++                else if (json[i] == 't') val += '\t';
++                else val += json[i];
++                escaped = false;
++            } else if (json[i] == '\\') {
++                escaped = true;
++            } else if (json[i] == '"') {
++                break;
++            } else {
++                val += json[i];
++            }
++        }
++        return val;
++    }
++    std::string val;
++    size_t i = valStart;
++    while (i < json.size() && json[i] != ',' && json[i] != '}' && json[i] != ']' && json[i] != '\n') {
++        val += json[i];
++        i++;
++    }
++    return trim(val);
++}
++
++static int64_t extractInt(const std::string& json, const std::string& key) {
++    std::string s = extractString(json, key);
++    if (s.empty()) return 0;
++    try { return std::stoll(s); } catch (...) { return 0; }
++}
++
++static bool extractBool(const std::string& json, const std::string& key) {
++    return extractString(json, key) == "true";
++}
++
++static int64_t extractNestedInt(const std::string& json, const std::string& outerKey, const std::string& innerKey) {
++    std::string search = "\"" + outerKey + "\"";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) return 0;
++    auto braceOpen = json.find('{', pos);
++    if (braceOpen == std::string::npos) return 0;
++    int depth = 1;
++    size_t braceClose = braceOpen + 1;
++    while (depth > 0 && braceClose < json.size()) {
++        if (json[braceClose] == '{') depth++;
++        else if (json[braceClose] == '}') depth--;
++        braceClose++;
++    }
++    std::string obj = json.substr(braceOpen, braceClose - braceOpen);
++    return extractInt(obj, innerKey);
++}
++
++static std::vector<std::pair<uint16_t, uint32_t>> extractExpectedContains(const std::string& json) {
++    std::vector<std::pair<uint16_t, uint32_t>> result;
++    std::string search = "\"expected_contains\"";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) return result;
++    auto arrStart = json.find('[', pos);
++    if (arrStart == std::string::npos) return result;
++    auto arrEnd = json.find(']', arrStart);
++    if (arrEnd == std::string::npos) return result;
++    std::string arr = json.substr(arrStart + 1, arrEnd - arrStart - 1);
++    size_t i = 0;
++    while (i < arr.size()) {
++        auto ob = arr.find('{', i);
++        if (ob == std::string::npos) break;
++        auto cb = arr.find('}', ob);
++        if (cb == std::string::npos) break;
++        std::string obj = arr.substr(ob, cb - ob + 1);
++        uint16_t ns = static_cast<uint16_t>(extractInt(obj, "namespace"));
++        uint32_t id = static_cast<uint32_t>(extractInt(obj, "id"));
++        result.push_back({ns, id});
++        i = cb + 1;
++    }
++    return result;
++}
++
++static CorpusCase parseCase(const std::string& line) {
++    CorpusCase c;
++    c.case_id = extractString(line, "case_id");
++    c.node_namespace = static_cast<uint16_t>(extractNestedInt(line, "node_id", "namespace"));
++    c.node_id_num = static_cast<uint32_t>(extractNestedInt(line, "node_id", "id"));
++    c.browse_direction = static_cast<uint32_t>(extractInt(line, "browse_direction"));
++    c.ref_type_namespace = static_cast<uint16_t>(extractNestedInt(line, "reference_type", "namespace"));
++    c.ref_type_id = static_cast<uint32_t>(extractNestedInt(line, "reference_type", "id"));
++    c.include_subtypes = extractBool(line, "include_subtypes");
++    c.node_class_mask = static_cast<uint32_t>(extractInt(line, "node_class_mask"));
++    c.result_mask = static_cast<uint32_t>(extractInt(line, "result_mask"));
++    c.expected_min_count = static_cast<uint32_t>(extractInt(line, "expected_min_count"));
++    c.expected_contains = extractExpectedContains(line);
++    return c;
++}
++
++int main() {
++    Server server;
++
++    mkdir("brata_results", 0755);
++
++    std::ifstream corpusFile("brata_corpus/corpus.jsonl");
++    if (!corpusFile.is_open()) {
++        std::cerr << "ERROR: Cannot open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream resultFile("brata_results/case_results.jsonl");
++    if (!resultFile.is_open()) {
++        std::cerr << "ERROR: Cannot open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int caseIndex = 0;
++    int passed = 0;
++    int failed = 0;
++    int errors = 0;
++
++    while (std::getline(corpusFile, line)) {
++        if (line.empty()) continue;
++
++        CorpusCase c = parseCase(line);
++        if (c.case_id.empty()) {
++            c.case_id = "case_" + std::to_string(caseIndex);
++        }
++
++        caseIndex++;
++
++        NodeId startNode(c.node_namespace, c.node_id_num);
++        NodeId refType(c.ref_type_namespace, c.ref_type_id);
++
++        BrowseDescription bd(
++            startNode,
++            static_cast<BrowseDirection>(c.browse_direction),
++            refType,
++            c.include_subtypes,
++            c.node_class_mask,
++            c.result_mask
++        );
++
++        std::string status = "pass";
++        bool ok = true;
++        int exitCode = 0;
++        std::string exceptionMsg;
++        std::string exceptionType;
++        uint32_t resultCount = 0;
++        std::string containsInfo;
++        std::string resultIdsStr;
++        std::string firstElementId;
++        std::string resultHash;
++        try {
++            auto results = services::browseRecursive(server, bd);
++            resultCount = static_cast<uint32_t>(results.size());
++
++            {
++                std::ostringstream oss;
++                oss << "[";
++                for (size_t i = 0; i < results.size(); ++i) {
++                    if (i > 0) oss << ",";
++                    const NodeId& nid = results[i].getNodeId();
++                    oss << "ns=" << nid.getNamespaceIndex() << ";i=";
++                    try {
++                        oss << nid.getIdentifierAs<uint32_t>();
++                    } catch (...) {
++                        oss << "?";
++                    }
++                }
++                oss << "]";
++                resultIdsStr = oss.str();
++            }
++
++            // Build a hash of result IDs for comparison
++            {
++                // Simple hash: concatenate all node IDs
++                std::ostringstream oss;
++                for (size_t i = 0; i < results.size(); ++i) {
++                    if (i > 0) oss << "|";
++                    const NodeId& nid = results[i].getNodeId();
++                    oss << nid.getNamespaceIndex() << ":";
++                    try {
++                        oss << nid.getIdentifierAs<uint32_t>();
++                    } catch (...) {
++                        oss << "?";
++                    }
++                }
++                resultHash = oss.str();
++            }
++
++            // Build first_element_id
++            // Build first_element_id
++            if (resultCount > 0) {
++                try {
++                    const NodeId& nid = results[0].getNodeId();
++                    firstElementId = "ns=" + std::to_string(nid.getNamespaceIndex()) +
++                        ";i=" + std::to_string(nid.getIdentifierAs<uint32_t>());
++                } catch (...) {
++                    firstElementId = "unknown";
++                }
++            }
++
++            if (resultCount < c.expected_min_count) {
++                ok = false;
++                status = "fail";
++                std::ostringstream oss;
++                oss << "Expected at least " << c.expected_min_count
++                    << " results, got " << resultCount;
++                exceptionMsg = oss.str();
++                exceptionType = "CountMismatch";
++            }
++
++            // Check that the first element is not a null/empty node (catches mutant rule_4
++            // where loop starts at 1 instead of 0, leaving element 0 default-constructed)
++            if (resultCount > 0 && results[0].getNodeId().isNull()) {
++                ok = false;
++                status = "fail";
++                std::ostringstream oss;
++                oss << "First result element is null/empty (mutant: loop skipped index 0)";
++                exceptionMsg = oss.str();
++                exceptionType = "FirstElementNull";
++            }
++
++            for (const auto& expected : c.expected_contains) {
++                NodeId expectedNodeId(expected.first, expected.second);
++                ExpandedNodeId expectedExpanded(expectedNodeId);
++                auto it = std::find(results.begin(), results.end(), expectedExpanded);
++                if (it == results.end()) {
++                    ok = false;
++                    status = "fail";
++                    std::ostringstream oss;
++                    oss << "Expected node ns=" << expected.first
++                        << ";i=" << expected.second << " not found in results";
++                    exceptionMsg = oss.str();
++                    exceptionType = "MissingNode";
++                    break;
++                }
++            }
++
++            if (!c.expected_contains.empty()) {
++                std::ostringstream oss;
++                oss << "[";
++                for (size_t i = 0; i < c.expected_contains.size(); ++i) {
++                    if (i > 0) oss << ",";
++                    oss << "ns=" << c.expected_contains[i].first
++                        << ";i=" << c.expected_contains[i].second;
++                }
++                oss << "]";
++                containsInfo = oss.str();
++            }
++
++        } catch (const BadStatus& e) {
++            ok = false;
++            status = "error";
++            exitCode = 1;
++            exceptionType = "BadStatus";
++            exceptionMsg = UA_StatusCode_name(e.code());
++        } catch (const std::exception& e) {
++            ok = false;
++            status = "error";
++            exitCode = 1;
++            exceptionType = "Exception";
++            exceptionMsg = e.what();
++        } catch (...) {
++            ok = false;
++            status = "error";
++            exitCode = 1;
++            exceptionType = "UnknownException";
++            exceptionMsg = "Unknown exception";
++        }
++
++        if (ok) passed++;
++        else if (status == "fail") failed++;
++        else errors++;
++
++        // Write result as JSON
++        resultFile << "{"
++            << "\"case_id\":\"" << jsonEscape(c.case_id) << "\","
++            << "\"ok\":" << (ok ? "true" : "false") << ","
++            << "\"exit_code\":" << exitCode << ","
++            << "\"status\":\"" << jsonEscape(status) << "\","
++            << "\"numeric_outputs\":{\"result_count\":" << jsonNumber(resultCount) << "},"
++            << "\"numeric_outputs\":{\"result_count\":" << jsonNumber(resultCount) << "},"
++            << "\"serialized_outputs\":{"
++            << "\"exception_type\":\"" << jsonEscape(exceptionType) << "\","
++            << "\"exception_msg\":\"" << jsonEscape(exceptionMsg) << "\","
++            << "\"contains_info\":\"" << jsonEscape(containsInfo) << "\","
++            << "\"result_ids\":\"" << jsonEscape(resultIdsStr) << "\","
++            << "\"first_element_id\":\"" << jsonEscape(firstElementId) << "\","
++            << "\"result_hash\":\"" << jsonEscape(resultHash) << "\""
++            << "}"
++            << "}" << std::endl;
++
++        std::cout << "Case " << c.case_id << ": " << status
++                  << " (count=" << resultCount
++                  << ", expected_min=" << c.expected_min_count
++                  << ", first=" << firstElementId
++                  << ", ids=" << resultIdsStr
++                  << ", msg=" << exceptionMsg
++                  << ")" << std::endl;
++    }
++
++    resultFile.close();
++
++    std::cout << "Results: " << caseIndex << " cases, "
++              << passed << " passed, "
++              << failed << " failed, "
++              << errors << " errors" << std::endl;
++
++    // Always return 0 so the framework can read case_results.jsonl
++    // Individual case pass/fail is recorded in the JSONL output
++    return 0;
++}

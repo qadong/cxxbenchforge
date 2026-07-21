@@ -1,0 +1,378 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,152 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA envname validator scope testing.
++
++Each case describes a CLI11 subcommand parsing scenario with environment
++variable validators. The harness reads this and runs the scenario.
++"""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++def make_case(case_id, subcommand_args, env_vars, description):
++    """Create a test case dict."""
++    return {
++        "case_id": case_id,
++        "subcommand_args": subcommand_args,
++        "env_vars": env_vars,
++        "description": description
++    }
++
++cases = []
++
++# === Core regression: sub2 invoked while sub1 has envname with invalid env var ===
++cases.append(make_case(
++    "core_sub2_invalid_env",
++    ["sub2", "-v", "111"],
++    {"SOME_FILE": "/nonexistent/path/to/file.txt"},
++    "sub2 invoked; sub1 has --file with envname SOME_FILE set to invalid path; should NOT throw"
++))
++
++# === sub2 invoked while sub1 has envname with valid env var ===
++cases.append(make_case(
++    "core_sub2_valid_env",
++    ["sub2", "-v", "111"],
++    {"SOME_FILE": "/tmp"},
++    "sub2 invoked; sub1 has --file with envname SOME_FILE set to valid dir; should NOT throw"
++))
++
++# === sub2 invoked while sub1 has envname with unset env var ===
++cases.append(make_case(
++    "core_sub2_unset_env",
++    ["sub2", "-v", "111"],
++    {},
++    "sub2 invoked; sub1 has --file with envname SOME_FILE unset; should NOT throw"
++))
++
++# === No subcommand invoked (empty args) with invalid env var ===
++cases.append(make_case(
++    "empty_args_invalid_env",
++    [],
++    {"SOME_FILE": "/nonexistent/path/to/file.txt"},
++    "No args; sub1 has --file with envname SOME_FILE set to invalid path; should NOT throw"
++))
++
++# === --help with invalid env var ===
++cases.append(make_case(
++    "help_flag_invalid_env",
++    ["--help"],
++    {"SOME_FILE": "/nonexistent/path/to/file.txt"},
++    "--help; sub1 has --file with envname SOME_FILE set to invalid path; should get CallForHelp not ValidationError"
++))
++
++# === sub1 invoked with invalid env var (should throw) ===
++cases.append(make_case(
++    "sub1_invalid_env",
++    ["sub1", "-v", "111"],
++    {"SOME_FILE": "/nonexistent/path/to/file.txt"},
++    "sub1 invoked; sub1 has --file with envname SOME_FILE set to invalid path; SHOULD throw ValidationError"
++))
++
++# === sub1 invoked with valid env var (should NOT throw) ===
++cases.append(make_case(
++    "sub1_valid_env",
++    ["sub1", "-v", "111"],
++    {"SOME_FILE": "/tmp"},
++    "sub1 invoked; sub1 has --file with envname SOME_FILE set to valid dir; should NOT throw"
++))
++
++# === sub1 invoked with unset env var (should NOT throw) ===
++cases.append(make_case(
++    "sub1_unset_env",
++    ["sub1", "-v", "111"],
++    {},
++    "sub1 invoked; sub1 has --file with envname SOME_FILE unset; should NOT throw"
++))
++
++# === Multiple subcommands with overlapping option names ===
++cases.append(make_case(
++    "multi_sub_overlap_invalid_env",
++    ["sub2", "-v", "111"],
++    {"SHARED_VAR": "/nonexistent/path/to/file.txt"},
++    "sub2 invoked; sub1 has --file with envname SHARED_VAR set to invalid path; should NOT throw"
++))
++
++# === Subcommand with no options but envname validators in other subcommands ===
++cases.append(make_case(
++    "sub3_no_opts_invalid_env",
++    ["sub3"],
++    {"SOME_FILE": "/nonexistent/path/to/file.txt"},
++    "sub3 (no options) invoked; sub1 has --file with envname SOME_FILE set to invalid path; should NOT throw"
++))
++
++# === sub2 invoked with valid env var and valid args ===
++cases.append(make_case(
++    "sub2_valid_env_valid_args",
++    ["sub2", "-v", "111"],
++    {"SOME_FILE": "/tmp"},
++    "sub2 invoked with valid args; sub1 has --file with envname SOME_FILE set to valid dir; should NOT throw"
++))
++
++# === sub2 invoked with --file flag (should be ignored by sub2) ===
++cases.append(make_case(
++    "sub2_with_file_flag",
++    ["sub2", "-v", "111", "--file", "ignored.txt"],
++    {"SOME_FILE": "/nonexistent/path/to/file.txt"},
++    "sub2 invoked with --file flag; sub1 has --file with envname SOME_FILE set to invalid path; should NOT throw"
++))
++
++# === KEY CASE FOR MUTANT: sub1 invoked with NO args while env var is invalid ===
++# This triggers count_all() == 1 (just parsed_=1, no option counts yet)
++# Golden: count_all() > 0 = true -> process env -> ValidationError
++# Mutant: count_all() > 1 = false -> skip env -> no error
++cases.append(make_case(
++    "sub1_no_args_invalid_env",
++    ["sub1"],
++    {"SOME_FILE": "/nonexistent/path/to/file.txt"},
++    "sub1 invoked with NO args; env var set to invalid path; count_all()=1; golden throws ValidationError, mutant may not"
++))
++
++# === sub1 invoked with NO args and valid env var ===
++cases.append(make_case(
++    "sub1_no_args_valid_env",
++    ["sub1"],
++    {"SOME_FILE": "/tmp"},
++    "sub1 invoked with NO args; env var set to valid dir; count_all()=1; should NOT throw"
++))
++
++# === sub1 invoked with NO args and unset env var ===
++cases.append(make_case(
++    "sub1_no_args_unset_env",
++    ["sub1"],
++    {},
++    "sub1 invoked with NO args; env var unset; count_all()=1; should NOT throw"
++))
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++with open(CORPUS_FILE, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} test cases in {CORPUS_FILE}")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,220 @@
++// BRATA replay harness for envname validator scope testing
++// Self-contained: generates test cases internally, runs them, writes results
++
++#include "CLI/CLI.hpp"
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++        case '"': out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\n': out += "\\n"; break;
++        case '\r': out += "\\r"; break;
++        case '\t': out += "\\t"; break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++void set_env(const std::string &name, const std::string &value) {
++#ifdef _WIN32
++    _putenv_s(name.c_str(), value.c_str());
++#else
++    setenv(name.c_str(), value.c_str(), 1);
++#endif
++}
++
++void unset_env(const std::string &name) {
++#ifdef _WIN32
++    _putenv_s(name.c_str(), "");
++#else
++    unsetenv(name.c_str());
++#endif
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok = true;
++    int exit_code = 0;
++    std::string status = "pass";
++    std::string exception_type;
++    std::string exception_msg;
++};
++
++std::string result_to_json(const CaseResult &r) {
++    std::ostringstream os;
++    os << "{";
++    os << "\"case_id\":\"" << json_escape(r.case_id) << "\",";
++    os << "\"ok\":" << (r.ok ? "true" : "false") << ",";
++    os << "\"exit_code\":" << r.exit_code << ",";
++    os << "\"status\":\"" << json_escape(r.status) << "\"";
++    if (!r.exception_type.empty()) {
++        os << ",\"exception_type\":\"" << json_escape(r.exception_type) << "\"";
++    }
++    if (!r.exception_msg.empty()) {
++        os << ",\"exception_msg\":\"" << json_escape(r.exception_msg) << "\"";
++    }
++    os << "}";
++    return os.str();
++}
++
++struct TestCase {
++    std::string case_id;
++    std::vector<std::string> subcommand_args;
++    std::vector<std::pair<std::string, std::string>> env_vars;
++};
++
++CaseResult run_case(const TestCase &tc) {
++    CaseResult result;
++    result.case_id = tc.case_id;
++
++    for (const auto &ev : tc.env_vars) {
++        set_env(ev.first, ev.second);
++    }
++
++    try {
++        CLI::App app{"BRATA envname test"};
++
++        auto *sub1 = app.add_subcommand("sub1", "First subcommand");
++        std::string someFile;
++        int sub1value{0};
++        sub1->add_option("-f,--file", someFile)->envname("SOME_FILE")->check(CLI::ExistingFile);
++        sub1->add_option("-v", sub1value);
++
++        auto *sub2 = app.add_subcommand("sub2", "Second subcommand");
++        int sub2value{0};
++        sub2->add_option("-v,--value", sub2value);
++
++        auto *sub3 = app.add_subcommand("sub3", "Third subcommand");
++
++        auto args_copy = tc.subcommand_args;
++        std::reverse(std::begin(args_copy), std::end(args_copy));
++        app.parse(args_copy);
++
++        result.status = "pass";
++        result.exit_code = 0;
++        result.ok = true;
++
++    } catch (const CLI::ValidationError &e) {
++        result.status = "fail";
++        result.exit_code = 1;
++        result.ok = false;
++        result.exception_type = "CLI::ValidationError";
++        result.exception_msg = e.what();
++    } catch (const CLI::CallForHelp &e) {
++        result.status = "pass";
++        result.exit_code = 0;
++        result.ok = true;
++        result.exception_type = "CLI::CallForHelp";
++        result.exception_msg = e.what();
++    } catch (const CLI::Error &e) {
++        result.status = "error";
++        result.exit_code = e.get_exit_code();
++        result.ok = false;
++        result.exception_type = e.get_name();
++        result.exception_msg = e.what();
++    } catch (const std::exception &e) {
++        result.status = "error";
++        result.exit_code = 1;
++        result.ok = false;
++        result.exception_type = "std::exception";
++        result.exception_msg = e.what();
++    }
++
++    for (const auto &ev : tc.env_vars) {
++        unset_env(ev.first);
++    }
++
++    return result;
++}
++
++int main() {
++    int ret = system("mkdir -p brata_results");
++    (void)ret;
++
++    std::ofstream outfile("brata_results/case_results.jsonl");
++    if (!outfile.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    // Define all test cases inline
++    std::vector<TestCase> cases;
++
++    // Case 1: sub2 invoked while sub1 has envname with invalid env var
++    cases.push_back({"core_sub2_invalid_env", {"sub2", "-v", "111"}, {{"SOME_FILE", "/nonexistent/path/to/file.txt"}}});
++
++    // Case 2: sub2 invoked while sub1 has envname with valid env var
++    cases.push_back({"core_sub2_valid_env", {"sub2", "-v", "111"}, {{"SOME_FILE", "/tmp"}}});
++
++    // Case 3: sub2 invoked while sub1 has envname with unset env var
++    cases.push_back({"core_sub2_unset_env", {"sub2", "-v", "111"}, {}});
++
++    // Case 4: No subcommand invoked (empty args) with invalid env var
++    cases.push_back({"empty_args_invalid_env", {}, {{"SOME_FILE", "/nonexistent/path/to/file.txt"}}});
++
++    // Case 5: --help with invalid env var
++    cases.push_back({"help_flag_invalid_env", {"--help"}, {{"SOME_FILE", "/nonexistent/path/to/file.txt"}}});
++
++    // Case 6: sub1 invoked with invalid env var (should throw ValidationError)
++    cases.push_back({"sub1_invalid_env", {"sub1", "-v", "111"}, {{"SOME_FILE", "/nonexistent/path/to/file.txt"}}});
++
++    // Case 7: sub1 invoked with valid env var (ExistingFile rejects /tmp as it's a dir)
++    cases.push_back({"sub1_valid_env", {"sub1", "-v", "111"}, {{"SOME_FILE", "/tmp"}}});
++
++    // Case 8: sub1 invoked with unset env var
++    cases.push_back({"sub1_unset_env", {"sub1", "-v", "111"}, {}});
++
++    // Case 9: Multiple subcommands with overlapping option names
++    cases.push_back({"multi_sub_overlap_invalid_env", {"sub2", "-v", "111"}, {{"SHARED_VAR", "/nonexistent/path/to/file.txt"}}});
++
++    // Case 10: Subcommand with no options but envname validators in other subcommands
++    cases.push_back({"sub3_no_opts_invalid_env", {"sub3"}, {{"SOME_FILE", "/nonexistent/path/to/file.txt"}}});
++
++    // Case 11: sub2 with valid args
++    cases.push_back({"sub2_valid_env_valid_args", {"sub2", "-v", "111"}, {{"SOME_FILE", "/tmp"}}});
++
++    // KEY CASE FOR MUTANT: sub1 invoked with NO args while env var is invalid
++    // count_all() == 1 (just parsed_=1, no option counts)
++    // Golden (count_all() > 0): processes env -> ValidationError
++    // Mutant (count_all() > 1): skips env -> no error
++    cases.push_back({"sub1_no_args_invalid_env", {"sub1"}, {{"SOME_FILE", "/nonexistent/path/to/file.txt"}}});
++
++    // sub1 invoked with NO args and valid env var
++    cases.push_back({"sub1_no_args_valid_env", {"sub1"}, {{"SOME_FILE", "/tmp"}}});
++
++    // sub1 invoked with NO args and unset env var
++    cases.push_back({"sub1_no_args_unset_env", {"sub1"}, {}});
++
++    int case_count = 0;
++    for (const auto &tc : cases) {
++        CaseResult result = run_case(tc);
++        outfile << result_to_json(result) << "\n";
++        std::cout << "RESULT: " << result_to_json(result) << std::endl;
++        ++case_count;
++    }
++
++    outfile.close();
++
++    std::cout << "Processed " << case_count << " cases, results written to brata_results/case_results.jsonl" << std::endl;
++    return 0;
++}

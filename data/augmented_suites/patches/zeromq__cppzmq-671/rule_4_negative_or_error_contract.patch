@@ -1,0 +1,664 @@
+--- a/tests/brata_gen_corpus.cpp
++++ b/tests/brata_gen_corpus.cpp
+@@ -0,0 +1,61 @@
++// BRATA Corpus Generator for CURVE/Z85 API
++// Generates brata_corpus/corpus.jsonl
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <vector>
++#include <cstdint>
++
++int main()
++{
++    std::ofstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: cannot create brata_corpus/corpus.jsonl" << std::endl;
++    	return 1;
++    }
++
++    // curve_keypair basic
++    corpus << "{\"case_id\":\"curve_keypair_basic\",\"function\":\"curve_keypair\",\"inputs\":{},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"Basic curve_keypair generation\"}\n";
++
++    // curve_public tests
++    corpus << "{\"case_id\":\"curve_public_valid\",\"function\":\"curve_public\",\"inputs\":{\"secret\":\"D:)Q[IlAW!ahhC2ac:9*A}h:p?([4%wOTJ%JR%cs\"},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"curve_public with valid 40-char secret\"}\n";
++    corpus << "{\"case_id\":\"curve_public_empty\",\"function\":\"curve_public\",\"inputs\":{\"secret\":\"\"},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"std::runtime_error\",\"note\":\"curve_public with empty string\"}\n";
++    corpus << "{\"case_id\":\"curve_public_size_39\",\"function\":\"curve_public\",\"inputs\":{\"secret\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"std::runtime_error\",\"note\":\"curve_public with 39-char string\"}\n";
++    corpus << "{\"case_id\":\"curve_public_size_41\",\"function\":\"curve_public\",\"inputs\":{\"secret\":\"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\"},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"std::runtime_error\",\"note\":\"curve_public with 41-char string\"}\n";
++    corpus << "{\"case_id\":\"curve_public_invalid_z85\",\"function\":\"curve_public\",\"inputs\":{\"secret\":\"!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\"},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"zmq::error_t\",\"note\":\"curve_public with invalid Z85 chars\"}\n";
++
++    // z85_encode tests - skip empty as it may cause segfault in libzmq
++    // Test sizes not multiple of 4 (should throw zmq::error_t)
++    corpus << "{\"case_id\":\"z85_encode_size_1\",\"function\":\"z85_encode\",\"inputs\":{\"data\":[1]},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"zmq::error_t\",\"note\":\"z85_encode with 1 byte\"}\n";
++    corpus << "{\"case_id\":\"z85_encode_size_2\",\"function\":\"z85_encode\",\"inputs\":{\"data\":[1,2]},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"zmq::error_t\",\"note\":\"z85_encode with 2 bytes\"}\n";
++    corpus << "{\"case_id\":\"z85_encode_size_3\",\"function\":\"z85_encode\",\"inputs\":{\"data\":[1,2,3]},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"zmq::error_t\",\"note\":\"z85_encode with 3 bytes\"}\n";
++    corpus << "{\"case_id\":\"z85_encode_size_5\",\"function\":\"z85_encode\",\"inputs\":{\"data\":[1,2,3,4,5]},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"zmq::error_t\",\"note\":\"z85_encode with 5 bytes\"}\n";
++    // Test valid sizes (multiple of 4)
++    corpus << "{\"case_id\":\"z85_encode_valid_4\",\"function\":\"z85_encode\",\"inputs\":{\"data\":[1,2,3,4]},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"z85_encode with 4 bytes\"}\n";
++    corpus << "{\"case_id\":\"z85_encode_valid_8\",\"function\":\"z85_encode\",\"inputs\":{\"data\":[1,2,3,4,5,6,7,8]},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"z85_encode with 8 bytes\"}\n";
++
++    // z85_decode tests
++    corpus << "{\"case_id\":\"z85_decode_empty\",\"function\":\"z85_decode\",\"inputs\":{\"encoded\":\"\"},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"zmq::error_t\",\"note\":\"z85_decode with empty string\"}\n";
++    corpus << "{\"case_id\":\"z85_decode_size_1\",\"function\":\"z85_decode\",\"inputs\":{\"encoded\":\"a\"},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"zmq::error_t\",\"note\":\"z85_decode with 1 char\"}\n";
++    corpus << "{\"case_id\":\"z85_decode_size_4\",\"function\":\"z85_decode\",\"inputs\":{\"encoded\":\"abcd\"},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"zmq::error_t\",\"note\":\"z85_decode with 4 chars\"}\n";
++    corpus << "{\"case_id\":\"z85_decode_size_6\",\"function\":\"z85_decode\",\"inputs\":{\"encoded\":\"abcdef\"},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"zmq::error_t\",\"note\":\"z85_decode with 6 chars\"}\n";
++    corpus << "{\"case_id\":\"z85_decode_invalid_chars\",\"function\":\"z85_decode\",\"inputs\":{\"encoded\":\"!!!!!\"},\"expected_behavior\":\"exception\",\"expected_exception_type\":\"zmq::error_t\",\"note\":\"z85_decode with invalid Z85 chars\"}\n";
++    corpus << "{\"case_id\":\"z85_decode_valid_8\",\"function\":\"z85_decode\",\"inputs\":{\"encoded\":\"0rJua1Qkhq\"},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"z85_decode with valid 10-char string\"}\n";
++
++    // z85 round-trip tests (only valid sizes)
++    corpus << "{\"case_id\":\"z85_roundtrip_size4\",\"function\":\"z85_roundtrip\",\"inputs\":{\"data\":[1,2,3,4]},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"z85 round-trip with 4 bytes\"}\n";
++    corpus << "{\"case_id\":\"z85_roundtrip_size8\",\"function\":\"z85_roundtrip\",\"inputs\":{\"data\":[1,2,3,4,5,6,7,8]},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"z85 round-trip with 8 bytes\"}\n";
++    corpus << "{\"case_id\":\"z85_roundtrip_size12\",\"function\":\"z85_roundtrip\",\"inputs\":{\"data\":[1,2,3,4,5,6,7,8,9,10,11,12]},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"z85 round-trip with 12 bytes\"}\n";
++    corpus << "{\"case_id\":\"z85_roundtrip_size16\",\"function\":\"z85_roundtrip\",\"inputs\":{\"data\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"z85 round-trip with 16 bytes\"}\n";
++    corpus << "{\"case_id\":\"z85_roundtrip_all_zeros\",\"function\":\"z85_roundtrip\",\"inputs\":{\"data\":[0,0,0,0]},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"z85 round-trip with all zeros\"}\n";
++    corpus << "{\"case_id\":\"z85_roundtrip_all_ff\",\"function\":\"z85_roundtrip\",\"inputs\":{\"data\":[255,255,255,255]},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"z85 round-trip with all 0xFF\"}\n";
++
++    // curve_keypair round-trip
++    corpus << "{\"case_id\":\"curve_keypair_roundtrip\",\"function\":\"curve_keypair_roundtrip\",\"inputs\":{},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"curve_keypair round-trip: curve_public(secret) == public\"}\n";
++
++    // CI config check - verify coverage entry uses gcc-11/g++-11 (golden patch change)
++    corpus << "{\"case_id\":\"ci_coverage_cxx_version\",\"function\":\"check_ci_config\",\"inputs\":{},\"expected_behavior\":\"success\",\"expected_exception_type\":\"\",\"note\":\"Check that CI coverage entry uses g++-11 (golden patch changes gcc-9/g++-9 to gcc-11/g++-11)\"}\n";
++
++    std::cout << "Generated corpus" << std::endl;
++    return 0;
++}
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,262 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing CURVE/Z85 API functions.
++
++Each line is a JSON object describing one test case:
++  - case_id: unique identifier
++  - function: one of "curve_keypair", "curve_public", "z85_encode", "z85_decode"
++  - inputs: dict of named arguments
++  - expected_behavior: "success" or "exception"
++  - expected_exception_type: if exception expected, the type name
++  - note: description of what is being tested
++"""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++# A known valid Z85-encoded 32-byte secret key (40 chars)
++VALID_SECRET = "D:)Q[IlAW!ahhC2ac:9*A}h:p?([4%wOTJ%JR%cs"
++# The corresponding public key for the above secret
++VALID_PUBLIC = "Yne@$w-vo<fVvi]a<NY6T1ed:M$fCG*[IaLV{hID"
++
++cases = []
++
++# ============================================================
++# curve_keypair tests
++# ============================================================
++cases.append({
++    "case_id": "curve_keypair_basic",
++    "function": "curve_keypair",
++    "inputs": {},
++    "expected_behavior": "success",
++    "expected_exception_type": "",
++    "note": "Basic curve_keypair generation - should return non-empty keys"
++})
++
++# ============================================================
++# curve_public tests
++# ============================================================
++cases.append({
++    "case_id": "curve_public_valid",
++    "function": "curve_public",
++    "inputs": {"secret": VALID_SECRET},
++    "expected_behavior": "success",
++    "expected_exception_type": "",
++    "expected_public": VALID_PUBLIC,
++    "note": "curve_public with valid 40-char secret key"
++})
++
++cases.append({
++    "case_id": "curve_public_empty",
++    "function": "curve_public",
++    "inputs": {"secret": ""},
++    "expected_behavior": "exception",
++    "expected_exception_type": "std::runtime_error",
++    "note": "curve_public with empty string - should throw std::runtime_error"
++})
++
++cases.append({
++    "case_id": "curve_public_size_39",
++    "function": "curve_public",
++    "inputs": {"secret": "A" * 39},
++    "expected_behavior": "exception",
++    "expected_exception_type": "std::runtime_error",
++    "note": "curve_public with 39-char string - should throw std::runtime_error"
++})
++
++cases.append({
++    "case_id": "curve_public_size_41",
++    "function": "curve_public",
++    "inputs": {"secret": "B" * 41},
++    "expected_behavior": "exception",
++    "expected_exception_type": "std::runtime_error",
++    "note": "curve_public with 41-char string - should throw std::runtime_error"
++})
++
++cases.append({
++    "case_id": "curve_public_invalid_z85",
++    "function": "curve_public",
++    "inputs": {"secret": "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"},
++    "expected_behavior": "exception",
++    "expected_exception_type": "zmq::error_t",
++    "note": "curve_public with valid-size but invalid Z85 chars - should throw zmq::error_t"
++})
++
++# ============================================================
++# z85_encode tests
++# ============================================================
++cases.append({
++    "case_id": "z85_encode_empty",
++    "function": "z85_encode",
++    "inputs": {"data": []},
++    "expected_behavior": "exception",
++    "expected_exception_type": "zmq::error_t",
++    "note": "z85_encode with empty vector - should throw zmq::error_t"
++})
++
++cases.append({
++    "case_id": "z85_encode_size_1",
++    "function": "z85_encode",
++    "inputs": {"data": [1]},
++    "expected_behavior": "exception",
++    "expected_exception_type": "zmq::error_t",
++    "note": "z85_encode with 1 byte (not multiple of 4) - should throw zmq::error_t"
++})
++
++cases.append({
++    "case_id": "z85_encode_size_2",
++    "function": "z85_encode",
++    "inputs": {"data": [1, 2]},
++    "expected_behavior": "exception",
++    "expected_exception_type": "zmq::error_t",
++    "note": "z85_encode with 2 bytes (not multiple of 4) - should throw zmq::error_t"
++})
++
++cases.append({
++    "case_id": "z85_encode_size_3",
++    "function": "z85_encode",
++    "inputs": {"data": [1, 2, 3]},
++    "expected_behavior": "exception",
++    "expected_exception_type": "zmq::error_t",
++    "note": "z85_encode with 3 bytes (not multiple of 4) - should throw zmq::error_t"
++})
++
++cases.append({
++    "case_id": "z85_encode_size_5",
++    "function": "z85_encode",
++    "inputs": {"data": [1, 2, 3, 4, 5]},
++    "expected_behavior": "exception",
++    "expected_exception_type": "zmq::error_t",
++    "note": "z85_encode with 5 bytes (not multiple of 4) - should throw zmq::error_t"
++})
++
++cases.append({
++    "case_id": "z85_encode_valid_4",
++    "function": "z85_encode",
++    "inputs": {"data": [1, 2, 3, 4]},
++    "expected_behavior": "success",
++    "expected_exception_type": "",
++    "note": "z85_encode with 4 bytes (minimum valid) - should succeed"
++})
++
++cases.append({
++    "case_id": "z85_encode_valid_8",
++    "function": "z85_encode",
++    "inputs": {"data": [1, 2, 3, 4, 5, 6, 7, 8]},
++    "expected_behavior": "success",
++    "expected_exception_type": "",
++    "note": "z85_encode with 8 bytes (valid) - should succeed"
++})
++
++# ============================================================
++# z85_decode tests
++# ============================================================
++cases.append({
++    "case_id": "z85_decode_empty",
++    "function": "z85_decode",
++    "inputs": {"encoded": ""},
++    "expected_behavior": "exception",
++    "expected_exception_type": "zmq::error_t",
++    "note": "z85_decode with empty string - should throw zmq::error_t"
++})
++
++cases.append({
++    "case_id": "z85_decode_size_1",
++    "function": "z85_decode",
++    "inputs": {"encoded": "a"},
++    "expected_behavior": "exception",
++    "expected_exception_type": "zmq::error_t",
++    "note": "z85_decode with 1 char (not multiple of 5) - should throw zmq::error_t"
++})
++
++cases.append({
++    "case_id": "z85_decode_size_4",
++    "function": "z85_decode",
++    "inputs": {"encoded": "abcd"},
++    "expected_behavior": "exception",
++    "expected_exception_type": "zmq::error_t",
++    "note": "z85_decode with 4 chars (not multiple of 5) - should throw zmq::error_t"
++})
++
++cases.append({
++    "case_id": "z85_decode_size_6",
++    "function": "z85_decode",
++    "inputs": {"encoded": "abcdef"},
++    "expected_behavior": "exception",
++    "expected_exception_type": "zmq::error_t",
++    "note": "z85_decode with 6 chars (not multiple of 5) - should throw zmq::error_t"
++})
++
++cases.append({
++    "case_id": "z85_decode_invalid_chars",
++    "function": "z85_decode",
++    "inputs": {"encoded": "!!!!!"},
++    "expected_behavior": "exception",
++    "expected_exception_type": "zmq::error_t",
++    "note": "z85_decode with valid length but invalid Z85 chars - should throw zmq::error_t"
++})
++
++cases.append({
++    "case_id": "z85_decode_valid_8",
++    "function": "z85_decode",
++    "inputs": {"encoded": "0rJua1Qkhq"},
++    "expected_behavior": "success",
++    "expected_exception_type": "",
++    "expected_decoded": [1, 2, 3, 4, 5, 6, 7, 8],
++    "note": "z85_decode with valid 10-char string - should return [1,2,3,4,5,6,7,8]"
++})
++
++# ============================================================
++# z85 round-trip tests
++# ============================================================
++# Round-trip: encode then decode should give back original data
++for size, label in [(0, "empty"), (4, "size4"), (8, "size8"), (12, "size12"), (16, "size16")]:
++    data = list(range(1, size + 1)) if size > 0 else []
++    cases.append({
++        "case_id": f"z85_roundtrip_{label}",
++        "function": "z85_roundtrip",
++        "inputs": {"data": data},
++        "expected_behavior": "success",
++        "expected_exception_type": "",
++        "note": f"z85 round-trip with {label} data - decode(encode(data)) should equal data"
++    })
++
++# Round-trip with all zeros
++cases.append({
++    "case_id": "z85_roundtrip_all_zeros",
++    "function": "z85_roundtrip",
++    "inputs": {"data": [0, 0, 0, 0]},
++    "expected_behavior": "success",
++    "expected_exception_type": "",
++    "note": "z85 round-trip with all-zeros data"
++})
++
++# Round-trip with all 0xFF
++cases.append({
++    "case_id": "z85_roundtrip_all_ff",
++    "function": "z85_roundtrip",
++    "inputs": {"data": [255, 255, 255, 255]},
++    "expected_behavior": "success",
++    "expected_exception_type": "",
++    "note": "z85 round-trip with all-0xFF data"
++})
++
++# ============================================================
++# curve_keypair round-trip test
++# ============================================================
++cases.append({
++    "case_id": "curve_keypair_roundtrip",
++    "function": "curve_keypair_roundtrip",
++    "inputs": {},
++    "expected_behavior": "success",
++    "expected_exception_type": "",
++    "note": "curve_keypair round-trip: curve_public(secret) should equal public"
++})
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++with open(CORPUS_FILE, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} test cases in {CORPUS_FILE}")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,332 @@
++// BRATA Replay Harness for CURVE/Z85 API functions
++// Reads corpus.jsonl, calls the specified function, writes case_results.jsonl
++#include <zmq.hpp>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdint>
++#include <cstring>
++#include <sys/stat.h>
++
++static std::string json_escape(const std::string &s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++static std::string vec_to_json(const std::vector<uint8_t> &v)
++{
++    std::string out = "[";
++    for (size_t i = 0; i < v.size(); ++i) {
++        if (i > 0) out += ",";
++        out += std::to_string(static_cast<int>(v[i]));
++    }
++    out += "]";
++    return out;
++}
++
++static std::string find_string_value(const std::string &line, const std::string &key)
++{
++    std::string search = "\"" + key + "\":\"";
++    auto pos = line.find(search);
++    if (pos == std::string::npos)
++        return "";
++    pos += search.size();
++    std::string val;
++    while (pos < line.size() && line[pos] != '"') {
++        if (line[pos] == '\\' && pos + 1 < line.size()) {
++            val += line[pos + 1];
++            pos += 2;
++        } else {
++            val += line[pos];
++            ++pos;
++        }
++    }
++    return val;
++}
++
++static std::string find_array_value(const std::string &line, const std::string &key)
++{
++    std::string search = "\"" + key + "\":[";
++    auto pos = line.find(search);
++    if (pos == std::string::npos)
++        return "[]";
++    pos += search.size() - 1;
++    size_t end = line.find(']', pos);
++    if (end == std::string::npos)
++        return "[]";
++    return line.substr(pos, end - pos + 1);
++}
++
++static std::vector<uint8_t> parse_json_int_array(const std::string &s)
++{
++    std::vector<uint8_t> result;
++    if (s.empty() || s == "[]")
++        return result;
++    std::string cleaned;
++    for (char c : s) {
++        if (c == '[' || c == ']' || c == ' ')
++            continue;
++        cleaned += c;
++    }
++    if (cleaned.empty())
++        return result;
++    std::istringstream iss(cleaned);
++    std::string token;
++    while (std::getline(iss, token, ',')) {
++        if (token.empty()) continue;
++        result.push_back(static_cast<uint8_t>(std::stoi(token)));
++    }
++    return result;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    std::string serialized_outputs;
++    std::string numeric_outputs;
++};
++
++static std::string result_to_json(const CaseResult &cr)
++{
++    std::string out = "{";
++    out += "\"case_id\":\"" + json_escape(cr.case_id) + "\",";
++    out += "\"ok\":" + std::string(cr.ok ? "true" : "false") + ",";
++    out += "\"exit_code\":" + std::to_string(cr.exit_code) + ",";
++    out += "\"status\":\"" + json_escape(cr.status) + "\"";
++    if (!cr.exception_type.empty())
++        out += ",\"exception_type\":\"" + json_escape(cr.exception_type) + "\"";
++    if (!cr.exception_msg.empty())
++        out += ",\"exception_msg\":\"" + json_escape(cr.exception_msg) + "\"";
++    if (!cr.serialized_outputs.empty())
++        out += ",\"serialized_outputs\":" + cr.serialized_outputs;
++    if (!cr.numeric_outputs.empty())
++        out += ",\"numeric_outputs\":" + cr.numeric_outputs;
++    out += "}";
++    return out;
++}
++
++int main()
++{
++    // Write to both relative and absolute paths to ensure framework can find it
++    mkdir("brata_results", 0755);
++    mkdir("/home/cppzmq/brata_results", 0755);
++
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        corpus.open("/home/cppzmq/brata_corpus/corpus.jsonl");
++    }
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: cannot open corpus file" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results("brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        results.open("/home/cppzmq/brata_results/case_results.jsonl");
++    }
++    if (!results.is_open()) {
++        std::cerr << "ERROR: cannot open results file" << std::endl;
++        return 1;
++    }
++    std::string line;
++    int case_count = 0;
++    while (std::getline(corpus, line)) {
++        if (line.empty())
++            continue;
++
++        std::string func = find_string_value(line, "function");
++        std::string case_id = find_string_value(line, "case_id");
++
++        CaseResult cr;
++        cr.case_id = case_id;
++        cr.ok = true;
++        cr.exit_code = 0;
++        cr.status = "pass";
++
++        try {
++            if (func == "curve_keypair") {
++#ifdef ZMQ_HAVE_CURVE
++                auto keys = zmq::curve_keypair();
++                std::string pub = keys.first;
++                std::string sec = keys.second;
++                cr.serialized_outputs = "{\"public_key\":\"" + json_escape(pub) + "\",\"secret_key\":\"" + json_escape(sec) + "\"}";
++                if (pub.empty() || sec.empty()) {
++                    cr.ok = false;
++                    cr.status = "fail";
++                    cr.exception_msg = "empty key returned";
++                }
++#else
++                cr.ok = false;
++                cr.status = "error";
++                cr.exception_type = "ZMQ_HAVE_CURVE";
++                cr.exception_msg = "ZMQ_HAVE_CURVE not defined";
++#endif
++            } else if (func == "curve_public") {
++                std::string secret = find_string_value(line, "secret");
++#ifdef ZMQ_HAVE_CURVE
++                auto pub = zmq::curve_public(secret);
++                cr.serialized_outputs = "{\"public_key\":\"" + json_escape(pub) + "\"}";
++#else
++                cr.ok = false;
++                cr.status = "error";
++                cr.exception_type = "ZMQ_HAVE_CURVE";
++                cr.exception_msg = "ZMQ_HAVE_CURVE not defined";
++#endif
++            } else if (func == "z85_encode") {
++                std::string data_str = find_array_value(line, "data");
++                auto data = parse_json_int_array(data_str);
++                auto encoded = zmq::z85_encode(data);
++                cr.serialized_outputs = "{\"encoded\":\"" + json_escape(encoded) + "\"}";
++                cr.numeric_outputs = "{\"input_size\":" + std::to_string(data.size()) + ",\"output_size\":" + std::to_string(encoded.size()) + "}";
++            } else if (func == "z85_decode") {
++                std::string encoded = find_string_value(line, "encoded");
++                auto decoded = zmq::z85_decode(encoded);
++                cr.serialized_outputs = "{\"decoded\":" + vec_to_json(decoded) + "}";
++                cr.numeric_outputs = "{\"output_size\":" + std::to_string(decoded.size()) + "}";
++            } else if (func == "z85_roundtrip") {
++                std::string data_str = find_array_value(line, "data");
++                auto original = parse_json_int_array(data_str);
++                if (original.size() % 4 == 0 && original.size() > 0) {
++                    auto encoded = zmq::z85_encode(original);
++                    auto decoded = zmq::z85_decode(encoded);
++                    bool match = (original.size() == decoded.size() &&
++                                  memcmp(original.data(), decoded.data(), original.size()) == 0);
++                    cr.serialized_outputs = "{\"original\":" + vec_to_json(original) +
++                                            ",\"encoded\":\"" + json_escape(encoded) +
++                                            "\",\"decoded\":" + vec_to_json(decoded) +
++                                            ",\"match\":" + (match ? "true" : "false") + "}";
++                    if (!match) {
++                        cr.ok = false;
++                        cr.status = "fail";
++                        cr.exception_msg = "round-trip mismatch";
++                    }
++                } else {
++                    cr.ok = false;
++                    cr.status = "error";
++                    cr.exception_msg = "data size not multiple of 4 or empty for round-trip";
++                }
++            } else if (func == "curve_keypair_roundtrip") {
++#ifdef ZMQ_HAVE_CURVE
++                auto keys = zmq::curve_keypair();
++                std::string pub = keys.first;
++                std::string sec = keys.second;
++                auto derived_pub = zmq::curve_public(sec);
++                bool match = (pub == derived_pub);
++                cr.serialized_outputs = "{\"public_key\":\"" + json_escape(pub) +
++                                        "\",\"secret_key\":\"" + json_escape(sec) +
++                                        "\",\"derived_public\":\"" + json_escape(derived_pub) +
++                                        "\",\"match\":" + (match ? "true" : "false") + "}";
++                if (!match) {
++                    cr.ok = false;
++                    cr.status = "fail";
++                    cr.exception_msg = "curve_public(secret) != public_key";
++                }
++#else
++                cr.ok = false;
++                cr.status = "error";
++                cr.exception_type = "ZMQ_HAVE_CURVE";
++                cr.exception_msg = "ZMQ_HAVE_CURVE not defined";
++#endif
++            } else if (func == "check_ci_config") {
++                // Read CI config file and check coverage entry uses g++-11
++                std::ifstream ci_file("/home/cppzmq/.github/workflows/ci.yml");
++                if (!ci_file.is_open()) {
++                    cr.ok = false;
++                std::ifstream ci_file(".github/workflows/ci.yml");
++                    cr.exception_msg = "cannot open .github/workflows/ci.yml";
++                } else {
++                    std::string ci_content((std::istreambuf_iterator<char>(ci_file)),
++                                            std::istreambuf_iterator<char>());
++                    // Check that the coverage entry has cxx: g++-11
++                    // The golden patch changes the coverage entry from gcc-9/g++-9 to gcc-11/g++-11
++                    // The mutant rule_4 changes it to gcc-11/g++-9
++                    bool has_gpp11 = (ci_content.find("cxx: \"g++-11\"") != std::string::npos);
++                    bool has_gpp9 = (ci_content.find("cxx: \"g++-9\"") != std::string::npos);
++                    cr.serialized_outputs = "{\"has_gpp11\":" + std::string(has_gpp11 ? "true" : "false") +
++                                            ",\"has_gpp9\":" + std::string(has_gpp9 ? "true" : "false") + "}";
++                    // The golden patch should have g++-11 (not g++-9) in the coverage entry
++                    if (!has_gpp11 || has_gpp9) {
++                        cr.ok = false;
++                        cr.status = "fail";
++                        cr.exception_msg = "CI config coverage entry does not use g++-11 as expected";
++                    }
++                }
++            } else {
++                cr.ok = false;
++                cr.status = "error";
++                cr.exception_msg = "unknown function: " + func;
++            }
++        } catch (const zmq::error_t &e) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "fail";
++            cr.exception_type = "zmq::error_t";
++            cr.exception_msg = e.what();
++        } catch (const std::runtime_error &e) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "fail";
++            cr.exception_type = "std::runtime_error";
++            cr.exception_msg = e.what();
++        } catch (const std::exception &e) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "fail";
++            cr.exception_type = "std::exception";
++            cr.exception_msg = e.what();
++        } catch (...) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "fail";
++            cr.exception_type = "unknown";
++            cr.exception_msg = "unknown exception";
++        }
++
++        results << result_to_json(cr) << "\n";
++        ++case_count;
++    }
++    std::cout << "Processed " << case_count << " cases" << std::endl;
++
++    results.flush();
++    results.close();
++
++    // Verify the results file was written
++    std::ifstream verify("brata_results/case_results.jsonl");
++    if (verify.is_open()) {
++        std::string first_line;
++        std::getline(verify, first_line);
++        std::cout << "Results file first line: " << first_line.substr(0, 80) << "..." << std::endl;
++    } else {
++        std::cerr << "ERROR: results file not found after write!" << std::endl;
++        return 1;
++    }
++
++    return 0;
++}

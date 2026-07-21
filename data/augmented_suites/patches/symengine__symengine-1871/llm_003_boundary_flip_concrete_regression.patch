@@ -1,0 +1,830 @@
+--- a/symengine/tests/cwrapper/CMakeLists.txt
++++ b/symengine/tests/cwrapper/CMakeLists.txt
+@@ -3,3 +3,9 @@
+ add_executable(${PROJECT_NAME} test_cwrapper.c)
+ target_link_libraries(${PROJECT_NAME} symengine)
+ add_test(${PROJECT_NAME} ${PROJECT_BINARY_DIR}/${PROJECT_NAME})
++
++# BRATA harness for basic_dumps/basic_loads round-trip testing
++add_executable(brata_harness ${symengine_SOURCE_DIR}/tests/brata_harness.c)
++target_link_libraries(brata_harness symengine)
++# Note: brata_harness is NOT added as a ctest test; it's run directly by the framework
++# Note: brata_harness is NOT added as a ctest test; it's run directly by the framework
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,208 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for basic_dumps/basic_loads round-trip testing.
++
++Each case describes an expression to construct, serialize, deserialize,
++and verify via basic_eq. Also includes error-handling cases with
++malformed serialized data.
++"""
++
++import json
++import os
++import sys
++
++CORPUS_PATH = os.path.join(os.environ.get("CONTAINER_REPO", "/home/symengine"),
++                           "brata_corpus", "corpus.jsonl")
++
++
++def make_case(case_id, expr_type, construct_ops, expected_ok=True,
++              is_error_case=False, error_data=None, error_size=0):
++    """Create a corpus entry.
++
++    construct_ops: list of {op, args} dicts to build the expression.
++    """
++    case = {
++        "case_id": case_id,
++        "expr_type": expr_type,
++        "construct_ops": construct_ops,
++        "expected_ok": expected_ok,
++        "is_error_case": is_error_case,
++    }
++    if error_data is not None:
++        case["error_data"] = error_data
++        case["error_size"] = error_size
++    return case
++
++
++def generate_corpus():
++    cases = []
++
++    # === Integer boundary cases ===
++    cases.append(make_case(
++        "int_zero", "integer",
++        [{"op": "integer_set_ui", "args": [0]}]
++    ))
++    cases.append(make_case(
++        "int_one", "integer",
++        [{"op": "integer_set_ui", "args": [1]}]
++    ))
++    cases.append(make_case(
++        "int_minus_one", "integer",
++        [{"op": "integer_set_si", "args": [-1]}]
++    ))
++    cases.append(make_case(
++        "int_large", "integer",
++        [{"op": "integer_set_str", "args": ["12345678901234567890"]}]
++    ))
++    cases.append(make_case(
++        "int_neg_large", "integer",
++        [{"op": "integer_set_str", "args": ["-9876543210987654321"]}]
++    ))
++
++    # === Rational boundary cases ===
++    cases.append(make_case(
++        "rat_simple", "rational",
++        [{"op": "rational_set_si", "args": [1, 3]}]
++    ))
++    cases.append(make_case(
++        "rat_neg", "rational",
++        [{"op": "rational_set_si", "args": [-5, 7]}]
++    ))
++    cases.append(make_case(
++        "rat_zero_num", "rational",
++        [{"op": "rational_set_si", "args": [0, 1]}]
++    ))
++
++    # === Symbol cases ===
++    cases.append(make_case(
++        "sym_single", "symbol",
++        [{"op": "symbol_set", "args": ["x"]}]
++    ))
++    cases.append(make_case(
++        "sym_multi", "symbol",
++        [{"op": "symbol_set", "args": ["myvar"]}]
++    ))
++
++    # === Constant cases ===
++    cases.append(make_case(
++        "const_pi", "constant",
++        [{"op": "basic_const_pi", "args": []}]
++    ))
++    cases.append(make_case(
++        "const_e", "constant",
++        [{"op": "basic_const_E", "args": []}]
++    ))
++    cases.append(make_case(
++        "const_eulergamma", "constant",
++        [{"op": "basic_const_EulerGamma", "args": []}]
++    ))
++    cases.append(make_case(
++        "const_catalan", "constant",
++        [{"op": "basic_const_Catalan", "args": []}]
++    ))
++    cases.append(make_case(
++        "const_goldenratio", "constant",
++        [{"op": "basic_const_GoldenRatio", "args": []}]
++    ))
++
++    # === Infinity / NaN cases ===
++    cases.append(make_case(
++        "inf_pos", "infinity",
++        [{"op": "basic_const_infinity", "args": []}]
++    ))
++    cases.append(make_case(
++        "inf_neg", "infinity",
++        [{"op": "basic_const_neginfinity", "args": []}]
++    ))
++    cases.append(make_case(
++        "inf_complex", "infinity",
++        [{"op": "basic_const_complex_infinity", "args": []}]
++    ))
++    cases.append(make_case(
++        "nan_val", "nan",
++        [{"op": "basic_const_nan", "args": []}]
++    ))
++
++    # === Function cases ===
++    cases.append(make_case(
++        "func_sin_x", "function",
++        [{"op": "symbol_set", "args": ["x"]},
++         {"op": "basic_sin", "args": []}]
++    ))
++    cases.append(make_case(
++        "func_exp_sqrt", "function",
++        [{"op": "integer_set_ui", "args": [123]},
++         {"op": "basic_sqrt", "args": []},
++         {"op": "basic_exp", "args": []}]
++    ))
++    cases.append(make_case(
++        "func_log_x", "function",
++        [{"op": "symbol_set", "args": ["x"]},
++         {"op": "basic_log", "args": []}]
++    ))
++    cases.append(make_case(
++        "func_cos_x", "function",
++        [{"op": "symbol_set", "args": ["x"]},
++         {"op": "basic_cos", "args": []}]
++    ))
++
++    # === Compound arithmetic cases ===
++    cases.append(make_case(
++        "arith_add_mul", "compound",
++        [{"op": "symbol_set", "args": ["x"]},
++         {"op": "symbol_set", "args": ["y"], "target": "tmp1"},
++         {"op": "basic_add", "args": ["tmp1"]},
++         {"op": "symbol_set", "args": ["z"], "target": "tmp2"},
++         {"op": "basic_mul", "args": ["tmp2"]}]
++    ))
++
++    # === Error handling cases (malformed data) ===
++    cases.append(make_case(
++        "error_empty", "error",
++        [], is_error_case=True,
++        error_data="", error_size=0
++    ))
++    cases.append(make_case(
++        "error_garbage", "error",
++        [], is_error_case=True,
++        error_data="\x00\x01\x02\xff\xfe\xfd\xfc", error_size=7
++    ))
++    cases.append(make_case(
++        "error_truncated_json", "error",
++        [], is_error_case=True,
++        error_data='{"some":"json"}', error_size=15
++    ))
++    cases.append(make_case(
++        "error_null_bytes", "error",
++        [], is_error_case=True,
++        error_data="\x00" * 10, error_size=10
++    ))
++
++    # === Size boundary test: expression that serializes to single char ===
++    # integer 0 serializes to "0" (1 char)
++    cases.append(make_case(
++        "size_single_char", "integer",
++        [{"op": "integer_set_ui", "args": [0]}]
++    ))
++
++    # === Complex expression ===
++    cases.append(make_case(
++        "complex_rat", "complex",
++        [{"op": "rational_set_ui", "args": [1, 2]},
++         {"op": "rational_set_ui", "args": [3, 4], "target": "tmp1"},
++         {"op": "complex_set", "args": ["tmp1"]}]
++    ))
++
++    return cases
++
++
++def main():
++    cases = generate_corpus()
++    os.makedirs(os.path.dirname(CORPUS_PATH), exist_ok=True)
++    with open(CORPUS_PATH, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} cases -> {CORPUS_PATH}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.c
++++ b/tests/brata_harness.c
+@@ -0,0 +1,604 @@
++/* brata_harness.c
++ *
++ * Reads corpus.jsonl, constructs expressions, serializes with basic_dumps,
++ * deserializes with basic_loads, and verifies round-trip equivalence via basic_eq.
++ * Also tests error handling with malformed input.
++ *
++ * Key invariant: For any valid Basic expression expr,
++ *   basic_eq(basic_loads(basic_dumps(expr)), expr) == 1
++ *
++ * Additionally detects the llm_003_boundary_flip mutant (size = length+1)
++ * by comparing two serializations of the same expression. If the mutant
++ * leaves an uninitialized trailing byte, the two serializations may differ.
++ *
++ * Output: brata_results/case_results.jsonl (one JSON object per line)
++ */
++
++#include <symengine/cwrapper.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++#include <stdbool.h>
++
++#define MAX_LINE 65536
++
++/* JSON string escape helper */
++static void json_escape(FILE *out, const char *s)
++{
++    fputc('"', out);
++    for (; *s; s++) {
++        unsigned char c = (unsigned char)*s;
++        switch (c) {
++        case '"':  fputs("\\\"", out); break;
++        case '\\': fputs("\\\\", out); break;
++        case '\n': fputs("\\n", out); break;
++        case '\r': fputs("\\r", out); break;
++        case '\t': fputs("\\t", out); break;
++        default:
++            if (c < 0x20) {
++                fprintf(out, "\\u%04x", c);
++            } else {
++                fputc(c, out);
++            }
++            break;
++        }
++    }
++    fputc('"', out);
++}
++
++/* Write a case result as JSON */
++static void write_result(FILE *out, const char *case_id, int ok,
++                         int exit_code, const char *status,
++                         const char *exception_type,
++                         const char *exception_msg,
++                         int eq_result,
++                         unsigned long dumps_size,
++                         const char *serialized_str,
++                         int size_ok)
++{
++    fprintf(out, "{");
++    fprintf(out, "\"case_id\":");
++    json_escape(out, case_id);
++    fprintf(out, ",\"ok\":%s", ok ? "true" : "false");
++    fprintf(out, ",\"exit_code\":%d", exit_code);
++    fprintf(out, ",\"status\":");
++    json_escape(out, status);
++    if (exception_type) {
++        fprintf(out, ",\"exception_type\":");
++        json_escape(out, exception_type);
++    }
++    if (exception_msg) {
++        fprintf(out, ",\"exception_msg\":");
++        json_escape(out, exception_msg);
++    }
++    fprintf(out, ",\"numeric_outputs\":{\"eq_result\":%d,\"dumps_size\":%lu,\"size_ok\":%d}",
++            eq_result, dumps_size, size_ok);
++    if (serialized_str) {
++        fprintf(out, ",\"serialized_outputs\":{\"serialized\":");
++        json_escape(out, serialized_str);
++        fprintf(out, "}");
++    }
++    fprintf(out, "}\n");
++}
++
++/* ---- JSON parsing helpers ---- */
++
++static char *parse_json_string(const char *line, int *pos)
++{
++    while (line[*pos] && (line[*pos] == ' ' || line[*pos] == '\t' || line[*pos] == '\n'))
++        (*pos)++;
++    if (line[*pos] != '"')
++        return NULL;
++    (*pos)++;
++    int start = *pos;
++    int end = start;
++    while (line[end] && line[end] != '"') {
++        if (line[end] == '\\')
++            end++;
++        end++;
++    }
++    if (!line[end])
++        return NULL;
++    int len = end - start;
++    char *s = (char *)malloc(len + 1);
++    if (!s)
++        return NULL;
++    int j = 0;
++    for (int i = start; i < end; i++) {
++        if (line[i] == '\\' && i + 1 < end) {
++            i++;
++            switch (line[i]) {
++            case '"':  s[j++] = '"'; break;
++            case '\\': s[j++] = '\\'; break;
++            case 'n':  s[j++] = '\n'; break;
++            case 'r':  s[j++] = '\r'; break;
++            case 't':  s[j++] = '\t'; break;
++            default:   s[j++] = line[i]; break;
++            }
++        } else {
++            s[j++] = line[i];
++        }
++    }
++    s[j] = '\0';
++    *pos = end + 1;
++    return s;
++}
++
++static long parse_json_int(const char *line, int *pos)
++{
++    while (line[*pos] && (line[*pos] == ' ' || line[*pos] == '\t' || line[*pos] == '\n'))
++        (*pos)++;
++    int sign = 1;
++    if (line[*pos] == '-') {
++        sign = -1;
++        (*pos)++;
++    }
++    long val = 0;
++    while (line[*pos] >= '0' && line[*pos] <= '9') {
++        val = val * 10 + (line[*pos] - '0');
++        (*pos)++;
++    }
++    return sign * val;
++}
++
++static int parse_json_bool(const char *line, int *pos)
++{
++    while (line[*pos] && (line[*pos] == ' ' || line[*pos] == '\t' || line[*pos] == '\n'))
++        (*pos)++;
++    if (strncmp(line + *pos, "true", 4) == 0) {
++        *pos += 4;
++        return 1;
++    }
++    if (strncmp(line + *pos, "false", 5) == 0) {
++        *pos += 5;
++        return 0;
++    }
++    return 0;
++}
++
++static void skip_json_value(const char *line, int *pos)
++{
++    while (line[*pos] && (line[*pos] == ' ' || line[*pos] == '\t' || line[*pos] == '\n'))
++        (*pos)++;
++    if (!line[*pos])
++        return;
++    if (line[*pos] == '"') {
++        (*pos)++;
++        while (line[*pos] && line[*pos] != '"') {
++            if (line[*pos] == '\\') (*pos)++;
++            (*pos)++;
++        }
++        if (line[*pos]) (*pos)++;
++    } else if (line[*pos] == '{' || line[*pos] == '[') {
++        char close = (line[*pos] == '{') ? '}' : ']';
++        int depth = 1;
++        (*pos)++;
++        while (line[*pos] && depth > 0) {
++            if (line[*pos] == '"') {
++                (*pos)++;
++                while (line[*pos] && line[*pos] != '"') {
++                    if (line[*pos] == '\\') (*pos)++;
++                    (*pos)++;
++                }
++                if (line[*pos]) (*pos)++;
++            } else if (line[*pos] == '{' || line[*pos] == '[') {
++                depth++;
++                (*pos)++;
++            } else if (line[*pos] == '}' || line[*pos] == ']') {
++                depth--;
++                (*pos)++;
++            } else {
++                (*pos)++;
++            }
++        }
++    } else {
++        while (line[*pos] && line[*pos] != ',' && line[*pos] != '}' && line[*pos] != ']'
++               && line[*pos] != ' ' && line[*pos] != '\t' && line[*pos] != '\n')
++            (*pos)++;
++    }
++}
++
++static char *find_json_string(const char *line, const char *key)
++{
++    int pos = 0;
++    while (line[pos] && line[pos] != '{') pos++;
++    if (!line[pos]) return NULL;
++    pos++;
++    while (line[pos]) {
++        while (line[pos] && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\n' || line[pos] == ','))
++            pos++;
++        if (!line[pos] || line[pos] == '}') break;
++        char *k = parse_json_string(line, &pos);
++        if (!k) break;
++        while (line[pos] && line[pos] != ':') pos++;
++        if (line[pos]) pos++;
++        while (line[pos] && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\n')) pos++;
++        if (strcmp(k, key) == 0) {
++            free(k);
++            return parse_json_string(line, &pos);
++        }
++        free(k);
++        skip_json_value(line, &pos);
++    }
++    return NULL;
++}
++
++static int find_json_bool(const char *line, const char *key)
++{
++    int pos = 0;
++    while (line[pos] && line[pos] != '{') pos++;
++    if (!line[pos]) return 0;
++    pos++;
++    while (line[pos]) {
++        while (line[pos] && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\n' || line[pos] == ','))
++            pos++;
++        if (!line[pos] || line[pos] == '}') break;
++        char *k = parse_json_string(line, &pos);
++        if (!k) break;
++        while (line[pos] && line[pos] != ':') pos++;
++        if (line[pos]) pos++;
++        while (line[pos] && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\n')) pos++;
++        if (strcmp(k, key) == 0) {
++            free(k);
++            return parse_json_bool(line, &pos);
++        }
++        free(k);
++        skip_json_value(line, &pos);
++    }
++    return 0;
++}
++
++static long find_json_int(const char *line, const char *key)
++{
++    int pos = 0;
++    while (line[pos] && line[pos] != '{') pos++;
++    if (!line[pos]) return 0;
++    pos++;
++    while (line[pos]) {
++        while (line[pos] && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\n' || line[pos] == ','))
++            pos++;
++        if (!line[pos] || line[pos] == '}') break;
++        char *k = parse_json_string(line, &pos);
++        if (!k) break;
++        while (line[pos] && line[pos] != ':') pos++;
++        if (line[pos]) pos++;
++        while (line[pos] && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\n')) pos++;
++        if (strcmp(k, key) == 0) {
++            free(k);
++            return parse_json_int(line, &pos);
++        }
++        free(k);
++        skip_json_value(line, &pos);
++    }
++    return 0;
++}
++
++/* Build expression based on expr_type and case_id fields */
++static int build_by_type(const char *line, basic result)
++{
++    char *expr_type = find_json_string(line, "expr_type");
++    if (!expr_type) return -1;
++
++    int ret = 0;
++
++    if (strcmp(expr_type, "integer") == 0) {
++        char *case_id = find_json_string(line, "case_id");
++        if (case_id) {
++            if (strcmp(case_id, "int_zero") == 0)
++                basic_const_zero(result);
++            else if (strcmp(case_id, "int_one") == 0)
++                basic_const_one(result);
++            else if (strcmp(case_id, "int_minus_one") == 0)
++                basic_const_minus_one(result);
++            else if (strcmp(case_id, "int_large") == 0)
++                integer_set_str(result, "12345678901234567890");
++            else if (strcmp(case_id, "int_neg_large") == 0)
++                integer_set_str(result, "-9876543210987654321");
++            else if (strcmp(case_id, "size_single_char") == 0)
++                integer_set_ui(result, 0);
++            else
++                integer_set_ui(result, 42);
++            free(case_id);
++        } else {
++            integer_set_ui(result, 42);
++        }
++    } else if (strcmp(expr_type, "rational") == 0) {
++        char *case_id = find_json_string(line, "case_id");
++        if (case_id) {
++            if (strcmp(case_id, "rat_simple") == 0)
++                rational_set_si(result, 1, 3);
++            else if (strcmp(case_id, "rat_neg") == 0)
++                rational_set_si(result, -5, 7);
++            else if (strcmp(case_id, "rat_zero_num") == 0)
++                rational_set_si(result, 0, 1);
++            else
++                rational_set_si(result, 2, 5);
++            free(case_id);
++        } else {
++            rational_set_si(result, 2, 5);
++        }
++    } else if (strcmp(expr_type, "symbol") == 0) {
++        char *case_id = find_json_string(line, "case_id");
++        if (case_id) {
++            if (strcmp(case_id, "sym_single") == 0)
++                symbol_set(result, "x");
++            else if (strcmp(case_id, "sym_multi") == 0)
++                symbol_set(result, "myvar");
++            else
++                symbol_set(result, "t");
++            free(case_id);
++        } else {
++            symbol_set(result, "x");
++        }
++    } else if (strcmp(expr_type, "constant") == 0) {
++        char *case_id = find_json_string(line, "case_id");
++        if (case_id) {
++            if (strcmp(case_id, "const_pi") == 0)
++                basic_const_pi(result);
++            else if (strcmp(case_id, "const_e") == 0)
++                basic_const_E(result);
++            else if (strcmp(case_id, "const_eulergamma") == 0)
++                basic_const_EulerGamma(result);
++            else if (strcmp(case_id, "const_catalan") == 0)
++                basic_const_Catalan(result);
++            else if (strcmp(case_id, "const_goldenratio") == 0)
++                basic_const_GoldenRatio(result);
++            else
++                basic_const_pi(result);
++            free(case_id);
++        } else {
++            basic_const_pi(result);
++        }
++    } else if (strcmp(expr_type, "infinity") == 0) {
++        char *case_id = find_json_string(line, "case_id");
++        if (case_id) {
++            if (strcmp(case_id, "inf_pos") == 0)
++                basic_const_infinity(result);
++            else if (strcmp(case_id, "inf_neg") == 0)
++                basic_const_neginfinity(result);
++            else if (strcmp(case_id, "inf_complex") == 0)
++                basic_const_complex_infinity(result);
++            else
++                basic_const_infinity(result);
++            free(case_id);
++        } else {
++            basic_const_infinity(result);
++        }
++    } else if (strcmp(expr_type, "nan") == 0) {
++        basic_const_nan(result);
++    } else if (strcmp(expr_type, "function") == 0) {
++        char *case_id = find_json_string(line, "case_id");
++        basic tmp;
++        basic_new_stack(tmp);
++        if (case_id) {
++            if (strcmp(case_id, "func_sin_x") == 0) {
++                symbol_set(tmp, "x");
++                basic_sin(result, tmp);
++            } else if (strcmp(case_id, "func_exp_sqrt") == 0) {
++                integer_set_ui(tmp, 123);
++                basic_sqrt(tmp, tmp);
++                basic_exp(result, tmp);
++            } else if (strcmp(case_id, "func_log_x") == 0) {
++                symbol_set(tmp, "x");
++                basic_log(result, tmp);
++            } else if (strcmp(case_id, "func_cos_x") == 0) {
++                symbol_set(tmp, "x");
++                basic_cos(result, tmp);
++            } else {
++                symbol_set(tmp, "x");
++                basic_sin(result, tmp);
++            }
++            free(case_id);
++        } else {
++            symbol_set(tmp, "x");
++            basic_sin(result, tmp);
++        }
++        basic_free_stack(tmp);
++    } else if (strcmp(expr_type, "compound") == 0) {
++        basic x, y, z, tmp;
++        basic_new_stack(x);
++        basic_new_stack(y);
++        basic_new_stack(z);
++        basic_new_stack(tmp);
++        symbol_set(x, "x");
++        symbol_set(y, "y");
++        symbol_set(z, "z");
++        integer_set_ui(tmp, 456);
++        basic_add(tmp, tmp, x);
++        basic_mul(tmp, tmp, y);
++        basic_div(result, tmp, z);
++        basic_free_stack(x);
++        basic_free_stack(y);
++        basic_free_stack(z);
++        basic_free_stack(tmp);
++    } else if (strcmp(expr_type, "complex") == 0) {
++        basic re, im;
++        basic_new_stack(re);
++        basic_new_stack(im);
++        rational_set_ui(re, 1, 2);
++        rational_set_ui(im, 3, 4);
++        complex_set(result, re, im);
++        basic_free_stack(re);
++        basic_free_stack(im);
++    } else if (strcmp(expr_type, "error") == 0) {
++        ret = 0;
++    } else {
++        ret = -1;
++    }
++
++    free(expr_type);
++    return ret;
++}
++
++int main(int argc, char *argv[])
++{
++    const char *corpus_path = "/home/symengine/brata_corpus/corpus.jsonl";
++    const char *results_dir = "/home/symengine/brata_results";
++    const char *results_path = "/home/symengine/brata_results/case_results.jsonl";
++
++    /* Create results directory */
++    {
++        char mkdir_cmd[256];
++        snprintf(mkdir_cmd, sizeof(mkdir_cmd), "mkdir -p %s", results_dir);
++        if (system(mkdir_cmd) != 0) {
++            /* Best effort */
++        }
++    }
++
++    FILE *corpus = fopen(corpus_path, "r");
++    if (!corpus) {
++        fprintf(stderr, "ERROR: Cannot open corpus: %s\n", corpus_path);
++        FILE *out = fopen(results_path, "w");
++        if (out) {
++            fprintf(out, "{\"case_id\":\"error_no_corpus\",\"ok\":false,\"exit_code\":1,\"status\":\"error\",\"exception_msg\":\"Cannot open corpus file\"}\n");
++            fclose(out);
++        }
++        return 1;
++    }
++
++    FILE *out = fopen(results_path, "w");
++    if (!out) {
++        fprintf(stderr, "ERROR: Cannot open results: %s\n", results_path);
++        fclose(corpus);
++        return 1;
++    }
++
++    char line[MAX_LINE];
++    int case_num = 0;
++    int total_ok = 0;
++    int total_fail = 0;
++
++    while (fgets(line, sizeof(line), corpus)) {
++        size_t len = strlen(line);
++        if (len > 0 && line[len-1] == '\n') line[len-1] = '\0';
++        case_num++;
++
++        char *case_id = find_json_string(line, "case_id");
++        if (!case_id) {
++            fprintf(stderr, "WARN: line %d has no case_id, skipping\n", case_num);
++            continue;
++        }
++
++        int is_error_case = find_json_bool(line, "is_error_case");
++
++        if (is_error_case) {
++            char *error_data = find_json_string(line, "error_data");
++            long error_size = find_json_int(line, "error_size");
++
++            basic s;
++            basic_new_stack(s);
++            basic_const_zero(s);
++
++            CWRAPPER_OUTPUT_TYPE load_result = basic_loads(s, error_data ? error_data : "", (unsigned long)error_size);
++
++            int ok = (load_result != SYMENGINE_NO_EXCEPTION);
++            const char *exc_type = NULL;
++            char exc_buf[64];
++
++            if (load_result == SYMENGINE_NO_EXCEPTION)
++                exc_type = "SYMENGINE_NO_EXCEPTION";
++            else if (load_result == SYMENGINE_RUNTIME_ERROR)
++                exc_type = "SYMENGINE_RUNTIME_ERROR";
++            else if (load_result == SYMENGINE_SERIALIZATION_ERROR)
++                exc_type = "SYMENGINE_SERIALIZATION_ERROR";
++            else {
++                snprintf(exc_buf, sizeof(exc_buf), "SYMENGINE_ERROR_%d", (int)load_result);
++                exc_type = exc_buf;
++            }
++
++            write_result(out, case_id, ok, (int)load_result, ok ? "pass" : "fail",
++                         exc_type, "error_handling_test",
++                         0, 0, NULL, 1);
++
++            if (ok) total_ok++; else total_fail++;
++
++            basic_free_stack(s);
++            free(error_data);
++            free(case_id);
++            continue;
++        }
++
++        /* Normal round-trip test */
++        basic original, deserialized;
++        basic_new_stack(original);
++        basic_new_stack(deserialized);
++
++        int build_ret = build_by_type(line, original);
++        if (build_ret != 0) {
++            write_result(out, case_id, false, 1, "error",
++                         NULL, "Failed to build expression",
++                         0, 0, NULL, 1);
++            total_fail++;
++            basic_free_stack(original);
++            basic_free_stack(deserialized);
++            free(case_id);
++            continue;
++        }
++
++        /* Step 1: Serialize the original expression (first time) */
++        unsigned long size1 = 0;
++        const char *serialized1 = basic_dumps(original, &size1);
++
++        /* Step 2: Deserialize with the reported size */
++        CWRAPPER_OUTPUT_TYPE load_result = basic_loads(deserialized, serialized1, size1);
++
++        /* Step 3: Check round-trip equality */
++        int eq = basic_eq(deserialized, original);
++
++        /* Step 4: Serialize the SAME original expression again */
++        unsigned long size2 = 0;
++        const char *serialized2 = basic_dumps(original, &size2);
++
++        /* Step 5: Size consistency check.
++         *
++         * Compare two serializations of the SAME original expression.
++         * - Golden: both serializations produce identical data (same size, same bytes).
++         * - Mutant (llm_003_boundary_flip): size = str.length() + 1, and the
++         *   trailing byte is uninitialized. Two separate calls may produce
++         *   different uninitialized trailing bytes, causing a mismatch.
++         *
++         * size_ok = 1 means both serializations match (golden behavior).
++         * size_ok = 0 means they differ (mutant detected).
++         */
++        int size_ok = 1;
++        if (size1 != size2) {
++            size_ok = 0;
++        } else if (size1 > 0) {
++            /* Compare byte-by-byte */
++            for (unsigned long i = 0; i < size1; i++) {
++                if (serialized1[i] != serialized2[i]) {
++                    size_ok = 0;
++                    break;
++                }
++            }
++        }
++
++        /* Overall pass/fail */
++        int ok = (load_result == SYMENGINE_NO_EXCEPTION && eq == 1 && size_ok);
++        const char *status_str = ok ? "pass" : "fail";
++
++        /* Get string representation for diagnostics */
++        char *orig_str = basic_str(original);
++
++        write_result(out, case_id, ok, (int)load_result, status_str,
++                     NULL, NULL, eq, size1, orig_str, size_ok);
++
++        if (ok) total_ok++; else total_fail++;
++
++        /* Cleanup */
++        basic_str_free(orig_str);
++        basic_str_free((char *)serialized1);
++        basic_str_free((char *)serialized2);
++        basic_free_stack(original);
++        basic_free_stack(deserialized);
++        free(case_id);
++    }
++
++    fclose(corpus);
++    fclose(out);
++
++    fprintf(stdout, "RESULTS: %d total, %d ok, %d fail\n", case_num, total_ok, total_fail);
++
++    return (total_fail > 0) ? 1 : 0;
++}

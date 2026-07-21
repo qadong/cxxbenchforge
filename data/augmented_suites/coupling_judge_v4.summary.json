@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "input": "results/patch_location_metrics/build_success_232_for_location.jsonl",
+  "suite_manifests": [
+    "results/aug_suite_manifest_non_vacuous.jsonl",
+    "results/aug_suite_manifest_remaining75_retry2_killed.jsonl",
+    "results/aug_suite_manifest_new19_agent_union_killed.jsonl"
+  ],
+  "out": "data/augmented_suites/coupling_judge_v4.jsonl",
+  "selected_suites": 171,
+  "submitted_this_run": 167,
+  "total_judgements": 167,
+  "by_decision": {
+    "accept": 161,
+    "reject": 3,
+    "manual_review": 3
+  },
+  "by_label": {
+    "behavioral": 161,
+    "implementation_coupled": 3,
+    "ambiguous": 3
+  },
+  "token_usage_this_run": {
+    "input_tokens": 2934804,
+    "output_tokens": 93534,
+    "total_tokens": 3028338
+  }
+}

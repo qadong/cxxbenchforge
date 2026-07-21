@@ -1,0 +1,617 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,270 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA config-clear semantic differential evaluation.
++
++Each case describes a test scenario for the set_config() clear behavior.
++The harness reads these cases and runs them through CLI11 to verify that
++after set_config() with no arguments, the app does not attempt to read
++a config file.
++"""
++
++import json
++import os
++import random
++
++random.seed(42)
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++# Boundary families to cover:
++# 1. set then clear, config file exists with content that would change a value
++# 2. set then clear, config file does not exist
++# 3. set then clear, config file exists but empty
++# 4. set then clear, config file exists with invalid content
++# 5. clear without prior set (first call)
++# 6. double clear (clear after clear)
++# 7. set, clear, set again (re-set after clear)
++# 8. set with config_required=true, then clear
++# 9. set with non-empty default, then clear
++# 10. set with empty option_name but non-empty default_filename (edge case)
++
++cases = []
++
++# Helper to create a case
++def make_case(case_id, description, set_config_calls, config_file_content=None,
++              config_file_exists=True, expected_volume=0, expect_success=True,
++              extra_args=None):
++    case = {
++        "case_id": case_id,
++        "description": description,
++        "set_config_calls": set_config_calls,
++        "config_file_content": config_file_content,
++        "config_file_exists": config_file_exists,
++        "expected_volume": expected_volume,
++        "expect_success": expect_success
++    }
++    if extra_args:
++        case["extra_args"] = extra_args
++    return case
++
++# Case 1: set then clear, config file exists with value that would change volume
++cases.append(make_case(
++    "clear_after_set_file_exists",
++    "set_config('--config', 'brata_test.ini') then set_config() to clear; config file exists with volume=42",
++    [
++        {"option_name": "--config", "default_filename": "brata_test.ini", "config_required": False},
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content="volume=42\n",
++    config_file_exists=True,
++    expected_volume=0,
++    expect_success=True
++))
++
++# Case 2: set then clear, config file does not exist
++cases.append(make_case(
++    "clear_after_set_file_missing",
++    "set_config('--config', 'nonexistent.ini') then set_config() to clear; config file does not exist",
++    [
++        {"option_name": "--config", "default_filename": "nonexistent.ini", "config_required": False},
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content=None,
++    config_file_exists=False,
++    expected_volume=0,
++    expect_success=True
++))
++
++# Case 3: set then clear, config file exists but empty
++cases.append(make_case(
++    "clear_after_set_file_empty",
++    "set_config('--config', 'brata_empty.ini') then set_config() to clear; config file is empty",
++    [
++        {"option_name": "--config", "default_filename": "brata_empty.ini", "config_required": False},
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content="",
++    config_file_exists=True,
++    expected_volume=0,
++    expect_success=True
++))
++
++# Case 4: set then clear, config file exists with invalid content
++cases.append(make_case(
++    "clear_after_set_file_invalid",
++    "set_config('--config', 'brata_bad.ini') then set_config() to clear; config file has invalid content",
++    [
++        {"option_name": "--config", "default_filename": "brata_bad.ini", "config_required": False},
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content="@@@ invalid ini content $$$ \n [[[broken]]]\n",
++    config_file_exists=True,
++    expected_volume=0,
++    expect_success=True
++))
++
++# Case 5: clear without prior set (first call)
++cases.append(make_case(
++    "clear_without_prior_set",
++    "set_config() with no arguments as first call (no prior config set); no config file needed",
++    [
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content=None,
++    config_file_exists=False,
++    expected_volume=0,
++    expect_success=True
++))
++
++# Case 6: double clear
++cases.append(make_case(
++    "double_clear",
++    "set_config('--config', 'brata_double.ini') then set_config() twice to clear; config file exists",
++    [
++        {"option_name": "--config", "default_filename": "brata_double.ini", "config_required": False},
++        {"option_name": "", "default_filename": "", "config_required": False},
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content="volume=99\n",
++    config_file_exists=True,
++    expected_volume=0,
++    expect_success=True
++))
++
++# Case 7: set, clear, set again (re-set after clear)
++cases.append(make_case(
++    "set_clear_set",
++    "set_config('--config', 'brata_reset.ini') then set_config() to clear, then set_config again with different file",
++    [
++        {"option_name": "--config", "default_filename": "brata_reset.ini", "config_required": False},
++        {"option_name": "", "default_filename": "", "config_required": False},
++        {"option_name": "--config", "default_filename": "brata_reset2.ini", "config_required": False}
++    ],
++    config_file_content="volume=77\n",
++    config_file_exists=True,
++    expected_volume=77,
++    expect_success=True
++))
++
++# Case 8: set with config_required=true, then clear
++cases.append(make_case(
++    "clear_after_set_required",
++    "set_config('--config', 'brata_req.ini', config_required=true) then set_config() to clear; file does not exist",
++    [
++        {"option_name": "--config", "default_filename": "brata_req.ini", "config_required": True},
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content=None,
++    config_file_exists=False,
++    expected_volume=0,
++    expect_success=True
++))
++
++# Case 9: set with non-empty default, then clear (the original issue case)
++cases.append(make_case(
++    "original_issue_case",
++    "set_config('--config', 'cfg.ini') then set_config() to clear; no config file (original segfault case)",
++    [
++        {"option_name": "--config", "default_filename": "cfg.ini", "config_required": False},
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content=None,
++    config_file_exists=False,
++    expected_volume=0,
++    expect_success=True
++))
++
++# Case 10: set with empty option_name but non-empty default_filename (edge)
++cases.append(make_case(
++    "empty_option_nonempty_default",
++    "set_config('', 'somefile.ini') - empty option name but non-empty default; should not add config option",
++    [
++        {"option_name": "", "default_filename": "somefile.ini", "config_required": False}
++    ],
++    config_file_content=None,
++    config_file_exists=False,
++    expected_volume=0,
++    expect_success=True
++))
++
++# Case 11: set, clear, parse with --config flag (should not be recognized)
++cases.append(make_case(
++    "clear_then_config_flag",
++    "set_config('--config', 'brata_flag.ini') then set_config() to clear; parse with --config flag should fail",
++    [
++        {"option_name": "--config", "default_filename": "brata_flag.ini", "config_required": False},
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content="volume=55\n",
++    config_file_exists=True,
++    expected_volume=0,
++    expect_success=True,
++    extra_args=["--config", "brata_flag.ini"]
++))
++
++# Case 12: set with config_required=true, file exists, then clear
++cases.append(make_case(
++    "clear_after_set_required_file_exists",
++    "set_config('--config', 'brata_req2.ini', config_required=true) then set_config() to clear; file exists",
++    [
++        {"option_name": "--config", "default_filename": "brata_req2.ini", "config_required": True},
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content="volume=33\n",
++    config_file_exists=True,
++    expected_volume=0,
++    expect_success=True
++))
++
++# Case 13: CRITICAL - set with default_filename "x", then clear; file "x" exists with volume=99
++# The mutant (rule_5) sets config_name_ = "x" instead of "" after clear, so it will read file "x"
++# Golden sets config_name_ = "" so it won't read any file
++cases.append(make_case(
++    "mutant_killer_file_x",
++    "set_config('--config', 'x') then set_config() to clear; file 'x' exists with volume=99. "
++    "Golden: doesn't read 'x', volume=0. Mutant: reads 'x', volume=99.",
++    [
++        {"option_name": "--config", "default_filename": "x", "config_required": False},
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content="volume=99\n",
++    config_file_exists=True,
++    expected_volume=0,
++    expect_success=True
++))
++
++# Case 14: set with default_filename "x", then clear; file "x" exists with volume=42 (different value)
++cases.append(make_case(
++    "mutant_killer_file_x_v2",
++    "set_config('--config', 'x') then set_config() to clear; file 'x' exists with volume=42",
++    [
++        {"option_name": "--config", "default_filename": "x", "config_required": False},
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content="volume=42\n",
++    config_file_exists=True,
++    expected_volume=0,
++    expect_success=True
++))
++
++# Case 15: set with default_filename "x", then clear; file "x" exists with volume=1 (boundary)
++cases.append(make_case(
++    "mutant_killer_file_x_v3",
++    "set_config('--config', 'x') then set_config() to clear; file 'x' exists with volume=1",
++    [
++        {"option_name": "--config", "default_filename": "x", "config_required": False},
++        {"option_name": "", "default_filename": "", "config_required": False}
++    ],
++    config_file_content="volume=1\n",
++    config_file_exists=True,
++    expected_volume=0,
++    expect_success=True
++))
++
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++with open(CORPUS_FILE, 'w') as f:
++    for case in cases:
++        f.write(json.dumps(case) + '\n')
++
++print(f"Generated {len(cases)} cases to {CORPUS_FILE}")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,341 @@
++// BRATA Harness for config-clear semantic differential evaluation
++// Tests that set_config() with no arguments properly clears the config option
++// and prevents the app from attempting to read a config file during parse.
++
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cstdio>
++
++// Simple JSON string escape helper
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct SetConfigCall {
++    std::string option_name;
++    std::string default_filename;
++    bool config_required;
++};
++
++struct TestCase {
++    std::string case_id;
++    std::vector<SetConfigCall> set_config_calls;
++    std::string config_file_content;
++    bool config_file_exists;
++    int expected_volume;
++    bool expect_success;
++    std::vector<std::string> extra_args;
++};
++
++// Forward declare
++static TestCase parse_case(const std::string &line);
++
++int main() {
++    // Read corpus
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.good()) {
++        std::cerr << "ERROR: cannot open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results("brata_results/case_results.jsonl");
++    if (!results.good()) {
++        std::cerr << "ERROR: cannot open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_num = 0;
++    while (std::getline(corpus, line)) {
++        if (line.empty()) continue;
++        ++case_num;
++
++        TestCase tc = parse_case(line);
++
++        // Create config file if needed
++        std::string config_filename;
++        bool config_file_created = false;
++        for (const auto &call : tc.set_config_calls) {
++            if (!call.default_filename.empty()) {
++                config_filename = call.default_filename;
++            }
++        }
++
++        if (tc.config_file_exists && !config_filename.empty()) {
++            std::ofstream cf(config_filename);
++            if (tc.config_file_content.empty()) {
++                cf << std::endl; // empty file
++            } else {
++                cf << tc.config_file_content;
++            }
++            cf.close();
++            config_file_created = true;
++        }
++
++        // Run the test
++        int exit_code = 0;
++        std::string status = "pass";
++        std::string exception_type = "";
++        std::string exception_msg = "";
++        int actual_volume = 0;
++        bool caught_exception = false;
++
++        try {
++            CLI::App app("BRATA config-clear test");
++
++            int volume = 0;
++            app.add_option("--volume", volume, "volume1");
++
++            // Apply set_config calls in sequence
++            for (const auto &call : tc.set_config_calls) {
++                app.set_config(call.option_name, call.default_filename,
++                               "Read an ini file", call.config_required);
++            }
++
++            // Build args
++            std::vector<std::string> args;
++            // Add extra args if any
++            for (const auto &ea : tc.extra_args) {
++                args.push_back(ea);
++            }
++
++            // Parse (expects reversed args)
++            app.parse(args);
++
++            actual_volume = volume;
++        } catch (const CLI::FileError &e) {
++            caught_exception = true;
++            exit_code = e.get_exit_code();
++            status = "fail";
++            exception_type = "CLI::FileError";
++            exception_msg = e.what();
++        } catch (const CLI::Error &e) {
++            caught_exception = true;
++            exit_code = e.get_exit_code();
++            status = "fail";
++            exception_type = "CLI::Error";
++            exception_msg = e.what();
++        } catch (const std::exception &e) {
++            caught_exception = true;
++            exit_code = 1;
++            status = "error";
++            exception_type = "std::exception";
++            exception_msg = e.what();
++        } catch (...) {
++            caught_exception = true;
++            exit_code = 1;
++            status = "error";
++            exception_type = "unknown";
++            exception_msg = "unknown exception";
++        }
++
++        // Clean up config file
++        if (config_file_created && !config_filename.empty()) {
++            std::remove(config_filename.c_str());
++        }
++
++        // Determine ok
++        bool ok = true;
++        if (tc.expect_success && caught_exception) {
++            ok = false;
++        }
++        if (!tc.expect_success && !caught_exception) {
++            ok = false;
++        }
++        if (caught_exception && exit_code != 0) {
++            // If we expected success but got an error, it's a failure
++            if (tc.expect_success) {
++                ok = false;
++            }
++        }
++
++        // Build result JSON
++        std::ostringstream result_json;
++        result_json << "{";
++        result_json << "\"case_id\":\"" << json_escape(tc.case_id) << "\",";
++        result_json << "\"ok\":" << (ok ? "true" : "false") << ",";
++        result_json << "\"exit_code\":" << exit_code << ",";
++        result_json << "\"status\":\"" << json_escape(status) << "\"";
++        result_json << ",\"numeric_outputs\":{\"volume\":" << actual_volume << "}";
++        if (!exception_type.empty()) {
++            result_json << ",\"exception_type\":\"" << json_escape(exception_type) << "\"";
++            result_json << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++        }
++        result_json << ",\"expected_volume\":" << tc.expected_volume;
++        result_json << "}";
++
++        results << result_json.str() << std::endl;
++    }
++
++    results.close();
++    corpus.close();
++    return 0;
++}
++
++static std::string trim(const std::string &s) {
++    size_t start = s.find_first_not_of(" \t\r\n");
++    if (start == std::string::npos) return "";
++    size_t end = s.find_last_not_of(" \t\r\n");
++    return s.substr(start, end - start + 1);
++}
++
++static TestCase parse_case(const std::string &line) {
++    TestCase tc;
++    tc.expected_volume = 0;
++    tc.expect_success = true;
++    tc.config_file_exists = false;
++
++    // Simple JSON parsing - find fields by key
++    auto find_string = [&line](const std::string &key) -> std::string {
++        auto pos = line.find("\"" + key + "\"");
++        if (pos == std::string::npos) return "";
++        auto colon = line.find(':', pos);
++        if (colon == std::string::npos) return "";
++        auto start = line.find('"', colon + 1);
++        if (start == std::string::npos) return "";
++        auto end = start + 1;
++        while (end < line.size()) {
++            if (line[end] == '\\') {
++                end += 2;
++                continue;
++            }
++            if (line[end] == '"') break;
++            ++end;
++        }
++        return line.substr(start + 1, end - start - 1);
++    };
++
++    auto find_int = [&line](const std::string &key, int default_val) -> int {
++        auto pos = line.find("\"" + key + "\"");
++        if (pos == std::string::npos) return default_val;
++        auto colon = line.find(':', pos);
++        if (colon == std::string::npos) return default_val;
++        auto start = line.find_first_of("-0123456789", colon + 1);
++        if (start == std::string::npos) return default_val;
++        auto end = start + 1;
++        while (end < line.size() && (std::isdigit(line[end]) || line[end] == '-')) ++end;
++        return std::stoi(line.substr(start, end - start));
++    };
++
++    auto find_bool = [&line](const std::string &key, bool default_val) -> bool {
++        auto pos = line.find("\"" + key + "\"");
++        if (pos == std::string::npos) return default_val;
++        auto colon = line.find(':', pos);
++        if (colon == std::string::npos) return default_val;
++        if (line.find("true", colon) != std::string::npos && line.find("true", colon) < line.find(',', colon) && line.find("true", colon) < line.find('}', colon))
++            return true;
++        return false;
++    };
++
++    tc.case_id = find_string("case_id");
++    tc.config_file_content = find_string("config_file_content");
++    tc.config_file_exists = find_bool("config_file_exists", false);
++    tc.expected_volume = find_int("expected_volume", 0);
++    tc.expect_success = find_bool("expect_success", true);
++
++    // Parse set_config_calls array
++    auto calls_pos = line.find("\"set_config_calls\"");
++    if (calls_pos != std::string::npos) {
++        auto arr_start = line.find('[', calls_pos);
++        if (arr_start != std::string::npos) {
++            auto arr_end = line.find(']', arr_start);
++            if (arr_end != std::string::npos) {
++                std::string arr = line.substr(arr_start + 1, arr_end - arr_start - 1);
++                // Find each object in the array
++                size_t obj_start = 0;
++                while (true) {
++                    auto ob = arr.find('{', obj_start);
++                    if (ob == std::string::npos) break;
++                    auto cb = arr.find('}', ob);
++                    if (cb == std::string::npos) break;
++                    std::string obj = arr.substr(ob, cb - ob + 1);
++                    
++                    SetConfigCall call;
++                    // Find option_name
++                    auto on_pos = obj.find("\"option_name\"");
++                    if (on_pos != std::string::npos) {
++                        auto colon = obj.find(':', on_pos);
++                        auto qs = obj.find('"', colon + 1);
++                        auto qe = qs + 1;
++                        while (qe < obj.size() && obj[qe] != '"') {
++                            if (obj[qe] == '\\') qe += 2;
++                            else ++qe;
++                        }
++                        call.option_name = obj.substr(qs + 1, qe - qs - 1);
++                    }
++                    
++                    // Find default_filename
++                    auto df_pos = obj.find("\"default_filename\"");
++                    if (df_pos != std::string::npos) {
++                        auto colon = obj.find(':', df_pos);
++                        auto qs = obj.find('"', colon + 1);
++                        auto qe = qs + 1;
++                        while (qe < obj.size() && obj[qe] != '"') {
++                            if (obj[qe] == '\\') qe += 2;
++                            else ++qe;
++                        }
++                        call.default_filename = obj.substr(qs + 1, qe - qs - 1);
++                    }
++                    
++                    // Find config_required
++                    call.config_required = (obj.find("\"config_required\":true") != std::string::npos);
++                    
++                    tc.set_config_calls.push_back(call);
++                    obj_start = cb + 1;
++                }
++            }
++        }
++    }
++
++    // Parse extra_args array
++    auto extra_pos = line.find("\"extra_args\"");
++    if (extra_pos != std::string::npos) {
++        auto arr_start = line.find('[', extra_pos);
++        if (arr_start != std::string::npos) {
++            auto arr_end = line.find(']', arr_start);
++            if (arr_end != std::string::npos) {
++                std::string arr = line.substr(arr_start + 1, arr_end - arr_start - 1);
++                size_t pos = 0;
++                while (true) {
++                    auto qs = arr.find('"', pos);
++                    if (qs == std::string::npos) break;
++                    auto qe = qs + 1;
++                    while (qe < arr.size() && arr[qe] != '"') {
++                        if (arr[qe] == '\\') qe += 2;
++                        else ++qe;
++                    }
++                    tc.extra_args.push_back(arr.substr(qs + 1, qe - qs - 1));
++                    pos = qe + 1;
++                }
++            }
++        }
++    }
++
++    return tc;
++}

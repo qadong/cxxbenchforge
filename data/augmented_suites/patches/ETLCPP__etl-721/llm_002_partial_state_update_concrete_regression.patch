@@ -1,0 +1,1061 @@
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -280,6 +280,69 @@
+ 	test_xor_rotate_checksum.cpp 
+   )
+ 
++# BRATA harness for intrusive_list/intrusive_forward_list operator->() semantic test
++add_executable(brata_harness
++  brata_harness.cpp
++  )
++
++target_include_directories(brata_harness
++  PRIVATE
++  ${PROJECT_SOURCE_DIR}/../include
++  )
++
++target_compile_definitions(brata_harness PRIVATE -DETL_DEBUG)
++
++if (ETL_CXX_STANDARD MATCHES "98")
++  set_property(TARGET brata_harness PROPERTY CXX_STANDARD 98)
++elseif (ETL_CXX_STANDARD MATCHES "03")
++  set_property(TARGET brata_harness PROPERTY CXX_STANDARD 98)
++elseif (ETL_CXX_STANDARD MATCHES "11")
++  set_property(TARGET brata_harness PROPERTY CXX_STANDARD 11)
++elseif (ETL_CXX_STANDARD MATCHES "14")
++  set_property(TARGET brata_harness PROPERTY CXX_STANDARD 14)
++elseif (ETL_CXX_STANDARD MATCHES "17")
++  set_property(TARGET brata_harness PROPERTY CXX_STANDARD 17)
++else()
++  set_property(TARGET brata_harness PROPERTY CXX_STANDARD 20)
++endif()
++
++if (NO_STL OR ETL_NO_STL)
++  target_compile_definitions(brata_harness PRIVATE -DETL_NO_STL)
++endif()
++
++if (ETL_USE_TYPE_TRAITS_BUILTINS)
++  target_compile_definitions(brata_harness PRIVATE -DETL_USE_TYPE_TRAITS_BUILTINS)
++endif()
++
++if (ETL_USER_DEFINED_TYPE_TRAITS)
++  target_compile_definitions(brata_harness PRIVATE -DETL_USER_DEFINED_TYPE_TRAITS)
++endif()
++
++if ((CMAKE_CXX_COMPILER_ID MATCHES "GNU") OR (CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
++  target_compile_options(brata_harness
++    PRIVATE
++    -fno-omit-frame-pointer
++    -fno-common
++    -Wall
++    -Wextra
++    -Werror
++    )
++
++  if (NOT MINGW)
++    target_compile_options(brata_harness
++      PRIVATE
++      -fsanitize=address,undefined,bounds
++      )
++
++    target_link_options(brata_harness
++      PRIVATE
++      -fsanitize=address,undefined,bounds
++      )
++  endif()
++endif ()
++
++
++
+ target_compile_definitions(etl_tests PRIVATE -DETL_DEBUG)
+ 
+ option(ETL_NO_STL "No STL" OFF)
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,235 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA intrusive_list operator->() harness.
++
++Generation mode: seed_mutation with explicit boundary families.
++The key semantic test checks that iterator::operator->() returns a pointer
++to the element, not a reference that decays via overloaded operator&().
++"""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++def make_case(case_id, list_type, num_elements, element_ids, element_values, operations, expected_checks):
++    """Create a corpus entry."""
++    return {
++        "case_id": case_id,
++        "list_type": list_type,
++        "num_elements": num_elements,
++        "element_ids": element_ids,
++        "element_values": element_values,
++        "operations": operations,
++        "expected_checks": expected_checks
++    }
++
++def generate_corpus():
++    cases = []
++
++    # === Boundary Family 1: Single element (singleton) ===
++    cases.append(make_case(
++        case_id="singleton_list_arrow",
++        list_type="intrusive_list",
++        num_elements=1,
++        element_ids=["A"],
++        element_values=[42],
++        operations=[
++            {"op": "push_back", "id": "A"}
++        ],
++        expected_checks=[
++            {"check": "arrow_equals_addressof", "iter": "begin", "expected": True}
++        ]
++    ))
++
++    # === Boundary Family 2: Two elements (minimal non-trivial) ===
++    cases.append(make_case(
++        case_id="two_element_list_arrow",
++        list_type="intrusive_list",
++        num_elements=2,
++        element_ids=["A", "B"],
++        element_values=[10, 20],
++        operations=[
++            {"op": "push_back", "id": "A"},
++            {"op": "push_back", "id": "B"}
++        ],
++        expected_checks=[
++            {"check": "arrow_equals_addressof", "iter": "begin", "expected": True},
++            {"check": "arrow_equals_addressof", "iter": "begin_plus_plus", "expected": True}
++        ]
++    ))
++
++    # === Boundary Family 3: Three elements (tests middle element) ===
++    cases.append(make_case(
++        case_id="three_element_list_arrow",
++        list_type="intrusive_list",
++        num_elements=3,
++        element_ids=["X", "Y", "Z"],
++        element_values=[100, 200, 300],
++        operations=[
++            {"op": "push_back", "id": "X"},
++            {"op": "push_back", "id": "Y"},
++            {"op": "push_back", "id": "Z"}
++        ],
++        expected_checks=[
++            {"check": "arrow_equals_addressof", "iter": "begin", "expected": True},
++            {"check": "arrow_equals_addressof", "iter": "begin_plus_plus", "expected": True},
++            {"check": "arrow_equals_addressof", "iter": "begin_plus_plus_plus", "expected": True}
++        ]
++    ))
++
++    # === Boundary Family 4: push_front (tests front insertion) ===
++    cases.append(make_case(
++        case_id="push_front_arrow",
++        list_type="intrusive_list",
++        num_elements=2,
++        element_ids=["A", "B"],
++        element_values=[1, 2],
++        operations=[
++            {"op": "push_back", "id": "B"},
++            {"op": "push_front", "id": "A"}
++        ],
++        expected_checks=[
++            {"check": "arrow_equals_addressof", "iter": "begin", "expected": True},
++            {"check": "arrow_equals_addressof", "iter": "begin_plus_plus", "expected": True}
++        ]
++    ))
++
++    # === Boundary Family 5: intrusive_forward_list ===
++    cases.append(make_case(
++        case_id="forward_list_single_arrow",
++        list_type="intrusive_forward_list",
++        num_elements=1,
++        element_ids=["A"],
++        element_values=[99],
++        operations=[
++            {"op": "push_front", "id": "A"}
++        ],
++        expected_checks=[
++            {"check": "arrow_equals_addressof", "iter": "begin", "expected": True}
++        ]
++    ))
++
++    cases.append(make_case(
++        case_id="forward_list_two_element_arrow",
++        list_type="intrusive_forward_list",
++        num_elements=2,
++        element_ids=["A", "B"],
++        element_values=[11, 22],
++        operations=[
++            {"op": "push_front", "id": "B"},
++            {"op": "push_front", "id": "A"}
++        ],
++        expected_checks=[
++            {"check": "arrow_equals_addressof", "iter": "begin", "expected": True},
++            {"check": "arrow_equals_addressof", "iter": "begin_plus_plus", "expected": True}
++        ]
++    ))
++
++    # === Boundary Family 6: const_iterator tests ===
++    cases.append(make_case(
++        case_id="const_iterator_single_arrow",
++        list_type="intrusive_list",
++        num_elements=1,
++        element_ids=["A"],
++        element_values=[77],
++        operations=[
++            {"op": "push_back", "id": "A"}
++        ],
++        expected_checks=[
++            {"check": "const_arrow_equals_addressof", "iter": "cbegin", "expected": True}
++        ]
++    ))
++
++    cases.append(make_case(
++        case_id="const_iterator_two_element_arrow",
++        list_type="intrusive_list",
++        num_elements=2,
++        element_ids=["A", "B"],
++        element_values=[33, 44],
++        operations=[
++            {"op": "push_back", "id": "A"},
++            {"op": "push_back", "id": "B"}
++        ],
++        expected_checks=[
++            {"check": "const_arrow_equals_addressof", "iter": "cbegin", "expected": True},
++            {"check": "const_arrow_equals_addressof", "iter": "cbegin_plus_plus", "expected": True}
++        ]
++    ))
++
++    # === Boundary Family 7: Empty list edge ===
++    cases.append(make_case(
++        case_id="empty_list_no_op",
++        list_type="intrusive_list",
++        num_elements=0,
++        element_ids=[],
++        element_values=[],
++        operations=[],
++        expected_checks=[
++            {"check": "empty_begin_is_end", "expected": True}
++        ]
++    ))
++
++    # === Boundary Family 8: Single element with push_front ===
++    cases.append(make_case(
++        case_id="single_push_front_arrow",
++        list_type="intrusive_list",
++        num_elements=1,
++        element_ids=["A"],
++        element_values=[55],
++        operations=[
++            {"op": "push_front", "id": "A"}
++        ],
++        expected_checks=[
++            {"check": "arrow_equals_addressof", "iter": "begin", "expected": True}
++        ]
++    ))
++
++    # === Boundary Family 9: Forward list const_iterator ===
++    cases.append(make_case(
++        case_id="forward_list_const_iterator_arrow",
++        list_type="intrusive_forward_list",
++        num_elements=2,
++        element_ids=["A", "B"],
++        element_values=[66, 88],
++        operations=[
++            {"op": "push_front", "id": "B"},
++            {"op": "push_front", "id": "A"}
++        ],
++        expected_checks=[
++            {"check": "const_arrow_equals_addressof", "iter": "cbegin", "expected": True},
++            {"check": "const_arrow_equals_addressof", "iter": "cbegin_plus_plus", "expected": True}
++        ]
++    ))
++
++    # === Boundary Family 10: Many elements (stress test) ===
++    cases.append(make_case(
++        case_id="many_elements_arrow",
++        list_type="intrusive_list",
++        num_elements=5,
++        element_ids=["A", "B", "C", "D", "E"],
++        element_values=[1, 2, 3, 4, 5],
++        operations=[
++            {"op": "push_back", "id": "A"},
++            {"op": "push_back", "id": "B"},
++            {"op": "push_back", "id": "C"},
++            {"op": "push_back", "id": "D"},
++            {"op": "push_back", "id": "E"}
++        ],
++        expected_checks=[
++            {"check": "arrow_equals_addressof", "iter": "begin", "expected": True},
++            {"check": "arrow_equals_addressof", "iter": "begin_plus_plus", "expected": True},
++            {"check": "arrow_equals_addressof", "iter": "begin_plus_plus_plus", "expected": True},
++            {"check": "arrow_equals_addressof", "iter": "begin_plus_plus_plus_plus", "expected": True}
++        ]
++    ))
++
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} test cases in {CORPUS_FILE}")
++
++if __name__ == "__main__":
++    generate_corpus()
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,748 @@
++///\file
++/// BRATA harness for intrusive_list/intrusive_forward_list operator->() semantic test.
++///
++/// Reads corpus.jsonl, executes test cases, and writes case_results.jsonl.
++///
++/// The key semantic invariant:
++///   iterator::operator->() MUST return a pointer to the element,
++///   NOT a reference that decays via overloaded operator&().
++///
++/// Test type: ArrowTestNode has an overloaded operator&() that returns
++/// a disguised address. The buggy operator->() (which does *ptr then &ref)
++/// would return the disguised address, while the correct operator->()
++/// (which returns ptr directly) returns the real address.
++///
++/// We verify: iter.operator->() == iter.operator&()
++///   - iter.operator&() uses the iterator's operator&() which returns
++///     static_cast<pointer>(p_value) directly (the real address)
++///   - iter.operator->() should also return the real address
++///   - The buggy version does *ptr then &ref, which calls the element's
++///     overloaded operator&() and returns the disguised address
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cstdint>
++
++#include "etl/intrusive_list.h"
++#include "etl/intrusive_forward_list.h"
++
++//=============================================================================
++// JSON helpers (minimal, no external dependency)
++//=============================================================================
++
++static std::string json_escape(const std::string& s)
++{
++  std::string out;
++  out.reserve(s.size() + 8);
++  for (char c : s)
++  {
++    switch (c)
++    {
++      case '"':  out += "\\\""; break;
++      case '\\': out += "\\\\"; break;
++      case '\b': out += "\\b";  break;
++      case '\f': out += "\\f";  break;
++      case '\n': out += "\\n";  break;
++      case '\r': out += "\\r";  break;
++      case '\t': out += "\\t";  break;
++      default:
++        if (static_cast<unsigned char>(c) < 0x20)
++        {
++          char buf[8];
++          snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++          out += buf;
++        }
++        else
++        {
++          out += c;
++        }
++    }
++  }
++  return out;
++}
++
++static std::string json_string(const std::string& s)
++{
++  return "\"" + json_escape(s) + "\"";
++}
++
++//=============================================================================
++// Test types with overloaded operator&()
++//=============================================================================
++
++// A type for intrusive_list that has overloaded operator&()
++// The disguised_address is set to something different from 'this'
++// so we can detect if operator->() incorrectly uses operator&()
++struct ArrowTestNode : public etl::bidirectional_link<0>
++{
++  std::string id;
++  int value;
++  ArrowTestNode* disguised_address;
++
++  ArrowTestNode(const std::string& id_, int val = 0)
++    : id(id_)
++    , value(val)
++    , disguised_address(reinterpret_cast<ArrowTestNode*>(static_cast<uintptr_t>(0xDEAD)))
++  {
++  }
++
++  ArrowTestNode* operator&()
++  {
++    return disguised_address;
++  }
++
++  const ArrowTestNode* operator&() const
++  {
++    return disguised_address;
++  }
++};
++
++// A type for intrusive_forward_list that has overloaded operator&()
++struct ArrowTestNodeFL : public etl::forward_link<0>
++{
++  std::string id;
++  int value;
++  ArrowTestNodeFL* disguised_address;
++
++  ArrowTestNodeFL(const std::string& id_, int val = 0)
++    : id(id_)
++    , value(val)
++    , disguised_address(reinterpret_cast<ArrowTestNodeFL*>(static_cast<uintptr_t>(0xBEAD)))
++  {
++  }
++
++  ArrowTestNodeFL* operator&()
++  {
++    return disguised_address;
++  }
++
++  const ArrowTestNodeFL* operator&() const
++  {
++    return disguised_address;
++  }
++};
++
++//=============================================================================
++// Corpus parsing (very simple JSONL)
++//=============================================================================
++
++struct CheckSpec
++{
++  std::string check;
++  std::string iter;
++  bool        expected;
++};
++
++struct CorpusCase
++{
++  std::string              case_id;
++  std::string              list_type;
++  int                      num_elements;
++  std::vector<std::string> element_ids;
++  std::vector<int>         element_values;
++  std::vector<std::string> operations;
++  std::vector<CheckSpec>   checks;
++};
++
++struct CaseResult
++{
++  std::string case_id;
++  bool        ok;
++  int         exit_code;
++  std::string status;
++  std::string error_msg;
++  std::string serialized_outputs;  // JSON object with semantic outputs
++};
++
++static std::string trim(const std::string& s)
++{
++  size_t start = s.find_first_not_of(" \t\r\n");
++  if (start == std::string::npos) return "";
++  size_t end = s.find_last_not_of(" \t\r\n");
++  return s.substr(start, end - start + 1);
++}
++
++static std::string extract_string(const std::string& json, const std::string& key)
++{
++  std::string search = "\"" + key + "\": \"";
++  size_t pos = json.find(search);
++  if (pos == std::string::npos)
++  {
++    search = "\"" + key + "\":\"";
++    pos = json.find(search);
++    if (pos == std::string::npos) return "";
++  }
++  pos += search.size();
++  size_t end = json.find("\"", pos);
++  if (end == std::string::npos) return "";
++  return json.substr(pos, end - pos);
++}
++
++static int extract_int(const std::string& json, const std::string& key)
++{
++  std::string search = "\"" + key + "\": ";
++  size_t pos = json.find(search);
++  if (pos == std::string::npos)
++  {
++    search = "\"" + key + "\":";
++    pos = json.find(search);
++    if (pos == std::string::npos) return 0;
++  }
++  pos += search.size();
++  size_t end = json.find_first_of(",}", pos);
++  if (end == std::string::npos) return 0;
++  return std::stoi(json.substr(pos, end - pos));
++}
++
++static bool extract_bool(const std::string& json, const std::string& key)
++{
++  std::string search = "\"" + key + "\": true";
++  if (json.find(search) != std::string::npos) return true;
++  search = "\"" + key + "\":true";
++  return json.find(search) != std::string::npos;
++}
++
++static std::vector<std::string> extract_string_array(const std::string& json, const std::string& key)
++{
++  std::vector<std::string> result;
++  std::string search = "\"" + key + "\": [";
++  size_t pos = json.find(search);
++  if (pos == std::string::npos)
++  {
++    search = "\"" + key + "\":[";
++    pos = json.find(search);
++    if (pos == std::string::npos) return result;
++  }
++  pos += search.size();
++  size_t end = json.find("]", pos);
++  if (end == std::string::npos) return result;
++
++  std::string content = json.substr(pos, end - pos);
++  size_t start = 0;
++  while (true)
++  {
++    size_t q1 = content.find("\"", start);
++    if (q1 == std::string::npos) break;
++    size_t q2 = content.find("\"", q1 + 1);
++    if (q2 == std::string::npos) break;
++    result.push_back(content.substr(q1 + 1, q2 - q1 - 1));
++    start = q2 + 1;
++  }
++  return result;
++}
++
++static std::vector<int> extract_int_array(const std::string& json, const std::string& key)
++{
++  std::vector<int> result;
++  std::string search = "\"" + key + "\": [";
++  size_t pos = json.find(search);
++  if (pos == std::string::npos)
++  {
++    search = "\"" + key + "\":[";
++    pos = json.find(search);
++    if (pos == std::string::npos) return result;
++  }
++  pos += search.size();
++  size_t end = json.find("]", pos);
++  if (end == std::string::npos) return result;
++
++  std::string content = json.substr(pos, end - pos);
++  size_t start = 0;
++  while (true)
++  {
++    size_t c1 = content.find_first_of("0123456789-", start);
++    if (c1 == std::string::npos) break;
++    size_t c2 = content.find_first_not_of("0123456789-", c1);
++    if (c2 == std::string::npos)
++    {
++      result.push_back(std::stoi(content.substr(c1)));
++      break;
++    }
++    result.push_back(std::stoi(content.substr(c1, c2 - c1)));
++    start = c2 + 1;
++  }
++  return result;
++}
++
++static std::vector<CheckSpec> extract_checks(const std::string& json)
++{
++  std::vector<CheckSpec> checks;
++  std::string search = "\"expected_checks\": [";
++  size_t pos = json.find(search);
++  if (pos == std::string::npos)
++  {
++    search = "\"expected_checks\":[";
++    pos = json.find(search);
++    if (pos == std::string::npos) return checks;
++  }
++  pos += search.size();
++
++  int depth = 1;
++  size_t end = pos;
++  while (end < json.size() && depth > 0)
++  {
++    if (json[end] == '[') depth++;
++    if (json[end] == ']') depth--;
++    if (depth > 0) end++;
++  }
++
++  std::string content = json.substr(pos, end - pos);
++
++  size_t i = 0;
++  while (true)
++  {
++    size_t ob = content.find("{", i);
++    if (ob == std::string::npos) break;
++    size_t cb = content.find("}", ob);
++    if (cb == std::string::npos) break;
++    std::string check_json = content.substr(ob, cb - ob + 1);
++
++    CheckSpec cs;
++    cs.check = extract_string(check_json, "check");
++    cs.iter = extract_string(check_json, "iter");
++    cs.expected = extract_bool(check_json, "expected");
++    checks.push_back(cs);
++
++    i = cb + 1;
++  }
++
++  return checks;
++}
++
++static std::vector<CorpusCase> read_corpus(const std::string& path)
++{
++  std::vector<CorpusCase> cases;
++  std::ifstream file(path.c_str());
++  if (!file.is_open())
++  {
++    std::cerr << "ERROR: Cannot open " << path << std::endl;
++    return cases;
++  }
++
++  std::string line;
++  while (std::getline(file, line))
++  {
++    line = trim(line);
++    if (line.empty()) continue;
++
++    CorpusCase cc;
++    cc.case_id = extract_string(line, "case_id");
++    cc.list_type = extract_string(line, "list_type");
++    cc.num_elements = extract_int(line, "num_elements");
++    cc.element_ids = extract_string_array(line, "element_ids");
++    cc.element_values = extract_int_array(line, "element_values");
++    cc.checks = extract_checks(line);
++
++    std::string ops_search = "\"operations\": [";
++    size_t pos = line.find(ops_search);
++    if (pos == std::string::npos)
++    {
++      ops_search = "\"operations\":[";
++      pos = line.find(ops_search);
++    }
++    if (pos != std::string::npos)
++    {
++      pos += ops_search.size();
++      int depth = 1;
++      size_t end = pos;
++      while (end < line.size() && depth > 0)
++      {
++        if (line[end] == '[') depth++;
++        if (line[end] == ']') depth--;
++        if (depth > 0) end++;
++      }
++      std::string ops_content = line.substr(pos, end - pos);
++      size_t j = 0;
++      while (true)
++      {
++        size_t ob = ops_content.find("{", j);
++        if (ob == std::string::npos) break;
++        size_t cb = ops_content.find("}", ob);
++        if (cb == std::string::npos) break;
++        std::string op_json = ops_content.substr(ob, cb - ob + 1);
++        std::string op = extract_string(op_json, "op");
++        std::string id = extract_string(op_json, "id");
++        cc.operations.push_back(op + ":" + id);
++        j = cb + 1;
++      }
++    }
++
++    cases.push_back(cc);
++  }
++
++  return cases;
++}
++
++//=============================================================================
++// Test execution
++//=============================================================================
++
++static std::string ptr_to_hex(const void* p)
++{
++  std::ostringstream oss;
++  oss << "0x" << std::hex << reinterpret_cast<uintptr_t>(p);
++  return oss.str();
++}
++
++static std::string result_to_json(const CaseResult& cr)
++{
++  std::ostringstream oss;
++  oss << "{"
++      << json_string("case_id") << ":" << json_string(cr.case_id) << ","
++      << json_string("ok") << ":" << (cr.ok ? "true" : "false") << ","
++      << json_string("exit_code") << ":" << cr.exit_code << ","
++      << json_string("status") << ":" << json_string(cr.status);
++
++  if (!cr.error_msg.empty())
++  {
++    oss << "," << json_string("error_msg") << ":" << json_string(cr.error_msg);
++  }
++
++  if (!cr.serialized_outputs.empty())
++  {
++    oss << "," << json_string("serialized_outputs") << ":" << cr.serialized_outputs;
++  }
++
++  oss << "}";
++  return oss.str();
++}
++
++static CaseResult run_case(const CorpusCase& cc)
++{
++  CaseResult result;
++  result.case_id = cc.case_id;
++  result.exit_code = 0;
++  result.ok = true;
++  result.status = "pass";
++
++  try
++  {
++    if (cc.list_type == "intrusive_list")
++    {
++      std::vector<ArrowTestNode> nodes;
++      for (size_t i = 0; i < cc.element_ids.size(); ++i)
++      {
++        int val = (i < cc.element_values.size()) ? cc.element_values[i] : 0;
++        nodes.push_back(ArrowTestNode(cc.element_ids[i], val));
++      }
++
++      etl::intrusive_list<ArrowTestNode> list;
++
++      for (const auto& op : cc.operations)
++      {
++        size_t colon = op.find(':');
++        if (colon == std::string::npos) continue;
++        std::string op_name = op.substr(0, colon);
++        std::string op_id = op.substr(colon + 1);
++
++        for (auto& node : nodes)
++        {
++          if (node.id == op_id)
++          {
++            if (op_name == "push_back")
++            {
++              list.push_back(node);
++            }
++            else if (op_name == "push_front")
++            {
++              list.push_front(node);
++            }
++            break;
++          }
++        }
++      }
++
++      // Build serialized outputs
++      std::ostringstream serial;
++      serial << "{";
++
++      bool first_check = true;
++      for (const auto& check : cc.checks)
++      {
++        if (check.check == "arrow_equals_addressof")
++        {
++          auto it = list.begin();
++          if (check.iter == "begin_plus_plus")
++          {
++            ++it;
++          }
++          else if (check.iter == "begin_plus_plus_plus")
++          {
++            ++it; ++it;
++          }
++          else if (check.iter == "begin_plus_plus_plus_plus")
++          {
++            ++it; ++it; ++it;
++          }
++
++          ArrowTestNode* expected_ptr = it.operator&();
++          ArrowTestNode* actual_ptr = it.operator->();
++
++          if (!first_check) serial << ",";
++          first_check = false;
++          serial << json_string(check.iter + "_expected") << ":" << json_string(ptr_to_hex(expected_ptr));
++          serial << "," << json_string(check.iter + "_actual") << ":" << json_string(ptr_to_hex(actual_ptr));
++
++          if (actual_ptr != expected_ptr)
++          {
++            result.ok = false;
++            result.status = "fail";
++            std::ostringstream msg;
++            msg << "arrow_equals_addressof failed for " << check.iter
++                << ": expected=" << ptr_to_hex(expected_ptr)
++                << " actual=" << ptr_to_hex(actual_ptr);
++            result.error_msg = msg.str();
++          }
++        }
++        else if (check.check == "const_arrow_equals_addressof")
++        {
++          auto it = list.cbegin();
++          if (check.iter == "cbegin_plus_plus")
++          {
++            ++it;
++          }
++          else if (check.iter == "cbegin_plus_plus_plus")
++          {
++            ++it; ++it;
++          }
++
++          const ArrowTestNode* expected_ptr = it.operator&();
++          const ArrowTestNode* actual_ptr = it.operator->();
++
++          if (!first_check) serial << ",";
++          first_check = false;
++          serial << json_string(check.iter + "_expected") << ":" << json_string(ptr_to_hex(expected_ptr));
++          serial << "," << json_string(check.iter + "_actual") << ":" << json_string(ptr_to_hex(actual_ptr));
++
++          if (actual_ptr != expected_ptr)
++          {
++            result.ok = false;
++            result.status = "fail";
++            std::ostringstream msg;
++            msg << "const_arrow_equals_addressof failed for " << check.iter
++                << ": expected=" << ptr_to_hex(expected_ptr)
++                << " actual=" << ptr_to_hex(actual_ptr);
++            result.error_msg = msg.str();
++          }
++        }
++        else if (check.check == "empty_begin_is_end")
++        {
++          bool empty = (list.begin() == list.end());
++          if (!first_check) serial << ",";
++          first_check = false;
++          serial << json_string("empty") << ":" << (empty ? "true" : "false");
++
++          if (!empty)
++          {
++            result.ok = false;
++            result.status = "fail";
++            result.error_msg = "empty_begin_is_end failed: begin() != end() on empty list";
++          }
++        }
++      }
++
++      serial << "}";
++      result.serialized_outputs = serial.str();
++    }
++    else if (cc.list_type == "intrusive_forward_list")
++    {
++      std::vector<ArrowTestNodeFL> nodes;
++      for (size_t i = 0; i < cc.element_ids.size(); ++i)
++      {
++        int val = (i < cc.element_values.size()) ? cc.element_values[i] : 0;
++        nodes.push_back(ArrowTestNodeFL(cc.element_ids[i], val));
++      }
++
++      etl::intrusive_forward_list<ArrowTestNodeFL> flist;
++
++      for (const auto& op : cc.operations)
++      {
++        size_t colon = op.find(':');
++        if (colon == std::string::npos) continue;
++        std::string op_name = op.substr(0, colon);
++        std::string op_id = op.substr(colon + 1);
++
++        for (auto& node : nodes)
++        {
++          if (node.id == op_id)
++          {
++            if (op_name == "push_front")
++            {
++              flist.push_front(node);
++            }
++            break;
++          }
++        }
++      }
++
++      // Build serialized outputs
++      std::ostringstream serial;
++      serial << "{";
++
++      bool first_check = true;
++      for (const auto& check : cc.checks)
++      {
++        if (check.check == "arrow_equals_addressof")
++        {
++          auto it = flist.begin();
++          if (check.iter == "begin_plus_plus")
++          {
++            ++it;
++          }
++
++          ArrowTestNodeFL* expected_ptr = it.operator&();
++          ArrowTestNodeFL* actual_ptr = it.operator->();
++
++          if (!first_check) serial << ",";
++          first_check = false;
++          serial << json_string(check.iter + "_expected") << ":" << json_string(ptr_to_hex(expected_ptr));
++          serial << "," << json_string(check.iter + "_actual") << ":" << json_string(ptr_to_hex(actual_ptr));
++
++          if (actual_ptr != expected_ptr)
++          {
++            result.ok = false;
++            result.status = "fail";
++            std::ostringstream msg;
++            msg << "forward_list arrow_equals_addressof failed for " << check.iter
++                << ": expected=" << ptr_to_hex(expected_ptr)
++                << " actual=" << ptr_to_hex(actual_ptr);
++            result.error_msg = msg.str();
++          }
++        }
++        else if (check.check == "const_arrow_equals_addressof")
++        {
++          auto it = flist.cbegin();
++          if (check.iter == "cbegin_plus_plus")
++          {
++            ++it;
++          }
++
++          const ArrowTestNodeFL* expected_ptr = it.operator&();
++          const ArrowTestNodeFL* actual_ptr = it.operator->();
++
++          if (!first_check) serial << ",";
++          first_check = false;
++          serial << json_string(check.iter + "_expected") << ":" << json_string(ptr_to_hex(expected_ptr));
++          serial << "," << json_string(check.iter + "_actual") << ":" << json_string(ptr_to_hex(actual_ptr));
++
++          if (actual_ptr != expected_ptr)
++          {
++            result.ok = false;
++            result.status = "fail";
++            std::ostringstream msg;
++            msg << "forward_list const_arrow_equals_addressof failed for " << check.iter
++                << ": expected=" << ptr_to_hex(expected_ptr)
++                << " actual=" << ptr_to_hex(actual_ptr);
++            result.error_msg = msg.str();
++          }
++        }
++        else if (check.check == "empty_begin_is_end")
++        {
++          bool empty = (flist.begin() == flist.end());
++          if (!first_check) serial << ",";
++          first_check = false;
++          serial << json_string("empty") << ":" << (empty ? "true" : "false");
++
++          if (!empty)
++          {
++            result.ok = false;
++            result.status = "fail";
++            result.error_msg = "empty_begin_is_end failed on forward_list";
++          }
++        }
++      }
++
++      serial << "}";
++      result.serialized_outputs = serial.str();
++    }
++    else
++    {
++      result.ok = false;
++      result.status = "error";
++      result.error_msg = "Unknown list_type: " + cc.list_type;
++    }
++  }
++  catch (const std::exception& ex)
++  {
++    result.ok = false;
++    result.status = "error";
++    result.error_msg = std::string("Exception: ") + ex.what();
++  }
++  catch (...)
++  {
++    result.ok = false;
++    result.status = "error";
++    result.error_msg = "Unknown exception";
++  }
++
++  return result;
++}
++
++//=============================================================================
++// Main
++//=============================================================================
++
++int main(int argc, char** argv)
++{
++  std::string corpus_path = "brata_corpus/corpus.jsonl";
++  std::string results_path = "brata_results/case_results.jsonl";
++
++  if (argc > 1) corpus_path = argv[1];
++  if (argc > 2) results_path = argv[2];
++
++  // Create results directory
++  std::string results_dir = results_path;
++  size_t slash = results_dir.rfind('/');
++  if (slash != std::string::npos)
++  {
++    results_dir = results_dir.substr(0, slash);
++    std::string mkdir_cmd = "mkdir -p " + results_dir;
++    system(mkdir_cmd.c_str());
++  }
++
++  // Read corpus
++  auto cases = read_corpus(corpus_path);
++  if (cases.empty())
++  {
++    std::cerr << "ERROR: No test cases found in " << corpus_path << std::endl;
++    return 1;
++  }
++
++  // Run cases and write results
++  std::ofstream results_file(results_path.c_str());
++  if (!results_file.is_open())
++  {
++    std::cerr << "ERROR: Cannot write to " << results_path << std::endl;
++    return 1;
++  }
++
++  int total = 0;
++  int passed = 0;
++  int failed = 0;
++
++  for (const auto& cc : cases)
++  {
++    CaseResult cr = run_case(cc);
++    results_file << result_to_json(cr) << "\n";
++    total++;
++    if (cr.ok)
++    {
++      passed++;
++    }
++    else
++    {
++      failed++;
++      std::cerr << "FAIL: " << cr.case_id << " - " << cr.error_msg << std::endl;
++    }
++  }
++
++  results_file.close();
++
++  std::cout << "Results: " << total << " total, " << passed << " passed, " << failed << " failed" << std::endl;
++
++  return failed > 0 ? 1 : 0;
++}

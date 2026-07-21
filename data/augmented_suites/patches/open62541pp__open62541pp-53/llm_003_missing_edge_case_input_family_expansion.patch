@@ -1,0 +1,540 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -48,3 +48,22 @@
+         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+     )
+ endif()
++
++# BRATA harness for monitored item ID uniqueness
++add_executable(
++    brata_harness
++    brata_harness.cpp
++)
++target_link_libraries(
++    brata_harness
++    PRIVATE
++        open62541pp::open62541pp
++        open62541pp_project_options
++)
++target_include_directories(brata_harness PRIVATE ../src)
++set_target_properties(
++    brata_harness
++    PROPERTIES
++        CXX_CLANG_TIDY ""
++)
++
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,175 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for monitored item ID uniqueness test.
++
++Generates a corpus of test cases that verify multiple monitored items
++on the same subscription receive unique monitoredItemId values.
++
++Bug context: The `static` keyword in the callback lambda caused all
++MonitoredItem<Client> objects to share the same ID, breaking the
++mapping between monitored items and their node/attribute IDs.
++
++Target survivor: llm_003_missing_edge_case removes both `static` and
++`const` from the local MonitoredItem in the callback lambda.
++Golden patch removes only `static` but keeps `const`.
++"""
++import json
++import os
++
++CORPUS_DIR = os.path.join(os.path.dirname(__file__), "..", "brata_corpus")
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++
++def make_case(case_id, num_items, same_node, use_event, node_id_str, attribute_id,
++              verify_node_id=False, verify_attribute_id=False):
++    """Create a corpus entry for a monitored item uniqueness test.
++
++    Args:
++        case_id: Unique case identifier
++        num_items: Number of monitored items to create (2+)
++        same_node: Whether all items monitor the same node
++        use_event: Whether to use subscribeEvent (vs subscribeDataChange)
++        node_id_str: NodeId string representation
++        attribute_id: AttributeId value
++        verify_node_id: Whether to verify nodeId in callback
++        verify_attribute_id: Whether to verify attributeId in callback
++    """
++    return {
++        "case_id": case_id,
++        "num_items": num_items,
++        "same_node": same_node,
++        "use_event": use_event,
++        "node_id": node_id_str,
++        "attribute_id": attribute_id,
++        "verify_node_id": verify_node_id,
++        "verify_attribute_id": verify_attribute_id,
++    }
++
++
++def generate_corpus():
++    cases = []
++
++    # --- Boundary family 1: Two items on same node, same attribute ---
++    # This is the core reproducer from the bug report
++    cases.append(make_case(
++        "two_items_same_node_same_attr",
++        num_items=2,
++        same_node=True,
++        use_event=False,
++        node_id_str="i=2258",  # Server_ServerStatus_CurrentTime
++        attribute_id=13,  # Value
++        verify_node_id=True,
++        verify_attribute_id=True,
++    ))
++
++    # --- Boundary family 2: Two items on different nodes ---
++    cases.append(make_case(
++        "two_items_diff_nodes",
++        num_items=2,
++        same_node=False,
++        use_event=False,
++        node_id_str="i=2258",
++        attribute_id=13,
++        verify_node_id=True,
++        verify_attribute_id=True,
++    ))
++
++    # --- Boundary family 3: Three items on same node ---
++    cases.append(make_case(
++        "three_items_same_node",
++        num_items=3,
++        same_node=True,
++        use_event=False,
++        node_id_str="i=2258",
++        attribute_id=13,
++        verify_node_id=True,
++        verify_attribute_id=True,
++    ))
++
++    # --- Boundary family 4: Three items on different nodes ---
++    cases.append(make_case(
++        "three_items_diff_nodes",
++        num_items=3,
++        same_node=False,
++        use_event=False,
++        node_id_str="i=2258",
++        attribute_id=13,
++        verify_node_id=True,
++        verify_attribute_id=True,
++    ))
++
++    # --- Boundary family 5: Five items (stress test) ---
++    cases.append(make_case(
++        "five_items_mixed",
++        num_items=5,
++        same_node=False,
++        use_event=False,
++        node_id_str="i=2258",
++        attribute_id=13,
++        verify_node_id=True,
++        verify_attribute_id=True,
++    ))
++
++    # --- Boundary family 6: Two items with subscribeEvent ---
++    cases.append(make_case(
++        "two_events_same_node",
++        num_items=2,
++        same_node=True,
++        use_event=True,
++        node_id_str="i=2253",  # Server node (has EventNotifier)
++        attribute_id=12,  # EventNotifier
++    ))
++
++    # --- Boundary family 7: Mix of data change and event ---
++    cases.append(make_case(
++        "mix_data_change_and_event",
++        num_items=2,
++        same_node=False,
++        use_event=False,
++        node_id_str="i=2258",
++        attribute_id=13,
++    ))
++
++    # --- Boundary family 8: Single item (baseline sanity check) ---
++    cases.append(make_case(
++        "single_item_baseline",
++        num_items=1,
++        same_node=True,
++        use_event=False,
++        node_id_str="i=2258",
++        attribute_id=13,
++    ))
++
++    # --- Boundary family 9: Two items on same node with subscribeEvent ---
++    # Tests the subscribeEvent path specifically for the const vs non-const difference
++    cases.append(make_case(
++        "two_events_same_node_verify",
++        num_items=2,
++        same_node=True,
++        use_event=True,
++        node_id_str="i=2253",
++        attribute_id=12,
++    ))
++
++    # --- Boundary family 10: Four items, two data change + two event ---
++    cases.append(make_case(
++        "four_items_mixed_data_event",
++        num_items=4,
++        same_node=False,
++        use_event=False,
++        node_id_str="i=2258",
++        attribute_id=13,
++        verify_node_id=True,
++        verify_attribute_id=True,
++    ))
++
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus entries to {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    generate_corpus()
++
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,334 @@
++/**
++ * BRATA harness for monitored item ID uniqueness.
++ *
++ * Reads corpus.jsonl, creates a client-server pair, subscribes multiple
++ * monitored items per case, and verifies that each gets a unique
++ * monitoredItemId.
++ *
++ * The bug was a `static` local variable in the callback lambda causing
++ * all MonitoredItem<Client> objects to share the same ID.
++ *
++ * Target survivor: llm_003_missing_edge_case removes both `static` and
++ * `const` from the local MonitoredItem in the callback lambda.
++ * Golden patch removes only `static` but keeps `const`.
++ */
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "open62541pp/Client.h"
++#include "open62541pp/MonitoredItem.h"
++#include "open62541pp/Server.h"
++#include "open62541pp/Subscription.h"
++#include "open62541pp/types/NodeId.h"
++#include "open62541pp/types/Variant.h"
++
++#include "helper/Runner.h"
++
++using namespace opcua;
++using namespace std::literals::chrono_literals;
++
++// ---------------------------------------------------------------------------
++// JSON helpers (minimal, safe)
++// ---------------------------------------------------------------------------
++
++static std::string jsonEscape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++static std::string jsonString(const std::string& s) {
++    return "\"" + jsonEscape(s) + "\"";
++}
++
++// ---------------------------------------------------------------------------
++// Corpus entry
++// ---------------------------------------------------------------------------
++
++struct CorpusEntry {
++    std::string case_id;
++    int num_items = 0;
++    bool same_node = false;
++    bool use_event = false;
++    std::string node_id_str;
++    int attribute_id = 0;
++};
++
++static std::vector<CorpusEntry> readCorpus(const std::string& path) {
++    std::vector<CorpusEntry> entries;
++    std::ifstream file(path);
++    if (!file.is_open()) {
++        std::cerr << "ERROR: cannot open corpus: " << path << std::endl;
++        return entries;
++    }
++    std::string line;
++    while (std::getline(file, line)) {
++        if (line.empty()) continue;
++        CorpusEntry e;
++        auto findStr = [&](const std::string& key) -> std::string {
++            auto pos = line.find("\"" + key + "\"");
++            if (pos == std::string::npos) return "";
++            pos = line.find(':', pos);
++            if (pos == std::string::npos) return "";
++            pos = line.find_first_of("\"", pos);
++            if (pos == std::string::npos) return "";
++            auto start = pos + 1;
++            auto end = line.find('"', start);
++            if (end == std::string::npos) return "";
++            return line.substr(start, end - start);
++        };
++        auto findInt = [&](const std::string& key) -> int {
++            auto pos = line.find("\"" + key + "\"");
++            if (pos == std::string::npos) return 0;
++            pos = line.find(':', pos);
++            if (pos == std::string::npos) return 0;
++            pos = line.find_first_of("0123456789", pos);
++            if (pos == std::string::npos) return 0;
++            char* end = nullptr;
++            return static_cast<int>(std::strtol(line.c_str() + pos, &end, 10));
++        };
++        auto findBool = [&](const std::string& key) -> bool {
++            auto pos = line.find("\"" + key + "\"");
++            if (pos == std::string::npos) return false;
++            pos = line.find(':', pos);
++            if (pos == std::string::npos) return false;
++            return line.find("true", pos) != std::string::npos;
++        };
++        e.case_id = findStr("case_id");
++        e.num_items = findInt("num_items");
++        e.same_node = findBool("same_node");
++        e.use_event = findBool("use_event");
++        e.node_id_str = findStr("node_id");
++        e.attribute_id = findInt("attribute_id");
++        if (!e.case_id.empty() && e.num_items > 0) {
++            entries.push_back(e);
++        }
++    }
++    return entries;
++}
++
++// ---------------------------------------------------------------------------
++// NodeId parsing helper
++// ---------------------------------------------------------------------------
++
++static NodeId parseNodeId(const std::string& str) {
++    if (str.size() > 2 && str[0] == 'i' && str[1] == '=') {
++        uint32_t id = static_cast<uint32_t>(std::stoul(str.substr(2)));
++        return NodeId(static_cast<uint16_t>(0), id);
++    }
++    if (str.size() > 3 && str[0] == 'n' && str[1] == 's' && str[2] == '=') {
++        auto eq = str.find(';', 3);
++        if (eq != std::string::npos) {
++            uint16_t ns = static_cast<uint16_t>(std::stoul(str.substr(3, eq - 3)));
++            std::string ident = str.substr(eq + 1);
++            if (ident.size() > 2 && ident[0] == 's' && ident[1] == '=') {
++                return NodeId(ns, ident.substr(2));
++            }
++        }
++    }
++    return NodeId(static_cast<uint16_t>(0), static_cast<uint32_t>(0));
++}
++
++// ---------------------------------------------------------------------------
++// Main
++// ---------------------------------------------------------------------------
++
++int main() {
++    // Paths
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++
++    // Ensure results directory exists
++    std::system("mkdir -p brata_results");
++
++    auto entries = readCorpus(corpus_path);
++    if (entries.empty()) {
++        std::cerr << "ERROR: no corpus entries loaded" << std::endl;
++        return 1;
++    }
++
++    // Start server
++    Server server;
++    ServerRunner serverRunner(server);
++
++    // Connect client
++    Client client;
++    client.connect("opc.tcp://localhost:4840");
++
++    std::ofstream results(results_path);
++    if (!results.is_open()) {
++        std::cerr << "ERROR: cannot open results file: " << results_path << std::endl;
++        return 1;
++    }
++
++    // Different node IDs for multi-node tests
++    std::vector<NodeId> testNodes = {
++        NodeId(static_cast<uint16_t>(0), static_cast<uint32_t>(2258)),
++        NodeId(static_cast<uint16_t>(0), static_cast<uint32_t>(2259)),
++        NodeId(static_cast<uint16_t>(0), static_cast<uint32_t>(2260)),
++        NodeId(static_cast<uint16_t>(0), static_cast<uint32_t>(2261)),
++        NodeId(static_cast<uint16_t>(0), static_cast<uint32_t>(2262)),
++    };
++
++    for (const auto& entry : entries) {
++        bool ok = true;
++        std::string status = "pass";
++        std::string error_msg;
++        std::vector<uint32_t> callback_mon_ids;
++        std::atomic<int> callbacksReceived{0};
++        std::vector<uint32_t> returnedMonIds;
++
++        try {
++            auto sub = client.createSubscription();
++
++            for (int i = 0; i < entry.num_items; i++) {
++                NodeId nodeId;
++                if (entry.same_node) {
++                    nodeId = parseNodeId(entry.node_id_str);
++                } else {
++                    nodeId = testNodes[static_cast<size_t>(i) % testNodes.size()];
++                }
++
++                AttributeId attrId = static_cast<AttributeId>(entry.attribute_id);
++
++                if (entry.use_event) {
++                    MonitoringParameters mp{};
++                    auto mon = sub.subscribeEvent(
++                        nodeId,
++                        MonitoringMode::Reporting,
++                        mp,
++                        [&](const auto& item, const auto& /*eventFields*/) {
++                            callback_mon_ids.push_back(item.getMonitoredItemId());
++                            callbacksReceived++;
++                        }
++                    );
++                    returnedMonIds.push_back(mon.getMonitoredItemId());
++                } else {
++                    auto mon = sub.subscribeDataChange(
++                        nodeId,
++                        attrId,
++                        [&](const auto& item, const DataValue& /*value*/) {
++                            callback_mon_ids.push_back(item.getMonitoredItemId());
++                            callbacksReceived++;
++                        }
++                    );
++                    returnedMonIds.push_back(mon.getMonitoredItemId());
++                }
++            }
++
++            // Run iterate to trigger callbacks
++            for (int iter = 0; iter < 5; iter++) {
++                client.runIterate(500);
++                std::this_thread::sleep_for(50ms);
++            }
++
++            // Check 1: Returned MonitoredItem IDs must be non-zero
++            for (size_t i = 0; i < returnedMonIds.size(); i++) {
++                if (returnedMonIds[i] == 0) {
++                    ok = false;
++                    status = "fail";
++                    error_msg += "returned monId[" + std::to_string(i) + "] is 0; ";
++                }
++            }
++
++            // Check 2: Returned MonitoredItem IDs must be unique
++            for (size_t i = 0; i < returnedMonIds.size(); i++) {
++                for (size_t j = i + 1; j < returnedMonIds.size(); j++) {
++                    if (returnedMonIds[i] == returnedMonIds[j]) {
++                        ok = false;
++                        status = "fail";
++                        error_msg += "duplicate returned monId " +
++                                     std::to_string(returnedMonIds[i]) + " at indices " +
++                                     std::to_string(i) + " and " + std::to_string(j) + "; ";
++                    }
++                }
++            }
++
++            // Check 3: Callback received monitored item IDs must be non-zero
++            for (size_t i = 0; i < callback_mon_ids.size(); i++) {
++                if (callback_mon_ids[i] == 0) {
++                    ok = false;
++                    status = "fail";
++                    error_msg += "callback monId[" + std::to_string(i) + "] is 0; ";
++                }
++            }
++
++            // Check 4: Callback received monitored item IDs must be unique
++            for (size_t i = 0; i < callback_mon_ids.size(); i++) {
++                for (size_t j = i + 1; j < callback_mon_ids.size(); j++) {
++                    if (callback_mon_ids[i] == callback_mon_ids[j]) {
++                        ok = false;
++                        status = "fail";
++                        error_msg += "duplicate callback monId " +
++                                     std::to_string(callback_mon_ids[i]) + " at indices " +
++                                     std::to_string(i) + " and " + std::to_string(j) + "; ";
++                    }
++                }
++            }
++
++            // Cleanup
++            sub.deleteSubscription();
++
++        } catch (const std::exception& e) {
++            ok = false;
++            status = "error";
++            error_msg = e.what();
++        } catch (...) {
++            ok = false;
++            status = "error";
++            error_msg = "unknown exception";
++        }
++
++        // Build result JSON
++        std::ostringstream result_json;
++        result_json << "{";
++        result_json << jsonString("case_id") << ":" << jsonString(entry.case_id) << ",";
++        result_json << jsonString("ok") << ":" << (ok ? "true" : "false") << ",";
++        result_json << jsonString("exit_code") << ":" << (ok ? "0" : "1") << ",";
++        result_json << jsonString("status") << ":" << jsonString(status) << ",";
++        result_json << jsonString("num_items") << ":" << entry.num_items << ",";
++        result_json << jsonString("callbacks_received") << ":" << callbacksReceived.load() << ",";
++        result_json << jsonString("returned_mon_ids") << ":[";
++        for (size_t i = 0; i < returnedMonIds.size(); i++) {
++            if (i > 0) result_json << ",";
++            result_json << returnedMonIds[i];
++        }
++        result_json << "],";
++        result_json << jsonString("callback_mon_ids") << ":[";
++        for (size_t i = 0; i < callback_mon_ids.size(); i++) {
++            if (i > 0) result_json << ",";
++            result_json << callback_mon_ids[i];
++        }
++        result_json << "]";
++        if (!error_msg.empty()) {
++            result_json << "," << jsonString("error") << ":" << jsonString(error_msg);
++        }
++        result_json << "}";
++
++        results << result_json.str() << "\n";
++    }
++
++    results.close();
++    client.disconnect();
++
++    std::cout << "Harness complete. Results written to " << results_path << std::endl;
++    return 0;
++}

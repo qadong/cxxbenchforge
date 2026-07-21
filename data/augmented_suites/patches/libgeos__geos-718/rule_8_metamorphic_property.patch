@@ -1,0 +1,1349 @@
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,456 @@
++#!/usr/bin/env python3
++"""
++BRATA corpus generator for TopologyPreservingSimplifier stability test.
++
++Generates MultiLineString inputs designed to expose non-deterministic
++behavior in TopologyPreservingSimplifier::simplify().
++
++The key property tested: simplify() must be deterministic.
++Calling it twice on the same input must produce the same output.
++
++Boundary families targeted:
++  - MultiLineString with many short segments (from issue)
++  - Single LineString in a MultiLineString
++  - MultiLineString with empty component
++  - MultiLineString with collinear/repeated points
++  - MultiLineString with very long lines
++  - MultiLineString with single-point lines
++  - MultiLineString with crossing lines
++  - MultiLineString with very close parallel lines
++  - MultiLineString with varying tolerance values
++"""
++
++import json
++import math
++import random
++
++random.seed(42)
++
++# Seed from the issue: a large MultiLineString with many coordinates
++# We'll use a simplified version and generate variations
++SEED_COORDS = [
++    (194310.3864375258, 6269374.922168917),
++    (194229.76886229333, 6269419.62067134),
++    (194119.46237886624, 6269472.9675241215),
++    (194042.57400657536, 6269505.525209331),
++    (193958.79495780432, 6269533.572399087),
++    (193858.273457618, 6269561.687510971),
++    (193767.74844770491, 6269582.053220367),
++    (193573.44027652525, 6269621.462109578),
++    (193479.14153587425, 6269645.72817361),
++    (193389.2065192624, 6269674.369340893),
++    (193292.52554150842, 6269711.7098361235),
++    (193217.87469098245, 6269746.35423054),
++    (193155.7695470689, 6269778.590772032),
++    (193093.35270858108, 6269814.473358343),
++    (193040.4759504543, 6269849.186005235),
++    (192970.65636582876, 6269900.4158241125),
++    (192894.84779259854, 6269962.719570645),
++    (192836.52751137194, 6270015.289773788),
++    (192778.54118861773, 6270073.778748463),
++    (192625.0316108138, 6270239.666467283),
++    (192568.5592331344, 6270298.716632978),
++    (192512.55439731627, 6270357.292362772),
++    (192453.93355346454, 6270412.985471226),
++    (192393.4425421675, 6270465.931574068),
++    (192347.57891196062, 6270503.173810453),
++    (192301.4481149759, 6270537.770570481),
++    (192237.51733141334, 6270581.932522803),
++    (192171.7275123545, 6270622.940256508),
++    (192058.01465250918, 6270680.941609077),
++    (191985.70151128987, 6270713.673542163),
++    (191909.31407670752, 6270741.572103306),
++    (191822.22883905994, 6270769.640353469),
++    (191449.74269091658, 6270869.872750556),
++    (191380.12348137447, 6270888.596497581),
++    (191124.12204839717, 6270957.488032467),
++    (190824.78393765405, 6271035.233363513),
++    (190464.67651688692, 6271132.212507669),
++    (189704.9321241719, 6271338.029749751),
++    (189668.1076366175, 6271348.087531609),
++    (189348.69862168434, 6271433.655485189),
++    (189138.50515916848, 6271492.849680412),
++    (188856.3881736511, 6271578.910977546),
++    (188790.843257472, 6271599.11193322),
++    (188320.0842628563, 6271744.641655042),
++    (187820.53804792152, 6271896.195374541),
++    (187692.69874469453, 6271935.632014541),
++    (187619.1610890765, 6271957.055092225),
++    (187607.1385840708, 6271960.379660216),
++    (187539.91274358073, 6271978.970125731),
++    (187150.99583859628, 6272106.017375912),
++    (187088.7459793447, 6272125.86338048),
++    (186794.37271789095, 6272204.755950004),
++    (186715.3581433259, 6272226.9430276),
++    (186386.019429814, 6272324.902724626),
++    (186341.98143925617, 6272338.33728588),
++    (186228.48008644333, 6272372.704076362),
++    (186148.8198588317, 6272397.130705383),
++    (185908.72598108876, 6272470.3262004275),
++    (184829.45012200074, 6272795.583095043),
++    (184445.90994842158, 6272911.174952552),
++    (184084.39990207044, 6273020.101453073),
++    (183928.0962050476, 6273064.4969112985),
++    (182967.9099372102, 6273321.187642189),
++    (182437.8733137471, 6273462.573600028),
++    (182195.7756851699, 6273527.329633407),
++    (181451.6494170132, 6273725.926944476),
++    (181349.51378421034, 6273753.394341246),
++    (180894.95177550512, 6273876.39644083),
++    (180646.27516502203, 6273951.606744456),
++    (180527.5417961419, 6273987.405251751),
++    (180453.04679290304, 6274011.0052037),
++    (180394.06972668075, 6274031.602196206),
++    (180335.10379240758, 6274053.403845108),
++    (180288.73922449216, 6274073.542850133),
++    (180239.85883608487, 6274096.091127523),
++    (180172.97808601626, 6274130.278434857),
++    (180095.22142169712, 6274176.291545229),
++    (180053.242841719, 6274204.93110029),
++    (180002.03587595408, 6274241.205747136),
++    (179936.64680706212, 6274291.97015417),
++    (179876.75692101536, 6274344.431552935),
++    (179788.01302295495, 6274433.304484509),
++    (179730.2493391823, 6274498.560004091),
++    (179617.97250076823, 6274621.352372588),
++    (179525.2990246828, 6274717.490354004),
++    (179439.85018354992, 6274796.916150924),
++    (179358.47563578002, 6274869.0125483805),
++    (179299.48743760868, 6274917.065843037),
++    (178963.19125592217, 6275182.958891726),
++    (178872.84435719438, 6275259.249852135),
++    (178787.77400233014, 6275335.965722783),
++    (178712.68900579007, 6275410.527225275),
++    (178494.07978977027, 6275641.953757119),
++    (177877.44773441908, 6276298.935552551),
++    (177659.651150682, 6276529.351169971),
++    (177237.7168847283, 6276979.118426997),
++    (176836.78860668722, 6277406.437319403),
++    (176724.22233759708, 6277523.229470048),
++    (176645.04078379582, 6277599.507615941),
++    (176614.50584747124, 6277629.007448478),
++    (176501.08241830196, 6277727.538993572),
++    (176424.34989329817, 6277788.915985597),
++    (176350.85676547643, 6277843.928209411),
++    (176274.5249906395, 6277897.243390758),
++    (176156.33708726428, 6277973.049636971),
++    (176064.33152812364, 6278026.925783878),
++    (175960.02516525035, 6278082.7034044145),
++    (175832.28604956504, 6278145.356064293),
++    (175696.1868401212, 6278204.512415867),
++    (175593.32763062822, 6278243.808757859),
++    (175473.42540709476, 6278283.529652145),
++    (175334.88830080253, 6278323.9127527755),
++    (175224.9714355933, 6278350.359629461),
++    (175125.2736996388, 6278371.238801115),
++    (175012.75195834498, 6278390.997674488),
++    (174923.1286363073, 6278402.914130773),
++    (174785.29284280707, 6278416.494158423),
++    (174676.0216306444, 6278421.977100771),
++    (174100.86721756277, 6278440.191358953),
++    (173698.97045995184, 6278452.939665534),
++    (173540.2399980297, 6278455.129456483),
++    (173327.2190204477, 6278456.521416915),
++    (173064.77218895347, 6278454.569277345),
++    (172730.62447343933, 6278444.333283348),
++    (172564.44673758312, 6278438.375023896),
++    (172464.9493767121, 6278432.926021066),
++    (172257.23833884092, 6278419.142266356),
++    (172119.8255594057, 6278408.668664824),
++    (171877.5052918469, 6278387.432925874),
++    (171702.3329411346, 6278369.490380695),
++    (171082.127530129, 6278305.138576055),
++    (170505.1140815511, 6278245.047911142),
++    (170402.29939985444, 6278235.083765929),
++    (170292.12649981634, 6278227.3433137005),
++    (170194.47704249248, 6278221.521004526),
++    (170041.15670782293, 6278214.340727894),
++    (169855.24202624903, 6278210.2498401515),
++    (169705.57297087752, 6278210.131017717),
++    (169622.81806142177, 6278211.387140695),
++    (169526.35972264942, 6278213.848463291),
++    (169378.70555006122, 6278219.6028685635),
++    (169239.1331725046, 6278228.310869838),
++    (169075.88313925627, 6278241.890616841),
++    (168886.91830363468, 6278260.9871729845),
++    (168734.08777472458, 6278281.526628219),
++    (168578.49652244285, 6278304.18798594),
++    (168370.69642897905, 6278340.038887247),
++    (168134.54326121017, 6278389.571774863),
++    (168031.3500932448, 6278412.437122872),
++    (167946.24634253338, 6278433.265522698),
++    (167775.02583374424, 6278477.027397188),
++    (167221.3672143348, 6278632.35162899),
++    (166564.38184357106, 6278819.168873168),
++    (166459.41869570207, 6278848.757844283),
++    (166041.4919314169, 6278967.029884336),
++    (165837.27632555665, 6279028.602620861),
++    (165678.90208600505, 6279078.563955241),
++    (165512.601898709, 6279134.518284295),
++    (165331.74112201715, 6279198.536874455),
++    (165093.95155773364, 6279292.927407073),
++    (164927.9074052664, 6279363.551229157),
++    (164822.33200019805, 6279410.390767568),
++    (164716.75659512973, 6279459.743182722),
++    (164550.01112987046, 6279542.473213391),
++    (164382.6311435137, 6279628.973055033),
++    (164171.31335414085, 6279747.323929873),
++    (163970.61544418964, 6279867.83266412),
++    (163782.9196507631, 6279988.529877836),
++    (163630.74590684866, 6280090.722325979),
++    (163479.24007987903, 6280199.5886100065),
++    (163379.94309409146, 6280273.819513355),
++    (163247.127809626, 6280378.001954607),
++    (163115.57043540652, 6280484.698602745),
++    (163059.6880510283, 6280531.968840754),
++    (162875.54334935802, 6280694.275525646),
++    (162783.88288063885, 6280779.377839527),
++    (162689.60640388602, 6280869.388223054),
++    (162596.5767054301, 6280961.284363624),
++    (162447.34179607264, 6281113.020460335),
++    (162357.3288558172, 6281210.998327417),
++    (162269.20834690524, 6281309.588642108),
++    (162101.57232571964, 6281505.567054671),
++    (162010.35713496362, 6281621.668706291),
++    (161854.3873964132, 6281821.407357725),
++    (161723.431147444, 6281998.836028648),
++    (161601.6030967198, 6282162.155893708),
++    (161215.4580470561, 6282692.4535129145),
++    (161104.21647990638, 6282844.135795295),
++    (160829.9141226427, 6283218.198562569),
++    (160702.65368076783, 6283385.584448484),
++    (160574.558342712, 6283548.625397618),
++    (160460.78982312127, 6283687.600801415),
++    (160371.35574421793, 6283794.543099508),
++    (160231.61638742514, 6283954.27963882),
++    (160087.1570842227, 6284113.3397397725),
++    (159955.12103619284, 6284254.006129454),
++    (159817.01807591468, 6284395.35434521),
++    (159744.50455961193, 6284466.955143437),
++    (159590.92819011354, 6284616.189126318),
++    (159504.75577229046, 6284696.999112322),
++    (159389.42877982865, 6284802.459260868),
++    (159281.02585969414, 6284898.169562886),
++    (159107.41198185296, 6285047.326225455),
++    (158927.04101092063, 6285194.650745688),
++    (158757.7018015259, 6285325.923272096),
++]
++
++
++def coord_to_wkt(c):
++    return f"{c[0]} {c[1]}"
++
++
++def make_linestring(coords):
++    pts = ", ".join(coord_to_wkt(c) for c in coords)
++    return f"({pts})"
++
++
++def make_multilinestring(lines):
++    ls = ", ".join(make_linestring(l) for l in lines)
++    return f"MULTILINESTRING({ls})"
++
++
++def generate_cases():
++    cases = []
++
++    # Case 1: The seed from the issue - large MultiLineString with one long line
++    case_id = 0
++
++    # Case 1: Full seed as a single line in MultiLineString
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring([SEED_COORDS]),
++        "tolerance": 1222.0
++    })
++    case_id += 1
++
++    # Case 2: Seed split into multiple lines
++    mid = len(SEED_COORDS) // 2
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring([SEED_COORDS[:mid], SEED_COORDS[mid:]]),
++        "tolerance": 1222.0
++    })
++    case_id += 1
++
++    # Case 3: Seed split into 3 lines
++    third = len(SEED_COORDS) // 3
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring([SEED_COORDS[:third], SEED_COORDS[third:2*third], SEED_COORDS[2*third:]]),
++        "tolerance": 1222.0
++    })
++    case_id += 1
++
++    # Case 4: Seed with different tolerance
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring([SEED_COORDS]),
++        "tolerance": 500.0
++    })
++    case_id += 1
++
++    # Case 5: Seed with very small tolerance
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring([SEED_COORDS]),
++        "tolerance": 10.0
++    })
++    case_id += 1
++
++    # Case 6: Two identical lines (should produce identical simplified results)
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring([SEED_COORDS[:20], SEED_COORDS[:20]]),
++        "tolerance": 100.0
++    })
++    case_id += 1
++
++    # Case 7: Single short line
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": "MULTILINESTRING((0 0, 10 0, 20 5, 30 0, 40 5))",
++        "tolerance": 5.0
++    })
++    case_id += 1
++
++    # Case 8: Empty MultiLineString
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": "MULTILINESTRING EMPTY",
++        "tolerance": 10.0
++    })
++    case_id += 1
++
++    # Case 9: MultiLineString with one empty and one non-empty line
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": "MULTILINESTRING(EMPTY, (0 0, 10 0, 20 5))",
++        "tolerance": 5.0
++    })
++    case_id += 1
++
++    # Case 10: MultiLineString with collinear points
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": "MULTILINESTRING((0 0, 1 0, 2 0, 3 0, 4 0, 5 0, 6 0, 7 0, 8 0, 9 0, 10 0))",
++        "tolerance": 2.0
++    })
++    case_id += 1
++
++    # Case 11: MultiLineString with zigzag pattern (many direction changes)
++    zigzag = [(i, i % 2 * 10) for i in range(50)]
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring([zigzag]),
++        "tolerance": 5.0
++    })
++    case_id += 1
++
++    # Case 12: MultiLineString with very close parallel lines
++    close_parallel = [
++        [(0, 0), (100, 0), (200, 0), (300, 0), (400, 0)],
++        [(0, 0.001), (100, 0.001), (200, 0.001), (300, 0.001), (400, 0.001)]
++    ]
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring(close_parallel),
++        "tolerance": 10.0
++    })
++    case_id += 1
++
++    # Case 13: MultiLineString with crossing lines
++    crossing = [
++        [(0, 0), (100, 100), (200, 0), (300, 100)],
++        [(0, 100), (100, 0), (200, 100), (300, 0)]
++    ]
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring(crossing),
++        "tolerance": 20.0
++    })
++    case_id += 1
++
++    # Case 14: MultiLineString with many short segments (spiral-like)
++    spiral = []
++    for i in range(100):
++        angle = i * 0.5
++        r = i * 0.5
++        spiral.append((r * math.cos(angle), r * math.sin(angle)))
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring([spiral]),
++        "tolerance": 5.0
++    })
++    case_id += 1
++
++    # Case 15: MultiLineString with single-point lines
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": "MULTILINESTRING((0 0, 1 1), (2 2), (3 3, 4 4))",
++        "tolerance": 2.0
++    })
++    case_id += 1
++
++    # Case 16: MultiLineString with many lines (stress test)
++    many_lines = []
++    for i in range(20):
++        line = [(i * 10 + j, j * 5) for j in range(10)]
++        many_lines.append(line)
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring(many_lines),
++        "tolerance": 10.0
++    })
++    case_id += 1
++
++    # Case 17: Seed with tolerance 0 (should preserve everything)
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring([SEED_COORDS[:30]]),
++        "tolerance": 0.0
++    })
++    case_id += 1
++
++    # Case 18: Seed with very large tolerance (should simplify heavily)
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring([SEED_COORDS]),
++        "tolerance": 10000.0
++    })
++    case_id += 1
++
++    # Case 19: MultiLineString with reversed coordinate order
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring([list(reversed(SEED_COORDS))]),
++        "tolerance": 1222.0
++    })
++    case_id += 1
++
++    # Case 20: MultiLineString with duplicate consecutive points
++    dup_coords = []
++    for c in SEED_COORDS[:30]:
++        dup_coords.append(c)
++        dup_coords.append(c)  # duplicate
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "wkt": make_multilinestring([dup_coords]),
++        "tolerance": 500.0
++    })
++    case_id += 1
++
++    return cases
++
++
++def main():
++    cases = generate_cases()
++    with open("/home/geos/brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} corpus cases")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,652 @@
++/**
++ * BRATA corpus generator + replay harness for TopologyPreservingSimplifier stability test.
++ *
++ * Generates MultiLineString inputs and tests that TopologyPreservingSimplifier::simplify()
++ * is deterministic (same input -> same output on repeated calls).
++ *
++ * Reads corpus from brata_corpus/corpus.jsonl
++ * Writes results to brata_results/case_results.jsonl
++ */
++
++#include <geos/io/WKTReader.h>
++#include <geos/io/WKTWriter.h>
++#include <geos/geom/Geometry.h>
++#include <geos/geom/GeometryFactory.h>
++#include <geos/geom/PrecisionModel.h>
++#include <geos/geom/CoordinateSequence.h>
++#include <geos/geom/Coordinate.h>
++#include <geos/simplify/TopologyPreservingSimplifier.h>
++
++#include <iostream>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <memory>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <iomanip>
++
++// ---------------------------------------------------------------------------
++// JSON helpers (minimal, correct)
++// ---------------------------------------------------------------------------
++
++static std::string json_escape(const std::string& s) {
++    std::ostringstream out;
++    out << '"';
++    for (char c : s) {
++        switch (c) {
++            case '"': out << "\\\""; break;
++            case '\\': out << "\\\\"; break;
++            case '\n': out << "\\n"; break;
++            case '\r': out << "\\r"; break;
++            case '\t': out << "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    out << "\\u" << std::hex << std::setw(4) << std::setfill('0')
++                        << static_cast<int>(static_cast<unsigned char>(c));
++                } else {
++                    out << c;
++                }
++        }
++    }
++    out << '"';
++    return out.str();
++}
++
++static std::string json_bool(bool v) {
++    return v ? "true" : "false";
++}
++
++// ---------------------------------------------------------------------------
++// Corpus generation
++// ---------------------------------------------------------------------------
++
++using Coord = std::pair<double, double>;
++
++static std::string coord_str(const Coord& c) {
++    std::ostringstream os;
++    os << c.first << " " << c.second;
++    return os.str();
++}
++
++static std::string linestring_str(const std::vector<Coord>& coords) {
++    std::ostringstream os;
++    os << "(";
++    for (size_t i = 0; i < coords.size(); ++i) {
++        if (i > 0) os << ", ";
++        os << coord_str(coords[i]);
++    }
++    os << ")";
++    return os.str();
++}
++
++static std::string multilinestring_str(const std::vector<std::vector<Coord>>& lines) {
++    std::ostringstream os;
++    os << "MULTILINESTRING(";
++    for (size_t i = 0; i < lines.size(); ++i) {
++        if (i > 0) os << ", ";
++        os << linestring_str(lines[i]);
++    }
++    os << ")";
++    return os.str();
++}
++
++// Seed coordinates from the issue (simplified subset)
++static std::vector<Coord> seed_coords() {
++    return {
++        {194310.3864, 6269374.9222},
++        {194229.7689, 6269419.6207},
++        {194119.4624, 6269472.9675},
++        {194042.5740, 6269505.5252},
++        {193958.7950, 6269533.5724},
++        {193858.2735, 6269561.6875},
++        {193767.7484, 6269582.0532},
++        {193573.4403, 6269621.4621},
++        {193479.1415, 6269645.7282},
++        {193389.2065, 6269674.3693},
++        {193292.5255, 6269711.7098},
++        {193217.8747, 6269746.3542},
++        {193155.7695, 6269778.5908},
++        {193093.3527, 6269814.4734},
++        {193040.4759, 6269849.1860},
++        {192970.6564, 6269900.4158},
++        {192894.8478, 6269962.7196},
++        {192836.5275, 6270015.2898},
++        {192778.5412, 6270073.7787},
++        {192625.0316, 6270239.6665},
++        {192568.5592, 6270298.7166},
++        {192512.5544, 6270357.2924},
++        {192453.9336, 6270412.9855},
++        {192393.4425, 6270465.9316},
++        {192347.5789, 6270503.1738},
++        {192301.4481, 6270537.7706},
++        {192237.5173, 6270581.9325},
++        {192171.7275, 6270622.9403},
++        {192058.0147, 6270680.9416},
++        {191985.7015, 6270713.6735},
++        {191909.3141, 6270741.5721},
++        {191822.2288, 6270769.6404},
++        {191449.7427, 6270869.8728},
++        {191380.1235, 6270888.5965},
++        {191124.1220, 6270957.4880},
++        {190824.7839, 6271035.2334},
++        {190464.6765, 6271132.2125},
++        {189704.9321, 6271338.0297},
++        {189668.1076, 6271348.0875},
++        {189348.6986, 6271433.6555},
++        {189138.5052, 6271492.8497},
++        {188856.3882, 6271578.9110},
++        {188790.8433, 6271599.1119},
++        {188320.0843, 6271744.6417},
++        {187820.5380, 6271896.1954},
++        {187692.6987, 6271935.6320},
++        {187619.1611, 6271957.0551},
++        {187607.1386, 6271960.3797},
++        {187539.9127, 6271978.9701},
++        {187150.9958, 6272106.0174},
++        {187088.7460, 6272125.8634},
++        {186794.3727, 6272204.7560},
++        {186715.3581, 6272226.9430},
++        {186386.0194, 6272324.9027},
++        {186341.9814, 6272338.3373},
++        {186228.4801, 6272372.7041},
++        {186148.8199, 6272397.1307},
++        {185908.7260, 6272470.3262},
++        {184829.4501, 6272795.5831},
++        {184445.9099, 6272911.1750},
++        {184084.3999, 6273020.1015},
++        {183928.0962, 6273064.4969},
++        {182967.9099, 6273321.1876},
++        {182437.8733, 6273462.5736},
++        {182195.7757, 6273527.3296},
++        {181451.6494, 6273725.9269},
++        {181349.5138, 6273753.3943},
++        {180894.9518, 6273876.3964},
++        {180646.2752, 6273951.6067},
++        {180527.5418, 6273987.4053},
++        {180453.0468, 6274011.0052},
++        {180394.0697, 6274031.6022},
++        {180335.1038, 6274053.4038},
++        {180288.7392, 6274073.5429},
++        {180239.8588, 6274096.0911},
++        {180172.9781, 6274130.2784},
++        {180095.2214, 6274176.2915},
++        {180053.2428, 6274204.9311},
++        {180002.0359, 6274241.2057},
++        {179936.6468, 6274291.9702},
++        {179876.7569, 6274344.4316},
++        {179788.0130, 6274433.3045},
++        {179730.2493, 6274498.5600},
++        {179617.9725, 6274621.3524},
++        {179525.2990, 6274717.4904},
++        {179439.8502, 6274796.9162},
++        {179358.4756, 6274869.0125},
++        {179299.4874, 6274917.0658},
++        {178963.1913, 6275182.9589},
++        {178872.8444, 6275259.2499},
++        {178787.7740, 6275335.9657},
++        {178712.6890, 6275410.5272},
++        {178494.0798, 6275641.9538},
++        {177877.4477, 6276298.9356},
++        {177659.6512, 6276529.3512},
++        {177237.7169, 6276979.1184},
++        {176836.7886, 6277406.4373},
++        {176724.2223, 6277523.2295},
++        {176645.0408, 6277599.5076},
++        {176614.5058, 6277629.0074},
++        {176501.0824, 6277727.5390},
++        {176424.3499, 6277788.9160},
++        {176350.8568, 6277843.9282},
++        {176274.5250, 6277897.2434},
++        {176156.3371, 6277973.0496},
++        {176064.3315, 6278026.9258},
++        {175960.0252, 6278082.7034},
++        {175832.2860, 6278145.3561},
++        {175696.1868, 6278204.5124},
++        {175593.3276, 6278243.8088},
++        {175473.4254, 6278283.5297},
++        {175334.8883, 6278323.9128},
++        {175224.9714, 6278350.3596},
++        {175125.2737, 6278371.2388},
++        {175012.7520, 6278390.9977},
++        {174923.1286, 6278402.9141},
++        {174785.2928, 6278416.4942},
++        {174676.0216, 6278421.9771},
++        {174100.8672, 6278440.1914},
++        {173698.9705, 6278452.9397},
++        {173540.2400, 6278455.1295},
++        {173327.2190, 6278456.5214},
++        {173064.7722, 6278454.5693},
++        {172730.6245, 6278444.3333},
++        {172564.4467, 6278438.3750},
++        {172464.9494, 6278432.9260},
++        {172257.2383, 6278419.1423},
++        {172119.8256, 6278408.6687},
++        {171877.5053, 6278387.4329},
++        {171702.3329, 6278369.4904},
++        {171082.1275, 6278305.1386},
++        {170505.1141, 6278245.0479},
++        {170402.2994, 6278235.0838},
++        {170292.1265, 6278227.3433},
++        {170194.4770, 6278221.5210},
++        {170041.1567, 6278214.3407},
++        {169855.2420, 6278210.2498},
++        {169705.5730, 6278210.1310},
++        {169622.8181, 6278211.3871},
++        {169526.3597, 6278213.8485},
++        {169378.7056, 6278219.6029},
++        {169239.1332, 6278228.3109},
++        {169075.8831, 6278241.8906},
++        {168886.9183, 6278260.9872},
++        {168734.0878, 6278281.5266},
++        {168578.4965, 6278304.1880},
++        {168370.6964, 6278340.0389},
++        {168134.5433, 6278389.5718},
++        {168031.3501, 6278412.4371},
++        {167946.2463, 6278433.2655},
++        {167775.0258, 6278477.0274},
++        {167221.3672, 6278632.3516},
++        {166564.3818, 6278819.1689},
++        {166459.4187, 6278848.7578},
++        {166041.4919, 6278967.0299},
++        {165837.2763, 6279028.6026},
++        {165678.9021, 6279078.5640},
++        {165512.6019, 6279134.5183},
++        {165331.7411, 6279198.5369},
++        {165093.9516, 6279292.9274},
++        {164927.9074, 6279363.5512},
++        {164822.3320, 6279410.3908},
++        {164716.7566, 6279459.7432},
++        {164550.0111, 6279542.4732},
++        {164382.6311, 6279628.9731},
++        {164171.3134, 6279747.3239},
++        {163970.6154, 6279867.8327},
++        {163782.9197, 6279988.5299},
++        {163630.7459, 6280090.7223},
++        {163479.2401, 6280199.5886},
++        {163379.9431, 6280273.8195},
++        {163247.1278, 6280378.0020},
++        {163115.5704, 6280484.6986},
++        {163059.6881, 6280531.9688},
++        {162875.5433, 6280694.2755},
++        {162783.8829, 6280779.3778},
++        {162689.6064, 6280869.3882},
++        {162596.5767, 6280961.2844},
++        {162447.3418, 6281113.0205},
++        {162357.3289, 6281210.9983},
++        {162269.2083, 6281309.5886},
++        {162101.5723, 6281505.5671},
++        {162010.3571, 6281621.6687},
++        {161854.3874, 6281821.4074},
++        {161723.4311, 6281998.8360},
++        {161601.6031, 6282162.1559},
++        {161215.4580, 6282692.4535},
++        {161104.2165, 6282844.1358},
++        {160829.9141, 6283218.1986},
++        {160702.6537, 6283385.5844},
++        {160574.5583, 6283548.6254},
++        {160460.7898, 6283687.6008},
++        {160371.3557, 6283794.5431},
++        {160231.6164, 6283954.2796},
++        {160087.1571, 6284113.3397},
++        {159955.1210, 6284254.0061},
++        {159817.0181, 6284395.3543},
++        {159744.5046, 6284466.9551},
++        {159590.9282, 6284616.1891},
++        {159504.7558, 6284696.9991},
++        {159389.4288, 6284802.4593},
++        {159281.0259, 6284898.1696},
++        {159107.4120, 6285047.3262},
++        {158927.0410, 6285194.6507},
++        {158757.7018, 6285325.9233}
++    };
++}
++
++struct CorpusCase {
++    std::string case_id;
++    std::string wkt;
++    double tolerance;
++};
++
++static std::vector<CorpusCase> generate_cases() {
++    std::vector<CorpusCase> cases;
++    auto seed = seed_coords();
++    int id = 0;
++
++    // Case 0: Full seed as single line
++    cases.push_back({"case_0", multilinestring_str({seed}), 1222.0});
++    id++;
++
++    // Case 1: Seed split into 2 lines
++    size_t mid = seed.size() / 2;
++    cases.push_back({"case_1", multilinestring_str({
++        std::vector<Coord>(seed.begin(), seed.begin() + mid),
++        std::vector<Coord>(seed.begin() + mid, seed.end())
++    }), 1222.0});
++    id++;
++
++    // Case 2: Seed split into 3 lines
++    size_t third = seed.size() / 3;
++    cases.push_back({"case_2", multilinestring_str({
++        std::vector<Coord>(seed.begin(), seed.begin() + third),
++        std::vector<Coord>(seed.begin() + third, seed.begin() + 2*third),
++        std::vector<Coord>(seed.begin() + 2*third, seed.end())
++    }), 1222.0});
++    id++;
++
++    // Case 3: Seed with different tolerance
++    cases.push_back({"case_3", multilinestring_str({seed}), 500.0});
++    id++;
++
++    // Case 4: Seed with small tolerance
++    cases.push_back({"case_4", multilinestring_str({seed}), 10.0});
++    id++;
++
++    // Case 5: Two identical lines
++    auto seed20 = std::vector<Coord>(seed.begin(), seed.begin() + 20);
++    cases.push_back({"case_5", multilinestring_str({seed20, seed20}), 100.0});
++    id++;
++
++    // Case 6: Short line
++    cases.push_back({"case_6", "MULTILINESTRING((0 0, 10 0, 20 5, 30 0, 40 5))", 5.0});
++    id++;
++
++    // Case 7: Empty
++    cases.push_back({"case_7", "MULTILINESTRING EMPTY", 10.0});
++    id++;
++
++    // Case 8: Collinear points
++    cases.push_back({"case_8", "MULTILINESTRING((0 0, 1 0, 2 0, 3 0, 4 0, 5 0, 6 0, 7 0, 8 0, 9 0, 10 0))", 2.0});
++    id++;
++
++    // Case 9: Zigzag
++    std::vector<Coord> zigzag;
++    for (int i = 0; i < 50; i++) {
++        zigzag.push_back({(double)i, (double)(i % 2 * 10)});
++    }
++    cases.push_back({"case_9", multilinestring_str({zigzag}), 5.0});
++    id++;
++
++    // Case 10: Close parallel lines
++    std::vector<Coord> par1, par2;
++    for (int i = 0; i <= 40; i++) {
++        par1.push_back({(double)(i * 10), 0.0});
++        par2.push_back({(double)(i * 10), 0.001});
++    }
++    cases.push_back({"case_10", multilinestring_str({par1, par2}), 10.0});
++    id++;
++
++    // Case 11: Crossing lines
++    cases.push_back({"case_11", "MULTILINESTRING((0 0, 100 100, 200 0, 300 100), (0 100, 100 0, 200 100, 300 0))", 20.0});
++    id++;
++
++    // Case 12: Spiral
++    std::vector<Coord> spiral;
++    for (int i = 0; i < 100; i++) {
++        double angle = i * 0.5;
++        double r = i * 0.5;
++        spiral.push_back({r * std::cos(angle), r * std::sin(angle)});
++    }
++    cases.push_back({"case_12", multilinestring_str({spiral}), 5.0});
++    id++;
++
++    // Case 13: Many lines
++    std::vector<std::vector<Coord>> many_lines;
++    for (int i = 0; i < 20; i++) {
++        std::vector<Coord> line;
++        for (int j = 0; j < 10; j++) {
++            line.push_back({(double)(i * 10 + j), (double)(j * 5)});
++        }
++        many_lines.push_back(line);
++    }
++    cases.push_back({"case_13", multilinestring_str(many_lines), 10.0});
++    id++;
++
++    // Case 14: Zero tolerance
++    auto seed30 = std::vector<Coord>(seed.begin(), seed.begin() + 30);
++    cases.push_back({"case_14", multilinestring_str({seed30}), 0.0});
++    id++;
++
++    // Case 15: Very large tolerance
++    cases.push_back({"case_15", multilinestring_str({seed}), 10000.0});
++    id++;
++
++    // Case 16: Reversed order
++    std::vector<Coord> rev_seed(seed.rbegin(), seed.rend());
++    cases.push_back({"case_16", multilinestring_str({rev_seed}), 1222.0});
++    id++;
++
++    // Case 17: Duplicate consecutive points
++    std::vector<Coord> dup;
++    for (size_t i = 0; i < 30 && i < seed.size(); i++) {
++        dup.push_back(seed[i]);
++        dup.push_back(seed[i]);
++    }
++    cases.push_back({"case_17", multilinestring_str({dup}), 500.0});
++    id++;
++
++    // Case 18: Single line with 2 points
++    cases.push_back({"case_18", "MULTILINESTRING((0 0, 100 100))", 10.0});
++    id++;
++
++    // Case 19: Three lines sharing endpoints
++    cases.push_back({"case_19", "MULTILINESTRING((0 0, 50 50, 100 0), (50 50, 50 100), (50 50, 0 100))", 15.0});
++    id++;
++
++    return cases;
++}
++
++// ---------------------------------------------------------------------------
++// Corpus file I/O
++// ---------------------------------------------------------------------------
++
++static void write_corpus(const std::string& path, const std::vector<CorpusCase>& cases) {
++    std::ofstream f(path);
++    if (!f) {
++        std::cerr << "ERROR: cannot write " << path << std::endl;
++        std::exit(1);
++    }
++    for (const auto& c : cases) {
++        f << "{\"case_id\":" << json_escape(c.case_id)
++          << ",\"wkt\":" << json_escape(c.wkt)
++          << ",\"tolerance\":" << c.tolerance
++          << "}\n";
++    }
++    std::cout << "Generated " << cases.size() << " corpus cases" << std::endl;
++}
++
++static std::vector<CorpusCase> read_corpus(const std::string& path) {
++    std::vector<CorpusCase> cases;
++    std::ifstream f(path);
++    if (!f) {
++        std::cerr << "ERROR: cannot read " << path << std::endl;
++        std::exit(1);
++    }
++    std::string line;
++    while (std::getline(f, line)) {
++        if (line.empty()) continue;
++        auto find_field = [&](const std::string& key) -> std::string {
++            auto pos = line.find("\"" + key + "\":");
++            if (pos == std::string::npos) return "";
++            pos = line.find(':', pos) + 1;
++            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++            if (line[pos] == '"') {
++                pos++;
++                std::string val;
++                while (pos < line.size() && line[pos] != '"') {
++                    if (line[pos] == '\\' && pos + 1 < line.size()) {
++                        pos++;
++                        if (line[pos] == '"') val += '"';
++                        else if (line[pos] == '\\') val += '\\';
++                        else if (line[pos] == 'n') val += '\n';
++                        else { val += '\\'; val += line[pos]; }
++                    } else {
++                        val += line[pos];
++                    }
++                    pos++;
++                }
++                return val;
++            } else {
++                std::string val;
++                while (pos < line.size() && (std::isdigit(line[pos]) || line[pos] == '.' || line[pos] == '-' || line[pos] == 'e' || line[pos] == 'E' || line[pos] == '+')) {
++                    val += line[pos];
++                    pos++;
++                }
++                return val;
++            }
++        };
++        CorpusCase c;
++        c.case_id = find_field("case_id");
++        c.wkt = find_field("wkt");
++        std::string tol_str = find_field("tolerance");
++        c.tolerance = tol_str.empty() ? 0.0 : std::stod(tol_str);
++        cases.push_back(c);
++    }
++    return cases;
++}
++
++// ---------------------------------------------------------------------------
++// Replay
++// ---------------------------------------------------------------------------
++
++static void write_result(std::ofstream& f, const std::string& case_id, bool ok,
++                         int exit_code, const std::string& status,
++                         const std::string& det = "",
++                         bool valid1 = true, bool valid2 = true,
++                         const std::string& wkt1 = "",
++                         const std::string& wkt2 = "",
++                         const std::string& exc_type = "",
++                         const std::string& exc_msg = "") {
++    std::string json = "{\"case_id\":" + json_escape(case_id)
++      + ",\"ok\":" + json_bool(ok)
++      + ",\"exit_code\":" + std::to_string(exit_code)
++      + ",\"status\":" + json_escape(status);
++
++    if (!det.empty()) {
++        json += ",\"deterministic\":" + det;
++    }
++    if (!exc_type.empty()) {
++        json += ",\"exception_type\":" + json_escape(exc_type);
++    }
++    if (!exc_msg.empty()) {
++        json += ",\"exception_msg\":" + json_escape(exc_msg);
++    }
++    if (!wkt1.empty() || !wkt2.empty()) {
++        json += ",\"serialized_outputs\":{";
++        json += "\"wkt1\":" + json_escape(wkt1);
++        json += ",\"wkt2\":" + json_escape(wkt2);
++        json += "}";
++    }
++    json += "}\n";
++    f << json;
++    // Also print to stdout for mutation test comparison
++    std::cout << json;
++}
++
++static void run_replay(const std::string& corpus_path, const std::string& results_path) {
++    auto cases = read_corpus(corpus_path);
++
++    auto gf = geos::geom::GeometryFactory::create();
++    geos::io::WKTReader reader(gf.get());
++    geos::io::WKTWriter writer;
++    writer.setTrim(true);
++
++    std::ofstream f(results_path);
++    if (!f) {
++        std::cerr << "ERROR: cannot write " << results_path << std::endl;
++        std::exit(1);
++    }
++
++    for (const auto& c : cases) {
++        // Parse WKT
++        std::unique_ptr<geos::geom::Geometry> geom;
++        try {
++            geom = reader.read(c.wkt);
++        } catch (const std::exception& e) {
++            write_result(f, c.case_id, false, 0, "error", "", true, true, "", "",
++                         "std::exception", std::string("PARSE_ERROR: ") + e.what());
++            continue;
++        }
++
++        // First simplify
++        std::unique_ptr<geos::geom::Geometry> result1;
++        try {
++            result1 = geos::simplify::TopologyPreservingSimplifier::simplify(geom.get(), c.tolerance);
++        } catch (const std::exception& e) {
++            write_result(f, c.case_id, false, 0, "error", "", true, true, "", "",
++                         "std::exception", std::string("SIMPLIFY1_ERROR: ") + e.what());
++            continue;
++        }
++
++        // Second simplify
++        std::unique_ptr<geos::geom::Geometry> result2;
++        try {
++            result2 = geos::simplify::TopologyPreservingSimplifier::simplify(geom.get(), c.tolerance);
++        } catch (const std::exception& e) {
++            write_result(f, c.case_id, false, 0, "error", "", true, true, "", "",
++                         "std::exception", std::string("SIMPLIFY2_ERROR: ") + e.what());
++            continue;
++        }
++
++        bool valid1 = result1->isValid();
++        bool valid2 = result2->isValid();
++        bool deterministic = result1->equalsExact(result2.get());
++
++        std::string wkt1 = writer.write(result1.get());
++        std::string wkt2 = writer.write(result2.get());
++
++        bool ok = deterministic && valid1 && valid2;
++        std::string status = ok ? "pass" : "fail";
++
++        write_result(f, c.case_id, ok, 0, status,
++                     json_bool(deterministic),
++                     valid1, valid2, wkt1, wkt2);
++    }
++
++    std::cerr << "Processed " << cases.size() << " cases" << std::endl;
++}
++
++// ---------------------------------------------------------------------------
++// Main
++// ---------------------------------------------------------------------------
++
++int main(int argc, char* argv[]) {
++    std::string corpus_path = "/home/geos/brata_corpus/corpus.jsonl";
++    std::string results_path = "/home/geos/brata_results/case_results.jsonl";
++
++    if (argc > 1 && std::string(argv[1]) == "generate") {
++        auto cases = generate_cases();
++        std::string dir = corpus_path.substr(0, corpus_path.rfind('/'));
++        std::string mkdir_cmd = "mkdir -p " + dir;
++        std::system(mkdir_cmd.c_str());
++        write_corpus(corpus_path, cases);
++        return 0;
++    }
++
++    if (argc > 1 && std::string(argv[1]) == "replay") {
++        std::string dir = results_path.substr(0, results_path.rfind('/'));
++        std::string mkdir_cmd = "mkdir -p " + dir;
++        std::system(mkdir_cmd.c_str());
++        run_replay(corpus_path, results_path);
++        return 0;
++    }
++
++    // Default: generate then replay
++    {
++        auto cases = generate_cases();
++        std::string dir = corpus_path.substr(0, corpus_path.rfind('/'));
++        std::string mkdir_cmd = "mkdir -p " + dir;
++        std::system(mkdir_cmd.c_str());
++        write_corpus(corpus_path, cases);
++    }
++    {
++        std::string dir = results_path.substr(0, results_path.rfind('/'));
++        std::string mkdir_cmd = "mkdir -p " + dir;
++        std::system(mkdir_cmd.c_str());
++        run_replay(corpus_path, results_path);
++    }
++
++    return 0;
++}
+--- a/tests/brata_replay.py
++++ b/tests/brata_replay.py
+@@ -0,0 +1,232 @@
++#!/usr/bin/env python3
++"""
++BRATA replay harness for TopologyPreservingSimplifier stability test.
++
++Reads corpus.jsonl, calls GEOSSimplify twice on each input,
++and checks that the result is deterministic (same output on repeated calls).
++
++Also validates that the simplified geometry is valid.
++
++Oracle: serialize_eq - compare WKT output of two successive simplify calls.
++If they differ, the implementation is non-deterministic (the bug).
++"""
++
++import json
++import os
++import sys
++import subprocess
++import tempfile
++
++# Paths
++CORPUS_PATH = "/home/geos/brata_corpus/corpus.jsonl"
++RESULTS_PATH = "/home/geos/brata_results/case_results.jsonl"
++
++# C++ test program source
++TEST_PROG_SRC = r"""
++#include <geos/io/WKTReader.h>
++#include <geos/io/WKTWriter.h>
++#include <geos/geom/Geometry.h>
++#include <geos/geom/GeometryFactory.h>
++#include <geos/geom/PrecisionModel.h>
++#include <geos/simplify/TopologyPreservingSimplifier.h>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <memory>
++#include <cstring>
++
++int main(int argc, char* argv[]) {
++    if (argc < 3) {
++        std::cerr << "Usage: brata_replay <wkt> <tolerance>" << std::endl;
++        return 1;
++    }
++
++    std::string wkt_input = argv[1];
++    double tolerance = std::stod(argv[2]);
++
++    geos::geom::PrecisionModel pm(1.0);
++    auto gf = geos::geom::GeometryFactory::create(&pm);
++    geos::io::WKTReader reader(gf.get());
++    geos::io::WKTWriter writer;
++
++    // Set trim to get consistent output
++    writer.setTrim(true);
++
++    std::unique_ptr<geos::geom::Geometry> geom;
++    try {
++        geom.reset(reader.read(wkt_input));
++    } catch (const std::exception& e) {
++        std::cout << "PARSE_ERROR: " << e.what() << std::endl;
++        return 0;
++    }
++
++    // First simplify call
++    std::unique_ptr<geos::geom::Geometry> result1;
++    try {
++        result1 = geos::simplify::TopologyPreservingSimplifier::simplify(geom.get(), tolerance);
++    } catch (const std::exception& e) {
++        std::cout << "SIMPLIFY1_ERROR: " << e.what() << std::endl;
++        return 0;
++    }
++
++    // Second simplify call on the same input
++    std::unique_ptr<geos::geom::Geometry> result2;
++    try {
++        result2 = geos::simplify::TopologyPreservingSimplifier::simplify(geom.get(), tolerance);
++    } catch (const std::exception& e) {
++        std::cout << "SIMPLIFY2_ERROR: " << e.what() << std::endl;
++        return 0;
++    }
++
++    // Check validity
++    bool valid1 = result1->isValid();
++    bool valid2 = result2->isValid();
++
++    // Check equality (determinism)
++    bool deterministic = result1->equalsExact(result2.get());
++
++    // Get WKT output
++    std::string wkt1 = writer.write(result1.get());
++    std::string wkt2 = writer.write(result2.get());
++
++    // Output structured result as JSON-like lines
++    // We'll use a simple format that the Python harness can parse
++    std::cout << "DETERMINISTIC: " << (deterministic ? "true" : "false") << std::endl;
++    std::cout << "VALID1: " << (valid1 ? "true" : "false") << std::endl;
++    std::cout << "VALID2: " << (valid2 ? "true" : "false") << std::endl;
++    std::cout << "WKT1: " << wkt1 << std::endl;
++    std::cout << "WKT2: " << wkt2 << std::endl;
++
++    return 0;
++}
++"""
++
++
++def json_escape(s):
++    """Escape a string for JSON."""
++    return json.dumps(s)
++
++
++def build_test_prog():
++    """Build the C++ test program."""
++    build_dir = "/home/geos/build"
++    src_path = "/tmp/brata_replay.cpp"
++    bin_path = "/tmp/brata_replay"
++
++    with open(src_path, "w") as f:
++        f.write(TEST_PROG_SRC)
++
++    # Find the geos library
++    geos_lib = os.path.join(build_dir, "lib")
++    geos_include = os.path.join(build_dir, "include")
++    src_include = "/home/geos/include"
++    capi_include = os.path.join(build_dir, "capi")
++
++    cmd = [
++        "g++", "-std=c++17",
++        "-I", src_include,
++        "-I", geos_include,
++        "-I", capi_include,
++        src_path,
++        "-L", geos_lib,
++        "-lgeos",
++        "-o", bin_path,
++        "-Wl,-rpath," + geos_lib
++    ]
++
++    result = subprocess.run(cmd, capture_output=True, text=True)
++    if result.returncode != 0:
++        print(f"Build error: {result.stderr}", file=sys.stderr)
++        return False
++    return True
++
++
++def run_case(wkt, tolerance):
++    """Run the test program for a single case."""
++    bin_path = "/tmp/brata_replay"
++    result = subprocess.run(
++        [bin_path, wkt, str(tolerance)],
++        capture_output=True, text=True, timeout=30
++    )
++
++    output = {}
++    for line in result.stdout.strip().split("\n"):
++        if ": " in line:
++            key, val = line.split(": ", 1)
++            output[key] = val
++
++    return output, result.returncode
++
++
++def main():
++    # Build the test program
++    if not build_test_prog():
++        print("FAILED to build test program", file=sys.stderr)
++        sys.exit(1)
++
++    # Read corpus
++    with open(CORPUS_PATH, "r") as f:
++        cases = [json.loads(line) for line in f if line.strip()]
++
++    results = []
++    for case in cases:
++        case_id = case["case_id"]
++        wkt = case["wkt"]
++        tolerance = case["tolerance"]
++
++        output, exit_code = run_case(wkt, tolerance)
++
++        # Determine status
++        if "PARSE_ERROR" in str(output) or "SIMPLIFY1_ERROR" in str(output) or "SIMPLIFY2_ERROR" in str(output):
++            # Error during processing
++            error_msg = output.get("PARSE_ERROR", output.get("SIMPLIFY1_ERROR", output.get("SIMPLIFY2_ERROR", "unknown")))
++            result = {
++                "case_id": case_id,
++                "ok": False,
++                "exit_code": exit_code,
++                "status": "error",
++                "exception_type": "std::exception",
++                "exception_msg": error_msg
++            }
++        else:
++            deterministic = output.get("DETERMINISTIC", "false") == "true"
++            valid1 = output.get("VALID1", "false") == "true"
++            valid2 = output.get("VALID2", "false") == "true"
++            wkt1 = output.get("WKT1", "")
++            wkt2 = output.get("WKT2", "")
++
++            # The test passes if:
++            # 1. Both results are valid
++            # 2. Both results are identical (deterministic)
++            ok = deterministic and valid1 and valid2
++
++            result = {
++                "case_id": case_id,
++                "ok": ok,
++                "exit_code": exit_code,
++                "status": "pass" if ok else "fail",
++                "deterministic": deterministic,
++                "valid1": valid1,
++                "valid2": valid2,
++                "serialized_outputs": {
++                    "wkt1": wkt1,
++                    "wkt2": wkt2
++                }
++            }
++
++        results.append(result)
++
++    # Write results
++    os.makedirs(os.path.dirname(RESULTS_PATH), exist_ok=True)
++    with open(RESULTS_PATH, "w") as f:
++        for r in results:
++            f.write(json.dumps(r) + "\n")
++
++    print(f"Processed {len(results)} cases")
++    for r in results:
++        status = r["status"]
++        print(f"  {r['case_id']}: {status}" + (f" (deterministic={r.get('deterministic', 'N/A')})" if status != "error" else f" (error: {r.get('exception_msg', '')})"))
++
++
++if __name__ == "__main__":
++    main()

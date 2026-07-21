@@ -1,0 +1,650 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,302 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for configurable subcommand help priority issue.
++
++Generates a corpus of test configurations for the replay harness.
++Each entry describes a test case with config file content, subcommand setup,
++and command-line arguments.
++
++Generation mode: seed_mutation with boundary expansion.
++We start from the known issue scenario and mutate across boundary families.
++"""
++import json
++import os
++import random
++
++random.seed(42)
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++def make_case(case_id, config_content, subcom_name, subcom_option_name,
++              subcom_option_value, cmd_args, description=""):
++    return {
++        "case_id": case_id,
++        "config_content": config_content,
++        "subcom_name": subcom_name,
++        "subcom_option_name": subcom_option_name,
++        "subcom_option_value": subcom_option_value,
++        "cmd_args": cmd_args,
++        "description": description
++    }
++
++cases = []
++
++# === Seed: The original issue scenario ===
++cases.append(make_case(
++    "seed_original_issue",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    "security", "ssl-certification-location", "/etc/ssl/certs",
++    ["--config", "brata_test_config.toml", "--help"],
++    "Original issue: configurable subcommand in config with --help"
++))
++
++# === Boundary: Empty config file ===
++cases.append(make_case(
++    "boundary_empty_config",
++    "",
++    "mysub", "opt", "val",
++    ["--help"],
++    "Empty config file with --help"
++))
++
++# === Boundary: Config with only main section (no subcommand) ===
++cases.append(make_case(
++    "boundary_main_only_config",
++    "key = \"value\"\n",
++    "mysub", "opt", "val",
++    ["--help"],
++    "Config with only main section options, no subcommand"
++))
++
++# === Boundary: Config with subcommand but no options ===
++cases.append(make_case(
++    "boundary_subcommand_no_options",
++    "[mysub]\n",
++    "mysub", "opt", "val",
++    ["--help"],
++    "Config with subcommand section but no options"
++))
++
++# === Boundary: Multiple configurable subcommands ===
++cases.append(make_case(
++    "boundary_multiple_subcommands",
++    "[sub1]\nopt1 = \"val1\"\n[sub2]\nopt2 = \"val2\"\n",
++    "sub1", "opt1", "val1",
++    ["--help"],
++    "Multiple configurable subcommands in config with --help"
++))
++
++# === Boundary: Config file with FileError scenario (missing file) ===
++cases.append(make_case(
++    "boundary_missing_config_file",
++    "",
++    "mysub", "opt", "val",
++    ["--config", "nonexistent_file.toml", "--help"],
++    "Missing config file with --help"
++))
++
++# === Boundary: --help with config and explicit subcommand ===
++cases.append(make_case(
++    "boundary_explicit_subcommand_help",
++    "[security]\nopt = \"from_config\"\n",
++    "security", "opt", "from_config",
++    ["--config", "brata_test_config.toml", "security", "--help"],
++    "Explicit subcommand help with config file"
++))
++
++# === Boundary: No --help, just config (normal operation) ===
++cases.append(make_case(
++    "boundary_normal_config_no_help",
++    "[mysub]\nmyopt = \"configured_value\"\n",
++    "mysub", "myopt", "configured_value",
++    ["--config", "brata_test_config.toml"],
++    "Normal config parsing without --help"
++))
++
++# === Boundary: --help with config that has deeply nested subcommand ===
++cases.append(make_case(
++    "boundary_nested_subcommand_config",
++    "[outer]\n[outer.inner]\nopt = \"deep\"\n",
++    "outer", "opt", "deep",
++    ["--help"],
++    "Nested subcommand in config with --help"
++))
++
++# === Boundary: Config with special characters in values ===
++cases.append(make_case(
++    "boundary_special_chars",
++    "[sub]\npath = \"/usr/local/bin\"\nflag = true\ncount = 42\n",
++    "sub", "path", "/usr/local/bin",
++    ["--help"],
++    "Config with special characters and various value types"
++))
++
++# === Boundary: Config with array values ===
++cases.append(make_case(
++    "boundary_array_values",
++    "[sub]\nlist = [\"a\", \"b\", \"c\"]\n",
++    "sub", "list", "a",
++    ["--help"],
++    "Config with array values"
++))
++
++# === Boundary: --help with config that has both main and subcommand options ===
++cases.append(make_case(
++    "boundary_mixed_options",
++    "main_opt = \"mainval\"\n[sub]\nsub_opt = \"subval\"\n",
++    "sub", "sub_opt", "subval",
++    ["--help"],
++    "Config with both main and subcommand options"
++))
++
++# === Boundary: --help with configurable subcommand that is also required ===
++cases.append(make_case(
++    "boundary_required_configurable",
++    "[reqsub]\nopt = \"val\"\n",
++    "reqsub", "opt", "val",
++    ["--help"],
++    "Required configurable subcommand in config with --help"
++))
++
++# === Boundary: --help with config that has ++ section marker ===
++cases.append(make_case(
++    "boundary_plusplus_marker",
++    "[sub]\n++\nopt = \"val\"\n",
++    "sub", "opt", "val",
++    ["--help"],
++    "Config with ++ section marker"
++))
++
++# === Boundary: --help-all with config ===
++cases.append(make_case(
++    "boundary_help_all_with_config",
++    "[sub]\nopt = \"val\"\n",
++    "sub", "opt", "val",
++    ["--help-all"],
++    "--help-all with config file"
++))
++
++# === Boundary: Single character subcommand name ===
++cases.append(make_case(
++    "boundary_single_char_subcommand",
++    "[x]\nopt = \"val\"\n",
++    "x", "opt", "val",
++    ["--help"],
++    "Single character subcommand name"
++))
++
++# === Boundary: Long subcommand name ===
++cases.append(make_case(
++    "boundary_long_subcommand_name",
++    "[a_very_long_subcommand_name_that_might_cause_issues]\nopt = \"val\"\n",
++    "a_very_long_subcommand_name_that_might_cause_issues", "opt", "val",
++    ["--help"],
++    "Very long subcommand name"
++))
++
++# === Boundary: Config with unicode values ===
++cases.append(make_case(
++    "boundary_unicode_values",
++    "[sub]\ntitle = \"café résumé\"\n",
++    "sub", "title", "café résumé",
++    ["--help"],
++    "Config with unicode values"
++))
++
++# === Boundary: --version with config (should also take priority) ===
++cases.append(make_case(
++    "boundary_version_with_config",
++    "[sub]\nopt = \"val\"\n",
++    "sub", "opt", "val",
++    ["--version"],
++    "--version with config file"
++))
++
++# === NEW: --help with config that has subcommand with same name as option ===
++cases.append(make_case(
++    "edge_subcom_name_conflict",
++    "[debug]\nlevel = \"3\"\n",
++    "debug", "level", "3",
++    ["--help"],
++    "Subcommand name that could conflict with option names"
++))
++
++# === NEW: --help with config that has multiple sections including main ===
++cases.append(make_case(
++    "edge_multi_section_config",
++    "global_opt = \"global\"\n[sub1]\nk1 = \"v1\"\n[sub2]\nk2 = \"v2\"\n",
++    "sub1", "k1", "v1",
++    ["--help"],
++    "Config with global options and multiple subcommand sections"
++))
++
++# === NEW: --help with config that has boolean flags ===
++cases.append(make_case(
++    "edge_boolean_flags",
++    "[sub]\nflag = true\nother = false\n",
++    "sub", "flag", "true",
++    ["--help"],
++    "Config with boolean flag values"
++))
++
++# === NEW: --help with config that has numeric values ===
++cases.append(make_case(
++    "edge_numeric_values",
++    "[sub]\ncount = 42\nratio = 3.14\n",
++    "sub", "count", "42",
++    ["--help"],
++    "Config with numeric values"
++))
++
++# === NEW: --help with config that has empty section ===
++cases.append(make_case(
++    "edge_empty_section",
++    "[sub]\n",
++    "sub", "opt", "val",
++    ["--help"],
++    "Config with empty section (no key-value pairs)"
++))
++
++# === NEW: --help with config that has quoted strings with special chars ===
++cases.append(make_case(
++    "edge_quoted_special",
++    "[sub]\nmsg = \"hello world\"\npath = \"C:\\\\Program Files\\\\App\"\n",
++    "sub", "msg", "hello world",
++    ["--help"],
++    "Config with quoted strings containing special characters"
++))
++
++# === NEW: --help with config that has subcommand with alias ===
++cases.append(make_case(
++    "edge_subcommand_alias",
++    "[sub]\nopt = \"val\"\n",
++    "sub", "opt", "val",
++    ["--help"],
++    "Config with subcommand that has alias set programmatically"
++))
++
++# === NEW: --help with config that has subcommand with immediate_callback ===
++cases.append(make_case(
++    "edge_immediate_callback",
++    "[sub]\nopt = \"val\"\n",
++    "sub", "opt", "val",
++    ["--help"],
++    "Config with subcommand that has immediate_callback set"
++))
++
++# === NEW: --help with config that has subcommand with disabled_by_default ===
++cases.append(make_case(
++    "edge_disabled_by_default",
++    "[sub]\nopt = \"val\"\n",
++    "sub", "opt", "val",
++    ["--help"],
++    "Config with subcommand that is disabled by default"
++))
++
++# === NEW: --help with config that has subcommand with silent flag ===
++cases.append(make_case(
++    "edge_silent_subcommand",
++    "[sub]\nopt = \"val\"\n",
++    "sub", "opt", "val",
++    ["--help"],
++    "Config with silent subcommand"
++))
++
++# Write corpus
++with open(CORPUS_FILE, 'w') as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} corpus entries in {CORPUS_FILE}")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,223 @@
++// BRATA Harness for configurable subcommand help priority issue (CLIUtils/CLI11#1106)
++//
++// Command-line driven harness: accepts case parameters as command-line arguments.
++// Tests that --help takes priority over config file parsing of configurable subcommands.
++//
++// This harness is patch-agnostic: it uses only public API methods.
++
++#include "CLI/CLI.hpp"
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++        case '"': out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b"; break;
++        case '\f': out += "\\f"; break;
++        case '\n': out += "\\n"; break;
++        case '\r': out += "\\r"; break;
++        case '\t': out += "\\t"; break;
++        default:
++            if(static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    std::string help_output_snippet;
++    std::string serialized_outputs;
++
++    std::string to_json() const {
++        std::string j;
++        j += "{";
++        j += "\"case_id\":\"" + json_escape(case_id) + "\",";
++        j += std::string("\"ok\":") + (ok ? "true" : "false") + ",";
++        j += "\"exit_code\":" + std::to_string(exit_code) + ",";
++        j += "\"status\":\"" + json_escape(status) + "\",";
++        j += "\"exception_type\":\"" + json_escape(exception_type) + "\",";
++        j += "\"exception_msg\":\"" + json_escape(exception_msg) + "\",";
++        j += "\"help_output_snippet\":\"" + json_escape(help_output_snippet) + "\",";
++        j += "\"serialized_outputs\":" + (serialized_outputs.empty() ? "{}" : serialized_outputs);
++        j += "}";
++        return j;
++    }
++};
++
++static std::string capture_help_output(const CLI::App &app) {
++    std::ostringstream oss;
++    oss << app.help();
++    return oss.str();
++}
++
++int main(int argc, char *argv[]) {
++    if(argc < 6) {
++        std::cerr << "Usage: " << argv[0] << " <case_id> <config_content> <subcom_name> <subcom_option_name> <subcom_option_value> <cmd_args...>" << std::endl;
++        std::cerr << "Use '_EMPTY_' for empty config_content" << std::endl;
++        return 1;
++    }
++
++    std::string case_id = argv[1];
++    std::string config_content = argv[2];
++    std::string subcom_name = argv[3];
++    std::string subcom_option_name = argv[4];
++    std::string subcom_option_value = argv[5];
++
++    std::vector<std::string> cmd_args;
++    for(int i = 6; i < argc; i++) {
++        cmd_args.push_back(argv[i]);
++    }
++
++    bool has_config_file = (config_content != "_EMPTY_");
++
++    CaseResult result;
++    result.case_id = case_id;
++    result.exit_code = 0;
++    result.status = "pass";
++    result.ok = true;
++
++    std::string config_path = "brata_test_config.toml";
++    if(has_config_file) {
++        std::ofstream ofs(config_path);
++        if(!ofs) {
++            result.status = "error";
++            result.ok = false;
++            result.exception_type = "FileError";
++            result.exception_msg = "Cannot write config file";
++            result.serialized_outputs = "{\"error\":\"cannot_write_config\"}";
++            std::cout << result.to_json() << std::endl;
++            return 1;
++        }
++        ofs << config_content;
++    }
++
++    CLI::App app("TestApp");
++    std::string help_snippet;
++
++    app.set_help_all_flag("--help-all", "Print all help");
++    app.set_version_flag("--version", "1.0.0", "Print version");
++
++    try {
++        std::string helptest_val;
++        app.add_flag("--helptest", helptest_val, "A test flag to verify main help");
++
++        CLI::App *sub = app.add_subcommand(subcom_name, "A configurable subcommand");
++        sub->configurable();
++        std::string sub_val;
++        sub->add_option("--" + subcom_option_name, sub_val, "Subcommand option");
++
++        if(has_config_file) {
++            app.set_config("--config", config_path);
++        }
++
++        std::vector<const char *> prog_argv;
++        std::string prog = "testprog";
++        prog_argv.push_back(prog.c_str());
++        for(const auto &arg : cmd_args) {
++            prog_argv.push_back(arg.c_str());
++        }
++        prog_argv.push_back(nullptr);
++
++        int pargc = static_cast<int>(prog_argv.size() - 1);
++        app.parse(pargc, prog_argv.data());
++
++        result.exception_type = "None";
++        result.exception_msg = "Parse completed successfully without exception";
++        result.serialized_outputs = "{\"parse_completed\":true,\"exception\":\"none\"}";
++        result.ok = true;
++        result.status = "pass";
++    }
++    catch(const CLI::CallForHelp &e) {
++        result.exception_type = "CLI::CallForHelp";
++        result.exception_msg = e.what();
++        help_snippet = capture_help_output(app);
++        result.help_output_snippet = help_snippet;
++        {
++            std::string help_escaped = json_escape(help_snippet);
++            result.serialized_outputs = "{";
++            result.serialized_outputs += "\"exception\":\"CallForHelp\",";
++            result.serialized_outputs += "\"help_contains_helptest\":" +
++                std::string(help_snippet.find("--helptest") != std::string::npos ? "true" : "false") + ",";
++            result.serialized_outputs += "\"help_contains_subcom_name\":" +
++                std::string(help_snippet.find(subcom_name) != std::string::npos ? "true" : "false") + ",";
++            result.serialized_outputs += "\"help_length\":" + std::to_string(help_snippet.size());
++            result.serialized_outputs += "}";
++        }
++        result.ok = true;
++        result.status = "pass";
++    }
++    catch(const CLI::CallForAllHelp &e) {
++        result.exception_type = "CLI::CallForAllHelp";
++        result.exception_msg = e.what();
++        help_snippet = capture_help_output(app);
++        result.help_output_snippet = help_snippet;
++        {
++            result.serialized_outputs = "{";
++            result.serialized_outputs += "\"exception\":\"CallForAllHelp\",";
++            result.serialized_outputs += "\"help_contains_helptest\":" +
++                std::string(help_snippet.find("--helptest") != std::string::npos ? "true" : "false") + ",";
++            result.serialized_outputs += "\"help_length\":" + std::to_string(help_snippet.size());
++            result.serialized_outputs += "}";
++        }
++        result.ok = true;
++        result.status = "pass";
++    }
++    catch(const CLI::CallForVersion &e) {
++        result.exception_type = "CLI::CallForVersion";
++        result.exception_msg = e.what();
++        result.serialized_outputs = "{\"exception\":\"CallForVersion\"}";
++        result.ok = true;
++        result.status = "pass";
++    }
++    catch(const CLI::Success &e) {
++        result.exception_type = "CLI::Success";
++        result.exception_msg = e.what();
++        result.serialized_outputs = "{\"exception\":\"Success\"}";
++        result.ok = true;
++        result.status = "pass";
++    }
++    catch(const CLI::Error &e) {
++        result.exception_type = e.get_name();
++        result.exception_msg = e.what();
++        result.exit_code = e.get_exit_code();
++        result.serialized_outputs = "{\"exception\":\"" + json_escape(e.get_name()) +
++            "\",\"exit_code\":" + std::to_string(e.get_exit_code()) + "}";
++        result.ok = false;
++        result.status = "fail";
++    }
++    catch(const std::exception &e) {
++        result.exception_type = "std::exception";
++        result.exception_msg = e.what();
++        result.serialized_outputs = "{\"exception\":\"std::exception\"}";
++        result.ok = false;
++        result.status = "error";
++    }
++
++    if(has_config_file) {
++        std::remove(config_path.c_str());
++    }
++
++    std::cout << result.to_json() << std::endl;
++    return result.ok ? 0 : 1;
++}
+--- a/tests/brata_run_corpus.py
++++ b/tests/brata_run_corpus.py
+@@ -0,0 +1,116 @@
++#!/usr/bin/env python3
++"""BRATA corpus runner for configurable subcommand help priority.
++
++Reads corpus.jsonl, runs the C++ harness for each case, and writes case_results.jsonl.
++"""
++import json
++import os
++import subprocess
++import sys
++
++CORPUS_FILE = "brata_corpus/corpus.jsonl"
++RESULTS_FILE = "brata_results/case_results.jsonl"
++HARNESS_BIN = "./tests/brata_harness"
++
++os.makedirs("brata_results", exist_ok=True)
++
++def main():
++    if not os.path.exists(CORPUS_FILE):
++        print(f"ERROR: Corpus file {CORPUS_FILE} not found", file=sys.stderr)
++        return 1
++
++    # Read corpus
++    cases = []
++    with open(CORPUS_FILE, 'r') as f:
++        for line in f:
++            line = line.strip()
++            if line:
++                cases.append(json.loads(line))
++
++    print(f"Corpus has {len(cases)} entries")
++
++    results = []
++    for case in cases:
++        case_id = case.get("case_id", "unknown")
++        config_content = case.get("config_content", "")
++        subcom_name = case.get("subcom_name", "sub")
++        subcom_option_name = case.get("subcom_option_name", "opt")
++        subcom_option_value = case.get("subcom_option_value", "val")
++        cmd_args = case.get("cmd_args", [])
++
++        # Build command
++        cmd = [HARNESS_BIN, case_id, config_content if config_content else "_EMPTY_",
++               subcom_name, subcom_option_name, subcom_option_value] + cmd_args
++
++        try:
++            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
++            # Parse the JSON result from stdout
++            stdout = proc.stdout.strip()
++            if stdout:
++                try:
++                    result = json.loads(stdout)
++                    results.append(result)
++                    status = "PASS" if result.get("ok") else "FAIL"
++                    print(f"  {case_id}: {status} ({result.get('exception_type', '')})")
++                except json.JSONDecodeError:
++                    result = {
++                        "case_id": case_id,
++                        "ok": False,
++                        "exit_code": proc.returncode,
++                        "status": "error",
++                        "exception_type": "JSONDecodeError",
++                        "exception_msg": stdout[:200],
++                        "help_output_snippet": ""
++                    }
++                    results.append(result)
++                    print(f"  {case_id}: FAIL (JSON parse error)")
++            else:
++                result = {
++                    "case_id": case_id,
++                    "ok": False,
++                    "exit_code": proc.returncode,
++                    "status": "error",
++                    "exception_type": "NoOutput",
++                    "exception_msg": proc.stderr[:200] if proc.stderr else "No stdout",
++                    "help_output_snippet": ""
++                }
++                results.append(result)
++                print(f"  {case_id}: FAIL (no output)")
++        except subprocess.TimeoutExpired:
++            result = {
++                "case_id": case_id,
++                "ok": False,
++                "exit_code": -1,
++                "status": "error",
++                "exception_type": "Timeout",
++                "exception_msg": "Harness timed out",
++                "help_output_snippet": ""
++            }
++            results.append(result)
++            print(f"  {case_id}: FAIL (timeout)")
++        except Exception as e:
++            result = {
++                "case_id": case_id,
++                "ok": False,
++                "exit_code": -1,
++                "status": "error",
++                "exception_type": type(e).__name__,
++                "exception_msg": str(e),
++                "help_output_snippet": ""
++            }
++            results.append(result)
++            print(f"  {case_id}: FAIL ({type(e).__name__})")
++
++    # Write results
++    with open(RESULTS_FILE, 'w') as f:
++        for r in results:
++            f.write(json.dumps(r) + "\n")
++
++    passed = sum(1 for r in results if r.get("ok"))
++    failed = len(results) - passed
++    print(f"\nTotal: {len(results)} | Passed: {passed} | Failed: {failed}")
++
++    return 1 if failed > 0 else 0
++
++if __name__ == "__main__":
++    sys.exit(main())

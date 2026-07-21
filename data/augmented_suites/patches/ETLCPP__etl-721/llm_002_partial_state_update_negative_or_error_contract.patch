@@ -1,0 +1,581 @@
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for intrusive_list operator->() harness.
++
++Generates corpus.jsonl with test configurations for the C++ harness.
++The harness reads these to determine which tests to run.
++"""
++import json
++import os
++
++def main():
++    corpus_dir = "brata_corpus"
++    os.makedirs(corpus_dir, exist_ok=True)
++    
++    cases = []
++    
++    # Each case defines a test scenario
++    # The C++ harness currently runs fixed tests, but we provide
++    # the corpus for traceability and future parameterization
++    
++    # Empty list test
++    cases.append({
++        "case_id": "empty_list",
++        "list_type": "intrusive_list",
++        "num_elements": 0,
++        "test_kind": "empty_list_boundary"
++    })
++    
++    # Single element (boundary: minimal non-empty)
++    cases.append({
++        "case_id": "single_elem",
++        "list_type": "intrusive_list",
++        "num_elements": 1,
++        "test_kind": "single_element_boundary"
++    })
++    
++    # Two elements (boundary: minimal non-trivial)
++    cases.append({
++        "case_id": "two_elem_list",
++        "list_type": "intrusive_list",
++        "num_elements": 2,
++        "test_kind": "multi_element"
++    })
++    
++    # Multiple elements (nominal)
++    cases.append({
++        "case_id": "multi_list",
++        "list_type": "intrusive_list",
++        "num_elements": 5,
++        "test_kind": "multi_element"
++    })
++    
++    # Large list (boundary: many elements)
++    cases.append({
++        "case_id": "large_list",
++        "list_type": "intrusive_list",
++        "num_elements": 100,
++        "test_kind": "large_list_boundary"
++    })
++    
++    # Forward list variants
++    cases.append({
++        "case_id": "multi_flist",
++        "list_type": "intrusive_forward_list",
++        "num_elements": 5,
++        "test_kind": "multi_element"
++    })
++    
++    cases.append({
++        "case_id": "large_flist",
++        "list_type": "intrusive_forward_list",
++        "num_elements": 100,
++        "test_kind": "large_list_boundary"
++    })
++    
++    # Write corpus
++    corpus_path = os.path.join(corpus_dir, "corpus.jsonl")
++    with open(corpus_path, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    
++    print(f"Generated {len(cases)} corpus entries in {corpus_path}")
++
++if __name__ == "__main__":
++    main()
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,491 @@
++/******************************************************************************
++The MIT License(MIT)
++
++Embedded Template Library.
++https://github.com/ETLCPP/etl
++https://www.etlcpp.com
++
++Copyright(c) 2024 John Wellbelove
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files(the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and / or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions :
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++******************************************************************************/
++
++/// BRATA Harness for intrusive_list::iterator::operator->()
++///
++/// Tests the invariant: iterator.operator->() == &(*iterator)
++/// The buggy version dereferences the pointer before returning (return *static_cast<pointer>(p_value))
++/// while the correct version returns the pointer directly (return static_cast<pointer>(p_value)).
++///
++/// This harness tests:
++/// 1. The pointer equality invariant for valid iterators
++/// 2. Member access through operator->() produces correct values
++/// 3. Both iterator and const_iterator variants
++/// 4. Both intrusive_list and intrusive_forward_list
++/// 5. Edge cases: single element, multiple elements, empty lists
++
++#include <fstream>
++#include <string>
++#include <sstream>
++#include <cstdlib>
++#include <iostream>
++#include <vector>
++#include <algorithm>
++#include <cstdio>
++
++#include "etl/intrusive_list.h"
++#include "etl/intrusive_forward_list.h"
++#include "etl/intrusive_links.h"
++
++//------------------------------------------------------------------------------
++// JSON escape helper
++//------------------------------------------------------------------------------
++static std::string json_escape(const std::string& s)
++{
++  std::string out;
++  out.reserve(s.size() + 2);
++  for (char c : s)
++  {
++    switch (c)
++    {
++      case '"':  out += "\\\""; break;
++      case '\\': out += "\\\\"; break;
++      case '\n': out += "\\n";  break;
++      case '\r': out += "\\r";  break;
++      case '\t': out += "\\t";  break;
++      default:
++        if (static_cast<unsigned char>(c) < 0x20)
++        {
++          char buf[8];
++          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++          out += buf;
++        }
++        else
++        {
++          out += c;
++        }
++    }
++  }
++  return out;
++}
++
++//------------------------------------------------------------------------------
++// Node type for intrusive_list (uses bidirectional_link)
++//------------------------------------------------------------------------------
++typedef etl::bidirectional_link<0> ListLink;
++
++class ListNode : public ListLink
++{
++public:
++  ListNode(int v = 0) : value(v) {}
++  int value;
++};
++
++//------------------------------------------------------------------------------
++// Node type for intrusive_forward_list (uses forward_link)
++//------------------------------------------------------------------------------
++typedef etl::forward_link<0> FListLink;
++
++class FListNode : public FListLink
++{
++public:
++  FListNode(int v = 0) : value(v) {}
++  int value;
++};
++
++//------------------------------------------------------------------------------
++// Case result writer
++//------------------------------------------------------------------------------
++static void write_result(std::ofstream& out, const std::string& case_id, bool ok, int exit_code, const std::string& status, const std::string& detail)
++{
++  out << "{"
++      << "\"case_id\":\"" << json_escape(case_id) << "\","
++      << "\"ok\":" << (ok ? "true" : "false") << ","
++      << "\"exit_code\":" << exit_code << ","
++      << "\"status\":\"" << json_escape(status) << "\","
++      << "\"detail\":\"" << json_escape(detail) << "\""
++      << "}\n";
++}
++
++//------------------------------------------------------------------------------
++// Test: intrusive_list iterator operator->() returns correct pointer
++//------------------------------------------------------------------------------
++static bool test_intrusive_list_arrow(const std::string& case_id_prefix, int num_elements, std::ofstream& out)
++{
++  bool all_pass = true;
++  
++  // Create nodes
++  std::vector<ListNode> nodes;
++  for (int i = 0; i < num_elements; ++i)
++  {
++    nodes.push_back(ListNode(i * 10));
++  }
++  
++  // Test intrusive_list with iterator
++  {
++    etl::intrusive_list<ListNode, ListLink> list;
++    for (int i = 0; i < num_elements; ++i)
++    {
++      list.push_back(nodes[i]);
++    }
++    
++    auto it = list.begin();
++    for (int i = 0; i < num_elements; ++i, ++it)
++    {
++      // Invariant: operator->() should return the same address as &(*iter)
++      ListNode* ptr_from_arrow = it.operator->();
++      ListNode* ptr_from_deref = &(*it);
++      
++      if (ptr_from_arrow != ptr_from_deref)
++      {
++        std::string case_id = case_id_prefix + "_list_ptr_eq_" + std::to_string(i);
++        char detail[256];
++        std::snprintf(detail, sizeof(detail), 
++          "operator->() returned %p but &(*iter) returned %p",
++          (void*)ptr_from_arrow, (void*)ptr_from_deref);
++        write_result(out, case_id, false, 1, "fail", detail);
++        all_pass = false;
++      }
++      
++      // Verify member access through operator->() gives correct value
++      if (ptr_from_arrow->value != i * 10)
++      {
++        std::string case_id = case_id_prefix + "_list_arrow_value_" + std::to_string(i);
++        char detail[256];
++        std::snprintf(detail, sizeof(detail),
++          "operator->()->value = %d expected %d", ptr_from_arrow->value, i * 10);
++        write_result(out, case_id, false, 1, "fail", detail);
++        all_pass = false;
++      }
++    }
++  }
++  
++  // Test intrusive_list with const_iterator
++  {
++    etl::intrusive_list<ListNode, ListLink> list;
++    for (int i = 0; i < num_elements; ++i)
++    {
++      list.push_back(nodes[i]);
++    }
++    
++    auto cit = list.cbegin();
++    for (int i = 0; i < num_elements; ++i, ++cit)
++    {
++      const ListNode* ptr_from_arrow = cit.operator->();
++      const ListNode* ptr_from_deref = &(*cit);
++      
++      if (ptr_from_arrow != ptr_from_deref)
++      {
++        std::string case_id = case_id_prefix + "_clist_ptr_eq_" + std::to_string(i);
++        char detail[256];
++        std::snprintf(detail, sizeof(detail),
++          "const_iterator operator->() returned %p but &(*cit) returned %p",
++          (void*)ptr_from_arrow, (void*)ptr_from_deref);
++        write_result(out, case_id, false, 1, "fail", detail);
++        all_pass = false;
++      }
++      
++      if (ptr_from_arrow->value != i * 10)
++      {
++        std::string case_id = case_id_prefix + "_clist_arrow_value_" + std::to_string(i);
++        char detail[256];
++        std::snprintf(detail, sizeof(detail),
++          "const_iterator operator->()->value = %d expected %d", ptr_from_arrow->value, i * 10);
++        write_result(out, case_id, false, 1, "fail", detail);
++        all_pass = false;
++      }
++    }
++  }
++  
++  return all_pass;
++}
++
++//------------------------------------------------------------------------------
++// Test: intrusive_forward_list iterator operator->() returns correct pointer
++//------------------------------------------------------------------------------
++static bool test_intrusive_forward_list_arrow(const std::string& case_id_prefix, int num_elements, std::ofstream& out)
++{
++  bool all_pass = true;
++  
++  std::vector<FListNode> nodes;
++  for (int i = 0; i < num_elements; ++i)
++  {
++    nodes.push_back(FListNode(i * 10));
++  }
++  
++  // Test intrusive_forward_list with iterator
++  {
++    etl::intrusive_forward_list<FListNode, FListLink> list;
++    for (int i = 0; i < num_elements; ++i)
++    {
++      list.push_front(nodes[i]);
++    }
++    
++    auto it = list.begin();
++    for (int i = 0; i < num_elements; ++i, ++it)
++    {
++      FListNode* ptr_from_arrow = it.operator->();
++      FListNode* ptr_from_deref = &(*it);
++      
++      if (ptr_from_arrow != ptr_from_deref)
++      {
++        std::string case_id = case_id_prefix + "_flist_ptr_eq_" + std::to_string(i);
++        char detail[256];
++        std::snprintf(detail, sizeof(detail),
++          "forward_list operator->() returned %p but &(*it) returned %p",
++          (void*)ptr_from_arrow, (void*)ptr_from_deref);
++        write_result(out, case_id, false, 1, "fail", detail);
++        all_pass = false;
++      }
++      
++      // push_front reverses order, so element i in list corresponds to nodes[num_elements-1-i]
++      if (ptr_from_arrow->value != nodes[num_elements - 1 - i].value)
++      {
++        std::string case_id = case_id_prefix + "_flist_arrow_value_" + std::to_string(i);
++        write_result(out, case_id, false, 1, "fail", "forward_list operator->()->value mismatch");
++        all_pass = false;
++      }
++    }
++  }
++  
++  // Test intrusive_forward_list with const_iterator
++  {
++    etl::intrusive_forward_list<FListNode, FListLink> list;
++    for (int i = 0; i < num_elements; ++i)
++    {
++      list.push_front(nodes[i]);
++    }
++    
++    auto cit = list.cbegin();
++    for (int i = 0; i < num_elements; ++i, ++cit)
++    {
++      const FListNode* ptr_from_arrow = cit.operator->();
++      const FListNode* ptr_from_deref = &(*cit);
++      
++      if (ptr_from_arrow != ptr_from_deref)
++      {
++        std::string case_id = case_id_prefix + "_cflist_ptr_eq_" + std::to_string(i);
++        char detail[256];
++        std::snprintf(detail, sizeof(detail),
++          "forward_list const_iterator operator->() returned %p but &(*cit) returned %p",
++          (void*)ptr_from_arrow, (void*)ptr_from_deref);
++        write_result(out, case_id, false, 1, "fail", detail);
++        all_pass = false;
++      }
++    }
++  }
++  
++  return all_pass;
++}
++
++//------------------------------------------------------------------------------
++// Test: empty list
++//------------------------------------------------------------------------------
++static bool test_empty_list(const std::string& case_id, std::ofstream& out)
++{
++  etl::intrusive_list<ListNode, ListLink> list;
++  
++  if (list.begin() != list.end())
++  {
++    write_result(out, case_id, false, 1, "fail", "empty list begin() != end()");
++    return false;
++  }
++  
++  if (list.cbegin() != list.cend())
++  {
++    write_result(out, case_id + "_const", false, 1, "fail", "empty list cbegin() != cend()");
++    return false;
++  }
++  
++  return true;
++}
++
++//------------------------------------------------------------------------------
++// Test: single element list
++//------------------------------------------------------------------------------
++static bool test_single_element(const std::string& case_id_prefix, std::ofstream& out)
++{
++  bool pass = true;
++  
++  ListNode node(42);
++  
++  etl::intrusive_list<ListNode, ListLink> list;
++  list.push_back(node);
++  
++  auto it = list.begin();
++  ListNode* ptr = it.operator->();
++  
++  if (ptr->value != 42)
++  {
++    write_result(out, case_id_prefix + "_value", false, 1, "fail", "single element value mismatch");
++    pass = false;
++  }
++  
++  if (ptr != &node)
++  {
++    write_result(out, case_id_prefix + "_ptr", false, 1, "fail", "single element pointer mismatch");
++    pass = false;
++  }
++  
++  return pass;
++}
++
++//------------------------------------------------------------------------------
++// Main
++//------------------------------------------------------------------------------
++int main()
++{
++  std::string results_path = "brata_results/case_results.jsonl";
++  
++  // Create results directory
++  std::system("mkdir -p brata_results");
++  
++  std::ofstream out(results_path);
++  if (!out.is_open())
++  {
++    std::cerr << "ERROR: Cannot open " << results_path << std::endl;
++    return 1;
++  }
++  
++  bool all_pass = true;
++  
++  // Test 1: Empty list
++  {
++    std::string case_id = "empty_list";
++    bool ok = test_empty_list(case_id, out);
++    if (ok)
++    {
++      write_result(out, case_id, true, 0, "pass", "empty list begin() == end()");
++    }
++    else
++    {
++      all_pass = false;
++    }
++  }
++  
++  // Test 2: Single element
++  {
++    std::string prefix = "single_elem";
++    bool ok = test_single_element(prefix, out);
++    if (ok)
++    {
++      write_result(out, prefix, true, 0, "pass", "single element list tests passed");
++    }
++    else
++    {
++      all_pass = false;
++    }
++  }
++  
++  // Test 3: Two elements (boundary - minimal non-trivial)
++  {
++    std::string prefix = "two_elem_list";
++    bool ok = test_intrusive_list_arrow(prefix, 2, out);
++    if (ok)
++    {
++      write_result(out, prefix, true, 0, "pass", "two-element intrusive_list tests passed");
++    }
++    else
++    {
++      all_pass = false;
++    }
++  }
++  
++  // Test 4: Multiple elements - intrusive_list
++  {
++    std::string prefix = "multi_list";
++    bool ok = test_intrusive_list_arrow(prefix, 5, out);
++    if (ok)
++    {
++      write_result(out, prefix, true, 0, "pass", "intrusive_list multi-element tests passed");
++    }
++    else
++    {
++      all_pass = false;
++    }
++  }
++  
++  // Test 5: Large list (boundary - many elements)
++  {
++    std::string prefix = "large_list";
++    bool ok = test_intrusive_list_arrow(prefix, 100, out);
++    if (ok)
++    {
++      write_result(out, prefix, true, 0, "pass", "large intrusive_list tests passed");
++    }
++    else
++    {
++      all_pass = false;
++    }
++  }
++  
++  // Test 6: Multiple elements - intrusive_forward_list
++  {
++    std::string prefix = "multi_flist";
++    bool ok = test_intrusive_forward_list_arrow(prefix, 5, out);
++    if (ok)
++    {
++      write_result(out, prefix, true, 0, "pass", "intrusive_forward_list multi-element tests passed");
++    }
++    else
++    {
++      all_pass = false;
++    }
++  }
++  
++  // Test 7: Large forward list
++  {
++    std::string prefix = "large_flist";
++    bool ok = test_intrusive_forward_list_arrow(prefix, 100, out);
++    if (ok)
++    {
++      write_result(out, prefix, true, 0, "pass", "large intrusive_forward_list tests passed");
++    }
++    else
++    {
++      all_pass = false;
++    }
++  }
++  
++  out.close();
++  
++  // Verify we wrote results
++  std::ifstream verify(results_path);
++  if (!verify.is_open())
++  {
++    std::cerr << "ERROR: No results file written" << std::endl;
++    return 1;
++  }
++  
++  std::string line;
++  int line_count = 0;
++  while (std::getline(verify, line))
++  {
++    if (!line.empty()) line_count++;
++  }
++  
++  if (line_count == 0)
++  {
++    std::cerr << "ERROR: Empty results file" << std::endl;
++    return 1;
++  }
++  
++  std::cerr << "INFO: Wrote " << line_count << " result lines" << std::endl;
++  
++  return all_pass ? 0 : 1;
++}

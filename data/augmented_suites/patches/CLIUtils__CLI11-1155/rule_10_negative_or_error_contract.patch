@@ -1,0 +1,848 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -372,3 +372,9 @@
+     set_property(TEST package-config-tests PROPERTY LABELS Packaging)
+   endif()
+ endif()
++
++# BRATA harness for config round-trip array testing
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness PRIVATE CLI11)
++target_include_directories(brata_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,208 @@
++#!/usr/bin/env python3
++"""Generate corpus for BRATA round-trip config array testing.
++
++Generates test cases with various array-like option types and default values
++to exercise the config_to_str / parse_from_stream round-trip path.
++"""
++
++import json
++import os
++
++# Ensure output directory exists
++os.makedirs("brata_corpus", exist_ok=True)
++
++cases = []
++
++# Helper to add a round-trip case
++def add_case(case_id, option_type, default_values, expected_count=None, description=""):
++    case = {
++        "case_id": case_id,
++        "option_type": option_type,
++        "default_values": default_values,
++        "description": description,
++    }
++    if expected_count is not None:
++        case["expected_count"] = expected_count
++    cases.append(case)
++
++# Helper to add a config_line parse test
++def add_config_line_case(case_id, option_type, config_line, description=""):
++    case = {
++        "case_id": case_id,
++        "option_type": option_type,
++        "config_line": config_line,
++        "description": description,
++    }
++    cases.append(case)
++
++
++# === Core array types (the main issue) ===
++
++# std::array<float, 2> - the original issue case
++add_case(
++    "array_float_2",
++    "std::array<float,2>",
++    [-1.0, 1.0],
++    description="Original issue: std::array<float,2> with two float values"
++)
++
++# std::array<int, 2>
++add_case(
++    "array_int_2",
++    "std::array<int,2>",
++    [10, 20],
++    description="std::array<int,2> with two int values"
++)
++
++# std::array<double, 3>
++add_case(
++    "array_double_3",
++    "std::array<double,3>",
++    [1.5, 2.5, 3.5],
++    description="std::array<double,3> with three double values"
++)
++
++# std::pair<int, int> (type_size=2)
++add_case(
++    "pair_int_int",
++    "std::pair<int,int>",
++    [100, 200],
++    description="std::pair<int,int> with two int values"
++)
++
++# std::pair<double, double>
++add_case(
++    "pair_double_double",
++    "std::pair<double,double>",
++    [3.14, 2.71],
++    description="std::pair<double,double> with two double values"
++)
++
++# === Boundary cases ===
++
++# Array with negative values
++add_case(
++    "array_int_negatives",
++    "std::array<int,2>",
++    [-5, -10],
++    description="std::array<int,2> with negative values"
++)
++
++# Array with zero values
++add_case(
++    "array_float_zeros",
++    "std::array<float,2>",
++    [0.0, 0.0],
++    description="std::array<float,2> with zero values"
++)
++
++# Array with mixed signs
++add_case(
++    "array_int_mixed_sign",
++    "std::array<int,3>",
++    [-1, 0, 1],
++    description="std::array<int,3> with mixed sign values"
++)
++
++# Array with large values
++add_case(
++    "array_int_large",
++    "std::array<int,2>",
++    [2147483647, -2147483648],
++    description="std::array<int,2> with min/max int values"
++)
++
++# Array with floating point edge cases
++add_case(
++    "array_float_edge",
++    "std::array<float,2>",
++    [1.0e-10, 1.0e10],
++    description="std::array<float,2> with extreme float values"
++)
++
++# === type_size > 1 with expected() variations ===
++
++# type_size=2, expected=2 (should work with both conditions)
++add_case(
++    "array_expected_2",
++    "std::array<int,2>",
++    [1, 2],
++    expected_count=2,
++    description="std::array<int,2> with expected(2)"
++)
++
++# type_size=2, expected=1 (tests the get_type_size()>1 path specifically)
++add_case(
++    "array_expected_1",
++    "std::array<int,2>",
++    [5, 6],
++    expected_count=1,
++    description="std::array<int,2> with expected(1) - tests type_size>1 without expected_max>1"
++)
++
++# type_size=2, expected=0 (flag-like with type_size>1)
++add_case(
++    "array_expected_0",
++    "std::array<int,2>",
++    [7, 8],
++    expected_count=0,
++    description="std::array<int,2> with expected(0) - flag-like with type_size>1"
++)
++
++# === Additional edge cases ===
++
++# Array with boolean-like values
++add_case(
++    "array_int_bool",
++    "std::array<int,2>",
++    [0, 1],
++    description="std::array<int,2> with 0/1 values"
++)
++
++# Array with repeated values
++add_case(
++    "array_float_repeat",
++    "std::array<float,2>",
++    [1.0, 1.0],
++    description="std::array<float,2> with repeated values"
++)
++
++# === Config line parse tests for rule_10 mutant (&& vs || in bracket-splitting) ===
++# Using std::vector<int> with expected(0, 2) so it accepts 1 or 2 values.
++# The mutant changes `result.front() == '[' && result.back() == ']'` to
++# `result.front() == '[' || result.back() == ']'`.
++
++# Config line with value ending with ']' but not starting with '['
++# The config parser produces items_buffer = {"42]"} (since it doesn't start with '[')
++# Then _add_result("42]", res) is called:
++#   Golden: front()=='[' is false -> no split -> "42]" -> fails to convert to int -> vector gets nothing
++#   Mutant: back()==']' is true -> split -> pop_back removes ']', erase(begin) removes '4' -> "2" -> converts to int 2
++add_config_line_case(
++    "config_ends_with_bracket_vec",
++    "std::vector<int>",
++    "opt = 42]",
++    description="Config 'opt = 42]' with vector<int> - golden fails (no split, 42] not int), mutant splits to '2' and parses as int"
++)
++
++# Normal bracket value - should work in both
++add_config_line_case(
++    "config_normal_bracket_vec",
++    "std::vector<int>",
++    "opt = [10, 20]",
++    description="Config 'opt = [10, 20]' with vector<int> - both golden and mutant split correctly"
++)
++
++# Simple value without brackets - should work in both
++add_config_line_case(
++    "config_simple_vec",
++    "std::vector<int>",
++    "opt = 42",
++    description="Config 'opt = 42' with vector<int> - no brackets, works in both"
++)
++
++# Write corpus
++with open("brata_corpus/corpus.jsonl", "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} corpus cases")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,622 @@
++// BRATA harness for config round-trip array testing
++// Reads corpus.jsonl, runs config_to_str / parse_from_stream round-trip,
++// and writes case_results.jsonl
++
++#include "CLI/CLI.hpp"
++#include <array>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <utility>
++#include <cstring>
++#include <cmath>
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if(static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// Write a JSON string value
++std::string json_str(const std::string &s) {
++    return "\"" + json_escape(s) + "\"";
++}
++
++// Write a JSON numeric value
++template<typename T>
++std::string json_num(T val) {
++    return std::to_string(val);
++}
++
++// Write a JSON boolean
++std::string json_bool(bool b) {
++    return b ? "true" : "false";
++}
++
++// Parse a line of JSONL into key-value pairs (simple parser)
++struct CaseSpec {
++    std::string case_id;
++    std::string option_type;
++    std::vector<double> default_values;
++    int expected_count = -1;  // -1 means not specified
++    std::string default_str;  // explicit default string (for custom default cases)
++    std::vector<double> expected_values;  // expected values after parsing
++    std::string config_line;  // config line to parse directly
++};
++
++// Extract a string field from JSON
++std::string extract_json_string(const std::string &line, const std::string &key) {
++    std::string search = "\"" + key + "\": \"";
++    auto pos = line.find(search);
++    if(pos == std::string::npos) return "";
++    pos += search.size();
++    auto end = line.find("\"", pos);
++    if(end == std::string::npos) return "";
++    return line.substr(pos, end - pos);
++}
++
++// Extract an integer field from JSON, returns default_val if not found
++int extract_json_int(const std::string &line, const std::string &key, int default_val) {
++    std::string search = "\"" + key + "\": ";
++    auto pos = line.find(search);
++    if(pos == std::string::npos) return default_val;
++    pos += search.size();
++    // Find end of number (comma, space, or closing brace)
++    auto end = pos;
++    // Handle negative sign
++    if(end < line.size() && line[end] == '-') ++end;
++    while(end < line.size() && (line[end] >= '0' && line[end] <= '9')) {
++        ++end;
++    }
++    if(end == pos) return default_val;
++    // Handle case where '-' was the only char
++    if(end == pos + 1 && line[pos] == '-') return default_val;
++    return std::stoi(line.substr(pos, end - pos));
++}
++
++// Extract a double array from JSON
++std::vector<double> extract_json_double_array(const std::string &line, const std::string &key) {
++    std::vector<double> result;
++    std::string search = "\"" + key + "\": [";
++    auto pos = line.find(search);
++    if(pos == std::string::npos) return result;
++    pos += search.size();
++    auto end = line.find("]", pos);
++    if(end == std::string::npos) return result;
++    std::string arr = line.substr(pos, end - pos);
++    // Parse comma-separated numbers
++    std::string num;
++    for(char c : arr) {
++        if(c == ',') {
++            if(!num.empty()) {
++                result.push_back(std::stod(num));
++                num.clear();
++            }
++        } else if(c == '-' || c == '.' || (c >= '0' && c <= '9') || c == 'e' || c == 'E' || c == '+') {
++            num += c;
++        }
++    }
++    if(!num.empty()) {
++        result.push_back(std::stod(num));
++    }
++    return result;
++}
++
++// Very simple JSON parser for our corpus format
++CaseSpec parse_case_line(const std::string &line) {
++    CaseSpec spec;
++    spec.case_id = extract_json_string(line, "case_id");
++    spec.option_type = extract_json_string(line, "option_type");
++    spec.default_values = extract_json_double_array(line, "default_values");
++    spec.expected_count = extract_json_int(line, "expected_count", -1);
++    spec.default_str = extract_json_string(line, "default_str");
++    spec.expected_values = extract_json_double_array(line, "expected_values");
++    spec.config_line = extract_json_string(line, "config_line");
++    return spec;
++}
++
++// Run a round-trip test for a given case
++// Returns a JSON result line
++std::string run_case(const CaseSpec &spec) {
++    std::ostringstream result;
++    result << "{";
++    result << json_str("case_id") << ": " << json_str(spec.case_id);
++
++    try {
++        // Check if this is a direct config_line parse test
++        if(!spec.config_line.empty()) {
++            CLI::App app{"BRATA config parse test"};
++
++            if(spec.option_type == "std::array<int,2>") {
++                std::array<int, 2> val{0, 0};
++                app.add_option("--opt", val);
++
++                // Parse the config line directly
++                std::stringstream config_stream(spec.config_line);
++                try {
++                    app.parse_from_stream(config_stream);
++                } catch(const CLI::ParseError &e) {
++                    result << ", " << json_str("ok") << ": false";
++                    result << ", " << json_str("exit_code") << ": " << json_num(e.get_exit_code());
++                    result << ", " << json_str("status") << ": " << json_str("error");
++                    result << ", " << json_str("exception_type") << ": " << json_str(e.get_name());
++                    result << ", " << json_str("exception_msg") << ": " << json_str(e.what());
++                    result << ", " << json_str("numeric_outputs") << ": {"
++                           << json_str("val0") << ": " << json_num(val[0]) << ", "
++                           << json_str("val1") << ": " << json_num(val[1])
++                           << "}";
++                    result << ", " << json_str("serialized_outputs") << ": {"
++                           << json_str("config_line") << ": " << json_str(spec.config_line)
++                           << "}";
++                    result << "}";
++                    return result.str();
++                }
++
++                result << ", " << json_str("ok") << ": true";
++                result << ", " << json_str("exit_code") << ": 0";
++                result << ", " << json_str("status") << ": " << json_str("pass");
++                result << ", " << json_str("numeric_outputs") << ": {"
++                       << json_str("val0") << ": " << json_num(val[0]) << ", "
++                       << json_str("val1") << ": " << json_num(val[1])
++                       << "}";
++                result << ", " << json_str("serialized_outputs") << ": {"
++                       << json_str("config_line") << ": " << json_str(spec.config_line)
++                       << "}";
++
++            } else if(spec.option_type == "std::vector<int>") {
++                std::vector<int> val;
++                auto *opt = app.add_option("--opt", val);
++                opt->expected(0, 2);
++
++                // Parse the config line directly
++                std::stringstream config_stream(spec.config_line);
++                try {
++                    app.parse_from_stream(config_stream);
++                } catch(const CLI::ParseError &e) {
++                    result << ", " << json_str("ok") << ": false";
++                    result << ", " << json_str("exit_code") << ": " << json_num(e.get_exit_code());
++                    result << ", " << json_str("status") << ": " << json_str("error");
++                    result << ", " << json_str("exception_type") << ": " << json_str(e.get_name());
++                    result << ", " << json_str("exception_msg") << ": " << json_str(e.what());
++                    result << ", " << json_str("numeric_outputs") << ": {"
++                           << json_str("size") << ": " << json_num(val.size())
++                           << "}";
++                    result << ", " << json_str("serialized_outputs") << ": {"
++                           << json_str("config_line") << ": " << json_str(spec.config_line)
++                           << "}";
++                    result << "}";
++                    return result.str();
++                }
++
++                bool ok = true;
++                // Build numeric_outputs from vector
++                std::string num_out = "{";
++                num_out += json_str("size") + ": " + json_num(val.size());
++                for(size_t i = 0; i < val.size() && i < 4; ++i) {
++                    num_out += ", " + json_str("val" + std::to_string(i)) + ": " + json_num(val[i]);
++                }
++                num_out += "}";
++
++                result << ", " << json_str("ok") << ": " << json_bool(ok);
++                result << ", " << json_str("exit_code") << ": 0";
++                result << ", " << json_str("status") << ": " << json_str(ok ? "pass" : "fail");
++                result << ", " << json_str("numeric_outputs") << ": " << num_out;
++                result << ", " << json_str("serialized_outputs") << ": {"
++                       << json_str("config_line") << ": " << json_str(spec.config_line)
++                       << "}";
++
++            } else {
++                result << ", " << json_str("ok") << ": false";
++                result << ", " << json_str("exit_code") << ": 1";
++                result << ", " << json_str("status") << ": " << json_str("error");
++                result << ", " << json_str("exception_type") << ": " << json_str("unknown_type");
++                result << ", " << json_str("exception_msg") << ": " << json_str("Unknown option type for config_line: " + spec.option_type);
++            }
++
++            result << "}";
++            return result.str();
++        }
++
++        // Check if this is a custom default_str case
++
++        // Check if this is a custom default_str case
++        if(!spec.default_str.empty()) {
++            CLI::App app{"BRATA custom default test"};
++
++            if(spec.option_type == "std::array<int,2>") {
++                std::array<int, 2> val{0, 0};
++                auto *opt = app.add_option("--opt", val);
++                // First capture the default from the current value
++                opt->capture_default_str();
++                // Then override with custom default string
++                opt->default_str(spec.default_str);
++
++                // Generate config with default
++                std::string config_out = app.config_to_str(true, true);
++
++                // Store the config output for analysis
++                std::string config_out_escaped = config_out;
++
++                // Clear and re-parse
++                app.clear();
++                val[0] = -999;
++                val[1] = -999;
++
++                std::stringstream config_stream(config_out);
++                try {
++                    app.parse_from_stream(config_stream);
++                } catch(const CLI::ParseError &e) {
++                    // Parsing error - report what happened
++                    result << ", " << json_str("ok") << ": false";
++                    result << ", " << json_str("exit_code") << ": " << json_num(e.get_exit_code());
++                    result << ", " << json_str("status") << ": " << json_str("error");
++                    result << ", " << json_str("exception_type") << ": " << json_str(e.get_name());
++                    result << ", " << json_str("exception_msg") << ": " << json_str(e.what());
++                    result << ", " << json_str("numeric_outputs") << ": {"
++                           << json_str("val0") << ": " << json_num(val[0]) << ", "
++                           << json_str("val1") << ": " << json_num(val[1])
++                           << "}";
++                    result << ", " << json_str("serialized_outputs") << ": {"
++                           << json_str("config_out") << ": " << json_str(config_out_escaped) << ", "
++                           << json_str("default_str") << ": " << json_str(spec.default_str)
++                           << "}";
++                    result << "}";
++                    return result.str();
++                }
++
++                // Check if values match expected
++                bool ok = true;
++                if(spec.expected_values.size() >= 1) {
++                    ok = ok && (val[0] == static_cast<int>(spec.expected_values[0]));
++                }
++                if(spec.expected_values.size() >= 2) {
++                    ok = ok && (val[1] == static_cast<int>(spec.expected_values[1]));
++                }
++
++                result << ", " << json_str("ok") << ": " << json_bool(ok);
++                result << ", " << json_str("exit_code") << ": 0";
++                result << ", " << json_str("status") << ": " << json_str(ok ? "pass" : "fail");
++                result << ", " << json_str("numeric_outputs") << ": {"
++                       << json_str("val0") << ": " << json_num(val[0]) << ", "
++                       << json_str("val1") << ": " << json_num(val[1])
++                       << "}";
++                result << ", " << json_str("serialized_outputs") << ": {"
++                       << json_str("config_out") << ": " << json_str(config_out_escaped) << ", "
++                       << json_str("default_str") << ": " << json_str(spec.default_str)
++                       << "}";
++
++            } else {
++                result << ", " << json_str("ok") << ": false";
++                result << ", " << json_str("exit_code") << ": 1";
++                result << ", " << json_str("status") << ": " << json_str("error");
++                result << ", " << json_str("exception_type") << ": " << json_str("unknown_type");
++                result << ", " << json_str("exception_msg") << ": " << json_str("Unknown option type for default_str: " + spec.option_type);
++            }
++
++            result << "}";
++            return result.str();
++        }
++
++        // Standard round-trip test
++        CLI::App app{"BRATA round-trip test"};
++
++        if(spec.option_type == "std::array<float,2>") {
++            std::array<float, 2> val{0.0f, 0.0f};
++            if(spec.default_values.size() >= 2) {
++                val[0] = static_cast<float>(spec.default_values[0]);
++                val[1] = static_cast<float>(spec.default_values[1]);
++            }
++            auto *opt = app.add_option("--opt", val);
++            if(spec.expected_count >= 0) {
++                opt->expected(spec.expected_count);
++            }
++            opt->capture_default_str();
++
++            // Generate config
++            std::string config_out = app.config_to_str(true, true);
++
++            // Store original values
++            float orig0 = val[0];
++            float orig1 = val[1];
++
++            // Clear and re-parse
++            app.clear();
++            val[0] = -999.0f;
++            val[1] = -999.0f;
++
++            std::stringstream config_stream(config_out);
++            app.parse_from_stream(config_stream);
++
++            // Check round-trip
++            bool ok = (val[0] == orig0 && val[1] == orig1);
++
++            result << ", " << json_str("ok") << ": " << json_bool(ok);
++            result << ", " << json_str("exit_code") << ": 0";
++            result << ", " << json_str("status") << ": " << json_str(ok ? "pass" : "fail");
++            result << ", " << json_str("numeric_outputs") << ": {"
++                   << json_str("orig0") << ": " << json_num(orig0) << ", "
++                   << json_str("orig1") << ": " << json_num(orig1) << ", "
++                   << json_str("parsed0") << ": " << json_num(val[0]) << ", "
++                   << json_str("parsed1") << ": " << json_num(val[1])
++                   << "}";
++            result << ", " << json_str("serialized_outputs") << ": {"
++                   << json_str("config_out") << ": " << json_str(config_out)
++                   << "}";
++
++        } else if(spec.option_type == "std::array<int,2>") {
++            std::array<int, 2> val{0, 0};
++            if(spec.default_values.size() >= 2) {
++                val[0] = static_cast<int>(spec.default_values[0]);
++                val[1] = static_cast<int>(spec.default_values[1]);
++            }
++            auto *opt = app.add_option("--opt", val);
++            if(spec.expected_count >= 0) {
++                opt->expected(spec.expected_count);
++            }
++            opt->capture_default_str();
++
++            std::string config_out = app.config_to_str(true, true);
++
++            int orig0 = val[0];
++            int orig1 = val[1];
++
++            app.clear();
++            val[0] = -999;
++            val[1] = -999;
++
++            std::stringstream config_stream(config_out);
++            app.parse_from_stream(config_stream);
++
++            bool ok = (val[0] == orig0 && val[1] == orig1);
++
++            result << ", " << json_str("ok") << ": " << json_bool(ok);
++            result << ", " << json_str("exit_code") << ": 0";
++            result << ", " << json_str("status") << ": " << json_str(ok ? "pass" : "fail");
++            result << ", " << json_str("numeric_outputs") << ": {"
++                   << json_str("orig0") << ": " << json_num(orig0) << ", "
++                   << json_str("orig1") << ": " << json_num(orig1) << ", "
++                   << json_str("parsed0") << ": " << json_num(val[0]) << ", "
++                   << json_str("parsed1") << ": " << json_num(val[1])
++                   << "}";
++            result << ", " << json_str("serialized_outputs") << ": {"
++                   << json_str("config_out") << ": " << json_str(config_out)
++                   << "}";
++
++        } else if(spec.option_type == "std::array<int,3>") {
++            std::array<int, 3> val{0, 0, 0};
++            if(spec.default_values.size() >= 3) {
++                val[0] = static_cast<int>(spec.default_values[0]);
++                val[1] = static_cast<int>(spec.default_values[1]);
++                val[2] = static_cast<int>(spec.default_values[2]);
++            }
++            auto *opt = app.add_option("--opt", val);
++            if(spec.expected_count >= 0) {
++                opt->expected(spec.expected_count);
++            }
++            opt->capture_default_str();
++
++            std::string config_out = app.config_to_str(true, true);
++
++            int orig0 = val[0], orig1 = val[1], orig2 = val[2];
++
++            app.clear();
++            val[0] = -999; val[1] = -999; val[2] = -999;
++
++            std::stringstream config_stream(config_out);
++            app.parse_from_stream(config_stream);
++
++            bool ok = (val[0] == orig0 && val[1] == orig1 && val[2] == orig2);
++
++            result << ", " << json_str("ok") << ": " << json_bool(ok);
++            result << ", " << json_str("exit_code") << ": 0";
++            result << ", " << json_str("status") << ": " << json_str(ok ? "pass" : "fail");
++            result << ", " << json_str("numeric_outputs") << ": {"
++                   << json_str("orig0") << ": " << json_num(orig0) << ", "
++                   << json_str("orig1") << ": " << json_num(orig1) << ", "
++                   << json_str("orig2") << ": " << json_num(orig2) << ", "
++                   << json_str("parsed0") << ": " << json_num(val[0]) << ", "
++                   << json_str("parsed1") << ": " << json_num(val[1]) << ", "
++                   << json_str("parsed2") << ": " << json_num(val[2])
++                   << "}";
++            result << ", " << json_str("serialized_outputs") << ": {"
++                   << json_str("config_out") << ": " << json_str(config_out)
++                   << "}";
++
++        } else if(spec.option_type == "std::array<double,3>") {
++            std::array<double, 3> val{0.0, 0.0, 0.0};
++            if(spec.default_values.size() >= 3) {
++                val[0] = spec.default_values[0];
++                val[1] = spec.default_values[1];
++                val[2] = spec.default_values[2];
++            }
++            auto *opt = app.add_option("--opt", val);
++            if(spec.expected_count >= 0) {
++                opt->expected(spec.expected_count);
++            }
++            opt->capture_default_str();
++
++            std::string config_out = app.config_to_str(true, true);
++
++            double orig0 = val[0], orig1 = val[1], orig2 = val[2];
++
++            app.clear();
++            val[0] = -999.0; val[1] = -999.0; val[2] = -999.0;
++
++            std::stringstream config_stream(config_out);
++            app.parse_from_stream(config_stream);
++
++            bool ok = (std::abs(val[0] - orig0) < 1e-6 && std::abs(val[1] - orig1) < 1e-6 && std::abs(val[2] - orig2) < 1e-6);
++
++            result << ", " << json_str("ok") << ": " << json_bool(ok);
++            result << ", " << json_str("exit_code") << ": 0";
++            result << ", " << json_str("status") << ": " << json_str(ok ? "pass" : "fail");
++            result << ", " << json_str("numeric_outputs") << ": {"
++                   << json_str("orig0") << ": " << json_num(orig0) << ", "
++                   << json_str("orig1") << ": " << json_num(orig1) << ", "
++                   << json_str("orig2") << ": " << json_num(orig2) << ", "
++                   << json_str("parsed0") << ": " << json_num(val[0]) << ", "
++                   << json_str("parsed1") << ": " << json_num(val[1]) << ", "
++                   << json_str("parsed2") << ": " << json_num(val[2])
++                   << "}";
++            result << ", " << json_str("serialized_outputs") << ": {"
++                   << json_str("config_out") << ": " << json_str(config_out)
++                   << "}";
++
++        } else if(spec.option_type == "std::pair<int,int>") {
++            std::pair<int, int> val{0, 0};
++            if(spec.default_values.size() >= 2) {
++                val.first = static_cast<int>(spec.default_values[0]);
++                val.second = static_cast<int>(spec.default_values[1]);
++            }
++            auto *opt = app.add_option("--opt", val);
++            if(spec.expected_count >= 0) {
++                opt->expected(spec.expected_count);
++            }
++            opt->capture_default_str();
++
++            std::string config_out = app.config_to_str(true, true);
++
++            int orig_first = val.first, orig_second = val.second;
++
++            app.clear();
++            val.first = -999;
++            val.second = -999;
++
++            std::stringstream config_stream(config_out);
++            app.parse_from_stream(config_stream);
++
++            bool ok = (val.first == orig_first && val.second == orig_second);
++
++            result << ", " << json_str("ok") << ": " << json_bool(ok);
++            result << ", " << json_str("exit_code") << ": 0";
++            result << ", " << json_str("status") << ": " << json_str(ok ? "pass" : "fail");
++            result << ", " << json_str("numeric_outputs") << ": {"
++                   << json_str("orig_first") << ": " << json_num(orig_first) << ", "
++                   << json_str("orig_second") << ": " << json_num(orig_second) << ", "
++                   << json_str("parsed_first") << ": " << json_num(val.first) << ", "
++                   << json_str("parsed_second") << ": " << json_num(val.second)
++                   << "}";
++            result << ", " << json_str("serialized_outputs") << ": {"
++                   << json_str("config_out") << ": " << json_str(config_out)
++                   << "}";
++
++        } else if(spec.option_type == "std::pair<double,double>") {
++            std::pair<double, double> val{0.0, 0.0};
++            if(spec.default_values.size() >= 2) {
++                val.first = spec.default_values[0];
++                val.second = spec.default_values[1];
++            }
++            auto *opt = app.add_option("--opt", val);
++            if(spec.expected_count >= 0) {
++                opt->expected(spec.expected_count);
++            }
++            opt->capture_default_str();
++
++            std::string config_out = app.config_to_str(true, true);
++
++            double orig_first = val.first, orig_second = val.second;
++
++            app.clear();
++            val.first = -999.0;
++            val.second = -999.0;
++
++            std::stringstream config_stream(config_out);
++            app.parse_from_stream(config_stream);
++
++            bool ok = (std::abs(val.first - orig_first) < 1e-6 && std::abs(val.second - orig_second) < 1e-6);
++
++            result << ", " << json_str("ok") << ": " << json_bool(ok);
++            result << ", " << json_str("exit_code") << ": 0";
++            result << ", " << json_str("status") << ": " << json_str(ok ? "pass" : "fail");
++            result << ", " << json_str("numeric_outputs") << ": {"
++                   << json_str("orig_first") << ": " << json_num(orig_first) << ", "
++                   << json_str("orig_second") << ": " << json_num(orig_second) << ", "
++                   << json_str("parsed_first") << ": " << json_num(val.first) << ", "
++                   << json_str("parsed_second") << ": " << json_num(val.second)
++                   << "}";
++            result << ", " << json_str("serialized_outputs") << ": {"
++                   << json_str("config_out") << ": " << json_str(config_out)
++                   << "}";
++
++        } else {
++            result << ", " << json_str("ok") << ": false";
++            result << ", " << json_str("exit_code") << ": 1";
++            result << ", " << json_str("status") << ": " << json_str("error");
++            result << ", " << json_str("exception_type") << ": " << json_str("unknown_type");
++            result << ", " << json_str("exception_msg") << ": " << json_str("Unknown option type: " + spec.option_type);
++        }
++
++    } catch(const CLI::ParseError &e) {
++        result << ", " << json_str("ok") << ": false";
++        result << ", " << json_str("exit_code") << ": " << json_num(e.get_exit_code());
++        result << ", " << json_str("status") << ": " << json_str("error");
++        result << ", " << json_str("exception_type") << ": " << json_str(e.get_name());
++        result << ", " << json_str("exception_msg") << ": " << json_str(e.what());
++    } catch(const std::exception &e) {
++        result << ", " << json_str("ok") << ": false";
++        result << ", " << json_str("exit_code") << ": 1";
++        result << ", " << json_str("status") << ": " << json_str("error");
++        result << ", " << json_str("exception_type") << ": " << json_str(typeid(e).name());
++        result << ", " << json_str("exception_msg") << ": " << json_str(e.what());
++    } catch(...) {
++        result << ", " << json_str("ok") << ": false";
++        result << ", " << json_str("exit_code") << ": 1";
++        result << ", " << json_str("status") << ": " << json_str("error");
++        result << ", " << json_str("exception_type") << ": " << json_str("unknown");
++        result << ", " << json_str("exception_msg") << ": " << json_str("Unknown exception");
++    }
++
++    result << "}";
++    return result.str();
++}
++
++int main() {
++    // Read corpus
++    std::ifstream corpus_file("brata_corpus/corpus.jsonl");
++    if(!corpus_file.is_open()) {
++        std::cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    // Ensure output directory exists
++    system("mkdir -p brata_results");
++
++    std::ofstream results_file("brata_results/case_results.jsonl");
++    if(!results_file.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_count = 0;
++    while(std::getline(corpus_file, line)) {
++        if(line.empty() || line[0] == '#') continue;
++        CaseSpec spec = parse_case_line(line);
++        std::string result = run_case(spec);
++        results_file << result << "\n";
++        case_count++;
++    }
++
++    std::cout << "Processed " << case_count << " cases" << std::endl;
++    return 0;
++}

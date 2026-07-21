@@ -1,0 +1,13 @@
+run,framework,model,orig,str,exposed_num,exposed_rate
+openhands_gpt5,OpenHands,GPT-5,63,58,5,7.94
+openhands_ds_v4,OpenHands,DeepSeek-V4-Flash,58,54,4,6.9
+openhands_ds_v32,OpenHands,DeepSeek-V3.2,55,51,4,7.27
+openhands_qwen3,OpenHands,Qwen3-Coder,37,35,2,5.41
+mswe_gpt5,SWE-Agent,GPT-5,45,39,6,13.33
+mswe_ds_v4,SWE-Agent,DeepSeek-V4-Flash,37,35,2,5.41
+mswe_ds_v32,SWE-Agent,DeepSeek-V3.2,33,31,2,6.06
+mswe_qwen3,SWE-Agent,Qwen3-Coder,21,20,1,4.76
+agentless_gpt5,Agentless,GPT-5,38,34,4,10.53
+agentless_ds_v4,Agentless,DeepSeek-V4-Flash,33,28,5,15.15
+agentless_ds_v32,Agentless,DeepSeek-V3.2,28,25,3,10.71
+agentless_qwen3,Agentless,Qwen3-Coder,30,27,3,10.0

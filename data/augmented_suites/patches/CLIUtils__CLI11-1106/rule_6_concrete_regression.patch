@@ -1,0 +1,539 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -372,3 +372,9 @@
+     set_property(TEST package-config-tests PROPERTY LABELS Packaging)
+   endif()
+ endif()
++
++# BRATA harness for configurable subcommand help priority testing
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness PRIVATE CLI11)
++target_include_directories(brata_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,191 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for configurable subcommand help priority testing.
++
++Each case describes a scenario where --help is passed on the command line
++along with a config file containing a configurable subcommand section.
++The invariant: --help must always trigger CallForHelp (main app help),
++not be overridden by config file subcommand parsing.
++"""
++
++import json
++import os
++import sys
++
++def json_escape(s):
++    """Return a JSON-safe string."""
++    return json.dumps(s, ensure_ascii=False)
++
++def make_case(case_id, config_content, cmd_args, description):
++    """Create a corpus entry."""
++    return {
++        "case_id": case_id,
++        "config_content": config_content,
++        "cmd_args": cmd_args,
++        "description": description
++    }
++
++cases = []
++
++# === Boundary Family 1: Single configurable subcommand ===
++
++# Case 1: Basic - one configurable subcommand, --help flag
++cases.append(make_case(
++    "configurable_help_basic",
++    "[security]\nssl_cert_location = \"/etc/ssl/certs\"\n",
++    ["--help"],
++    "Single configurable subcommand with --help; should throw CallForHelp"
++))
++
++# Case 2: Configurable subcommand with multiple options
++cases.append(make_case(
++    "configurable_help_multi_options",
++    "[database]\nhost = \"localhost\"\nport = 5432\nuser = \"admin\"\n",
++    ["--help"],
++    "Configurable subcommand with multiple options and --help"
++))
++
++# Case 3: Configurable subcommand with empty config section
++cases.append(make_case(
++    "configurable_help_empty_section",
++    "[logging]\n",
++    ["--help"],
++    "Configurable subcommand with empty section and --help"
++))
++
++# === Boundary Family 2: Multiple configurable subcommands ===
++
++# Case 4: Two configurable subcommands
++cases.append(make_case(
++    "configurable_help_two_subs",
++    "[security]\nssl = true\n[database]\nhost = \"localhost\"\n",
++    ["--help"],
++    "Two configurable subcommands with --help"
++))
++
++# Case 5: Three configurable subcommands
++cases.append(make_case(
++    "configurable_help_three_subs",
++    "[net]\nip = \"10.0.0.1\"\n[storage]\npath = \"/data\"\n[logging]\nlevel = \"debug\"\n",
++    ["--help"],
++    "Three configurable subcommands with --help"
++))
++
++# === Boundary Family 3: Configurable + non-configurable subcommands ===
++
++# Case 6: Mixed configurable and non-configurable subcommands
++cases.append(make_case(
++    "configurable_help_mixed",
++    "[configurable_sub]\nopt1 = \"val1\"\n",
++    ["--help"],
++    "Mixed configurable and non-configurable subcommands with --help"
++))
++
++# === Boundary Family 4: --help combined with other flags ===
++
++# Case 7: --help with --version
++cases.append(make_case(
++    "configurable_help_with_version",
++    "[security]\nssl = true\n",
++    ["--help", "--version"],
++    "--help combined with --version and configurable subcommand"
++))
++
++# Case 8: --help with subcommand name on command line
++cases.append(make_case(
++    "configurable_help_with_subcmd_arg",
++    "[security]\nssl = true\n",
++    ["--help", "security"],
++    "--help with explicit subcommand name and configurable subcommand in config"
++))
++
++# === Boundary Family 5: Edge cases with config file ===
++
++# Case 9: Config file with special characters in values
++cases.append(make_case(
++    "configurable_help_special_chars",
++    "[security]\npath = \"/opt/my app/config\"\nkey = \"val with spaces\"\n",
++    ["--help"],
++    "Configurable subcommand with special characters in values and --help"
++))
++
++# Case 10: Config file with deeply nested sections (simulated via ++)
++cases.append(make_case(
++    "configurable_help_deep_nesting",
++    "[level1]\nopt1 = \"val1\"\n",
++    ["--help"],
++    "Configurable subcommand with nested sections and --help"
++))
++
++# Case 11: Config file with boolean values
++cases.append(make_case(
++    "configurable_help_boolean_vals",
++    "[features]\nenable_x = true\ndisable_y = false\n",
++    ["--help"],
++    "Configurable subcommand with boolean values and --help"
++))
++
++# Case 12: Config file with numeric values
++cases.append(make_case(
++    "configurable_help_numeric_vals",
++    "[limits]\nmax_size = 1024\nmin_size = 0\ntimeout = -1\n",
++    ["--help"],
++    "Configurable subcommand with numeric values and --help"
++))
++
++# === Boundary Family 6: No config file (baseline) ===
++
++# Case 13: No config file, just --help
++cases.append(make_case(
++    "configurable_help_no_config",
++    "",
++    ["--help"],
++    "No config file, just --help; baseline"
++))
++
++# === Boundary Family 7: Config file without configurable subcommand ===
++
++# Case 14: Config file with non-configurable subcommand section
++cases.append(make_case(
++    "configurable_help_nonconfig_section",
++    "[nonconfig]\nopt1 = \"val1\"\n",
++    ["--help"],
++    "Config file with non-configurable subcommand section and --help"
++))
++
++# === Boundary Family 8: --help-all flag ===
++
++# Case 15: --help-all with configurable subcommand
++cases.append(make_case(
++    "configurable_help_all",
++    "[security]\nssl = true\n",
++    ["--help-all"],
++    "--help-all with configurable subcommand; should throw CallForAllHelp"
++))
++
++# === Boundary Family 9: Config file with multiple sections and values ===
++
++# Case 16: Complex config with many sections
++cases.append(make_case(
++    "configurable_help_complex_config",
++    "[sec1]\na = 1\nb = 2\n[sec2]\nc = 3\nd = 4\n[sec3]\ne = 5\n",
++    ["--help"],
++    "Complex config with many sections and --help"
++))
++
++# === Boundary Family 10: Empty config file ===
++
++# Case 17: Empty config file with --help
++cases.append(make_case(
++    "configurable_help_empty_config",
++    "",
++    ["--help"],
++    "Empty config file with --help"
++))
++
++# Write corpus
++os.makedirs("brata_corpus", exist_ok=True)
++with open("brata_corpus/corpus.jsonl", "w") as f:
++    for case in cases:
++        f.write(json.dumps(case, ensure_ascii=False) + "\n")
++
++print(f"Generated {len(cases)} corpus cases")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,330 @@
++// tests/brata_harness.cpp
++// Replay harness for configurable subcommand help priority testing.
++#include "CLI/CLI.hpp"
++#include <cstdio>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++        case '"': out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b"; break;
++        case '\f': out += "\\f"; break;
++        case '\n': out += "\\n"; break;
++        case '\r': out += "\\r"; break;
++        case '\t': out += "\\t"; break;
++        default:
++            if(static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++static void write_result(std::ostream &os, const std::string &case_id, bool ok, int exit_code,
++                         const std::string &status, const std::string &exception_type = "",
++                         const std::string &exception_msg = "", const std::string &serialized_output = "") {
++    os << "{"
++       << "\"case_id\":\"" << json_escape(case_id) << "\","
++       << "\"ok\":" << (ok ? "true" : "false") << ","
++       << "\"exit_code\":" << exit_code << ","
++       << "\"status\":\"" << json_escape(status) << "\"";
++    if(!exception_type.empty()) os << ",\"exception_type\":\"" << json_escape(exception_type) << "\"";
++    if(!exception_msg.empty()) os << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++    if(!serialized_output.empty()) os << ",\"serialized_outputs\":{\"result\":\"" << json_escape(serialized_output) << "\"}";
++    os << "}\n";
++}
++
++static CLI::App* setup_app() {
++    CLI::App *app = new CLI::App("TestApp");
++    app->set_config("--config", "", "Read config from file");
++    app->set_help_all_flag("--help-all", "Print all help and exit");
++
++    CLI::App *security = app->add_subcommand("security", "Security properties");
++    security->configurable();
++    std::string ssl_cert;
++    security->add_option("--ssl-cert", ssl_cert, "SSL cert location");
++
++    CLI::App *database = app->add_subcommand("database", "Database properties");
++    database->configurable();
++    std::string db_host;
++    int db_port = 0;
++    database->add_option("--host", db_host, "Database host");
++    database->add_option("--port", db_port, "Database port");
++
++    CLI::App *action = app->add_subcommand("action", "Action command");
++    std::string action_opt;
++    action->add_option("--opt", action_opt, "Action option");
++
++    CLI::App *logging = app->add_subcommand("logging", "Logging properties");
++    logging->configurable();
++    std::string log_level;
++    logging->add_option("--level", log_level, "Log level");
++
++    CLI::App *net = app->add_subcommand("net", "Network properties");
++    net->configurable();
++    std::string net_ip;
++    net->add_option("--ip", net_ip, "IP address");
++
++    CLI::App *storage = app->add_subcommand("storage", "Storage properties");
++    storage->configurable();
++    std::string storage_path;
++    storage->add_option("--path", storage_path, "Storage path");
++
++    CLI::App *features = app->add_subcommand("features", "Feature flags");
++    features->configurable();
++    bool enable_x = false;
++    features->add_flag("--enable-x", enable_x, "Enable feature X");
++
++    CLI::App *limits = app->add_subcommand("limits", "Limit settings");
++    limits->configurable();
++    int max_size = 0;
++    limits->add_option("--max-size", max_size, "Maximum size");
++
++    CLI::App *configurable_sub = app->add_subcommand("configurable_sub", "Configurable sub");
++    configurable_sub->configurable();
++    std::string configurable_opt;
++    configurable_sub->add_option("--opt1", configurable_opt, "Option 1");
++
++    CLI::App *nonconfig = app->add_subcommand("nonconfig", "Non-configurable sub");
++    std::string nonconfig_opt;
++    nonconfig->add_option("--opt1", nonconfig_opt, "Option 1");
++
++    CLI::App *sec1 = app->add_subcommand("sec1", "Section 1");
++    sec1->configurable();
++    int sec1_a = 0;
++    sec1->add_option("--a", sec1_a, "A value");
++
++    CLI::App *sec2 = app->add_subcommand("sec2", "Section 2");
++    sec2->configurable();
++    int sec2_c = 0;
++    sec2->add_option("--c", sec2_c, "C value");
++
++    CLI::App *sec3 = app->add_subcommand("sec3", "Section 3");
++    sec3->configurable();
++    int sec3_e = 0;
++    sec3->add_option("--e", sec3_e, "E value");
++
++    CLI::App *level1 = app->add_subcommand("level1", "Level 1");
++    level1->configurable();
++    std::string level1_opt;
++    level1->add_option("--opt1", level1_opt, "Level 1 option");
++
++    return app;
++}
++
++static std::string get_str(const std::string &s, size_t &pos) {
++    while(pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r')) ++pos;
++    if(pos >= s.size() || s[pos] != '"') return "";
++    ++pos;
++    std::string r;
++    bool esc = false;
++    while(pos < s.size()) {
++        char c = s[pos];
++        if(esc) {
++            if(c == '"') r += '"'; else if(c == '\\') r += '\\';
++            else if(c == 'n') r += '\n'; else if(c == 't') r += '\t';
++            else r += c;
++            esc = false; ++pos;
++        } else if(c == '\\') { esc = true; ++pos; }
++        else if(c == '"') { ++pos; break; }
++        else { r += c; ++pos; }
++    }
++    return r;
++}
++
++static void skip_ws(const std::string &s, size_t &pos) {
++    while(pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r')) ++pos;
++}
++
++int main(int argc, char *argv[]) {
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++    if(argc > 1) corpus_path = argv[1];
++    if(argc > 2) results_path = argv[2];
++
++    std::ifstream corpus_file(corpus_path.c_str());
++    if(!corpus_file.is_open()) {
++        std::cerr << "ERROR: Could not open corpus file: " << corpus_path << std::endl;
++        return 1;
++    }
++
++    system("mkdir -p brata_results");
++
++    std::ofstream results_file(results_path.c_str());
++    if(!results_file.is_open()) {
++        std::cerr << "ERROR: Could not open results file: " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_num = 0;
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++
++    while(std::getline(corpus_file, line)) {
++        if(line.empty()) continue;
++
++        std::string case_id = "unknown_" + std::to_string(case_num);
++        std::string config_content;
++        std::vector<std::string> cmd_args;
++
++        size_t p = 0;
++        skip_ws(line, p);
++        if(p < line.size() && line[p] == '{') {
++            ++p;
++            while(p < line.size() && line[p] != '}') {
++                skip_ws(line, p);
++                if(p >= line.size() || line[p] == '}') break;
++                std::string key = get_str(line, p);
++                skip_ws(line, p);
++                if(p < line.size() && line[p] == ':') {
++                    ++p;
++                    skip_ws(line, p);
++                    if(p < line.size() && line[p] == '"') {
++                        std::string val = get_str(line, p);
++                        if(key == "case_id") case_id = val;
++                        else if(key == "config_content") config_content = val;
++                    } else if(p < line.size() && line[p] == '[') {
++                        ++p;
++                        skip_ws(line, p);
++                        while(p < line.size() && line[p] != ']') {
++                            skip_ws(line, p);
++                            if(p >= line.size() || line[p] == ']') break;
++                            if(line[p] == '"') {
++                                cmd_args.push_back(get_str(line, p));
++                            } else {
++                                ++p;
++                            }
++                            skip_ws(line, p);
++                            if(p < line.size() && line[p] == ',') ++p;
++                        }
++                        if(p < line.size() && line[p] == ']') ++p;
++                    }
++                }
++                skip_ws(line, p);
++                if(p < line.size() && line[p] == ',') ++p;
++            }
++        }
++
++        try {
++            std::string config_filename = "brata_test_config_" + std::to_string(case_num) + ".toml";
++            if(!config_content.empty()) {
++                std::ofstream cfg(config_filename.c_str());
++                cfg << config_content;
++                cfg.close();
++            }
++
++            std::string cmdline;
++            bool first = true;
++            if(!config_content.empty()) {
++                cmdline += "--config=" + config_filename;
++                first = false;
++            }
++            for(const auto &arg : cmd_args) {
++                if(!first) cmdline += " ";
++                cmdline += arg;
++                first = false;
++            }
++
++            CLI::App *app = setup_app();
++
++            bool help_thrown = false;
++            std::string exception_type;
++            std::string exception_msg;
++
++            try {
++                if(!cmdline.empty()) {
++                    app->parse(cmdline, false);
++                } else {
++                    std::vector<std::string> empty_args;
++                    app->parse(empty_args);
++                }
++            } catch(const CLI::CallForHelp &e) {
++                help_thrown = true;
++                exception_type = "CLI::CallForHelp";
++                exception_msg = e.what();
++            } catch(const CLI::CallForAllHelp &e) {
++                help_thrown = true;
++                exception_type = "CLI::CallForAllHelp";
++                exception_msg = e.what();
++            } catch(const CLI::Success &e) {
++                exception_type = "CLI::Success";
++                exception_msg = e.what();
++            } catch(const CLI::ParseError &e) {
++                exception_type = "CLI::ParseError";
++                exception_msg = e.what();
++            } catch(const std::exception &e) {
++                exception_type = "std::exception";
++                exception_msg = e.what();
++            }
++
++            if(!config_content.empty()) {
++                std::remove(config_filename.c_str());
++            }
++
++            bool has_help_flag = false;
++            bool has_help_all_flag = false;
++            for(const auto &arg : cmd_args) {
++                if(arg == "--help") has_help_flag = true;
++                if(arg == "--help-all") has_help_all_flag = true;
++            }
++
++            bool expected_help = has_help_flag || has_help_all_flag;
++
++            if(expected_help && help_thrown) {
++                write_result(results_file, case_id, true, 0, "pass", exception_type, exception_msg);
++                ++pass_count;
++            } else if(!expected_help && !help_thrown) {
++                write_result(results_file, case_id, true, 0, "pass", exception_type, exception_msg);
++                ++pass_count;
++            } else if(expected_help && !help_thrown) {
++                write_result(results_file, case_id, false, 1, "fail", exception_type, exception_msg,
++                            "Expected CallForHelp/CallForAllHelp but none was thrown");
++                ++fail_count;
++            } else {
++                write_result(results_file, case_id, false, 1, "fail", exception_type, exception_msg,
++                            "Unexpected help exception thrown");
++                ++fail_count;
++            }
++
++            delete app;
++
++        } catch(const std::exception &e) {
++            write_result(results_file, case_id, false, 1, "error", "std::exception", e.what());
++            ++error_count;
++        }
++
++        ++case_num;
++    }
++
++    results_file.close();
++
++    {
++        std::ifstream check_results(results_path.c_str());
++        if(check_results.is_open()) {
++            std::string result_line;
++            while(std::getline(check_results, result_line)) {
++                std::cout << result_line << std::endl;
++            }
++        }
++    }
++
++    std::cerr << "Results: " << pass_count << " pass, " << fail_count << " fail, "
++              << error_count << " error, " << case_num << " total" << std::endl;
++
++    return (fail_count > 0 || error_count > 0) ? 1 : 0;
++}

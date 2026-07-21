@@ -1,0 +1,447 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -48,3 +48,22 @@
+         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+     )
+ endif()
++
++# BRATA harness for MonitoredItem ID uniqueness
++add_executable(
++    brata_harness
++    brata_harness.cpp
++)
++target_link_libraries(
++    brata_harness
++    PRIVATE
++        open62541pp::open62541pp
++        open62541pp_project_options
++)
++target_include_directories(brata_harness PRIVATE ../src)
++set_target_properties(
++    brata_harness
++    PROPERTIES
++        CXX_CLANG_TIDY ""
++)
++
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness: MonitoredItem ID uniqueness test."""
++
++import json
++import os
++
++CORPUS_PATH = os.path.join(os.path.dirname(__file__), "..", "brata_corpus", "corpus.jsonl")
++
++def make_case(case_id, num_monitors, same_node, use_event):
++    """Create a corpus case entry.
++
++    Args:
++        case_id: Unique case identifier.
++        num_monitors: Number of monitors to create (2 or more).
++        same_node: If True, all monitors watch the same node/attribute.
++        use_event: If True, use subscribeEvent (requires event-capable node).
++    """
++    return {
++        "case_id": case_id,
++        "num_monitors": num_monitors,
++        "same_node": same_node,
++        "use_event": use_event,
++    }
++
++def main():
++    cases = []
++
++    # --- Boundary families ---
++
++    # 1. Two monitors on the same node/attribute (the exact bug scenario)
++    cases.append(make_case("two_monitors_same_node", 2, True, False))
++
++    # 2. Three monitors on the same node (stress the non-static path)
++    cases.append(make_case("three_monitors_same_node", 3, True, False))
++
++    # 3. Four monitors on the same node
++    cases.append(make_case("four_monitors_same_node", 4, True, False))
++
++    # 4. Five monitors on the same node (stress test)
++    cases.append(make_case("five_monitors_same_node", 5, True, False))
++
++    # 5. Two event monitors on the same node
++    cases.append(make_case("two_event_monitors_same_node", 2, True, True))
++
++    # 6. Three event monitors on the same node
++    cases.append(make_case("three_event_monitors_same_node", 3, True, True))
++
++    # 7. Single monitor (baseline - should work, IDs non-zero)
++    cases.append(make_case("single_monitor_baseline", 1, True, False))
++
++    # 8. Single event monitor (baseline)
++    cases.append(make_case("single_event_monitor_baseline", 1, True, True))
++
++    os.makedirs(os.path.dirname(CORPUS_PATH), exist_ok=True)
++    with open(CORPUS_PATH, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} cases to {CORPUS_PATH}")
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,354 @@
++/**
++ * BRATA harness: MonitoredItem ID uniqueness test.
++ *
++ * Reads corpus.jsonl, creates subscriptions with multiple monitored items,
++ * and verifies that each monitored item gets a unique monitoredItemId.
++ *
++ * This targets the bug where `static const MonitoredItem` in the callback
++ * lambda caused all monitored items to share the same ID.
++ *
++ * Uses CLIENT-side subscriptions (the code path modified by the golden patch).
++ * Follows the exact same pattern as the existing test in Subscription_MonitoredItem.cpp.
++ */
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "open62541pp/Client.h"
++#include "open62541pp/MonitoredItem.h"
++#include "open62541pp/Server.h"
++#include "open62541pp/Subscription.h"
++#include "open62541pp/types/NodeId.h"
++#include "open62541pp/types/Variant.h"
++
++using namespace opcua;
++using namespace std::chrono_literals;
++
++// ---------------------------------------------------------------------------
++// ServerRunner (inlined from helper/Runner.h)
++// ---------------------------------------------------------------------------
++
++class ServerRunner {
++public:
++    ServerRunner(Server& server) {
++        server.setLogger({});
++        server.runIterate();
++        thread_ = std::thread([&] {
++            while (!stopFlag_) {
++                server.runIterate();
++            };
++        });
++    }
++
++    ~ServerRunner() {
++        stopFlag_ = true;
++        if (thread_.joinable()) {
++            thread_.join();
++        }
++    }
++
++private:
++    std::atomic<bool> stopFlag_{false};
++    std::thread thread_;
++};
++
++// ---------------------------------------------------------------------------
++// JSON helpers
++// ---------------------------------------------------------------------------
++
++static std::string jsonEscape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++static std::string jsonString(const std::string& s) {
++    return "\"" + jsonEscape(s) + "\"";
++}
++
++// ---------------------------------------------------------------------------
++// Corpus entry
++// ---------------------------------------------------------------------------
++
++struct CorpusEntry {
++    std::string case_id;
++    int num_monitors = 2;
++    bool same_node = true;
++    bool use_event = false;
++};
++
++static CorpusEntry parseCorpusLine(const std::string& line) {
++    CorpusEntry entry;
++    auto findStr = [&](const std::string& key) -> std::string {
++        auto pos = line.find(jsonString(key));
++        if (pos == std::string::npos) return {};
++        pos = line.find(':', pos + key.size() + 4);
++        if (pos == std::string::npos) return {};
++        pos = line.find('"', pos);
++        if (pos == std::string::npos) return {};
++        auto end = line.find('"', pos + 1);
++        if (end == std::string::npos) return {};
++        return line.substr(pos + 1, end - pos - 1);
++    };
++    auto findInt = [&](const std::string& key, int defaultVal) -> int {
++        auto pos = line.find(jsonString(key));
++        if (pos == std::string::npos) return defaultVal;
++        pos = line.find(':', pos + key.size() + 4);
++        if (pos == std::string::npos) return defaultVal;
++        pos = line.find_first_of("0123456789", pos);
++        if (pos == std::string::npos) return defaultVal;
++        char* end = nullptr;
++        return static_cast<int>(strtol(line.c_str() + pos, &end, 10));
++    };
++    auto findBool = [&](const std::string& key, bool defaultVal) -> bool {
++        auto pos = line.find(jsonString(key));
++        if (pos == std::string::npos) return defaultVal;
++        pos = line.find(':', pos + key.size() + 4);
++        if (pos == std::string::npos) return defaultVal;
++        return line.find("true", pos) != std::string::npos;
++    };
++
++    entry.case_id = findStr("case_id");
++    entry.num_monitors = findInt("num_monitors", 2);
++    entry.same_node = findBool("same_node", true);
++    entry.use_event = findBool("use_event", false);
++    return entry;
++}
++
++// ---------------------------------------------------------------------------
++// Result writing
++// ---------------------------------------------------------------------------
++
++static void writeResult(
++    std::ofstream& out,
++    const std::string& case_id,
++    bool ok,
++    int exit_code,
++    const std::string& status,
++    const std::string& detail = ""
++) {
++    out << "{"
++        << jsonString("case_id") << ":" << jsonString(case_id) << ","
++        << jsonString("ok") << ":" << (ok ? "true" : "false") << ","
++        << jsonString("exit_code") << ":" << exit_code << ","
++        << jsonString("status") << ":" << jsonString(status);
++    if (!detail.empty()) {
++        out << "," << jsonString("detail") << ":" << jsonString(detail);
++    }
++    out << "}\n";
++    out.flush();
++}
++
++// ---------------------------------------------------------------------------
++// Main
++// ---------------------------------------------------------------------------
++
++int main() {
++    const std::string baseDir = "/home/open62541pp";
++    std::string corpusPath = baseDir + "/brata_corpus/corpus.jsonl";
++    std::string resultsPath = baseDir + "/brata_results/case_results.jsonl";
++
++    system(("mkdir -p " + baseDir + "/brata_results").c_str());
++
++    std::ifstream corpusFile(corpusPath);
++    if (!corpusFile.is_open()) {
++        std::ofstream out(resultsPath);
++        writeResult(out, "error", false, 1, "error", "cannot open corpus file: " + corpusPath);
++        return 1;
++    }
++
++    std::ofstream out(resultsPath);
++    if (!out.is_open()) {
++        std::cerr << "Cannot open results file: " << resultsPath << std::endl;
++        return 1;
++    }
++
++    int exitCode = 0;
++
++    // Scope for server, runner, and client to ensure proper destruction order
++    {
++        Server server;
++        ServerRunner serverRunner(server);
++
++        Client client;
++        client.connect("opc.tcp://localhost:4840");
++
++        std::string line;
++        int totalCases = 0;
++        int failedCases = 0;
++
++        while (std::getline(corpusFile, line)) {
++            if (line.empty()) continue;
++            totalCases++;
++
++            CorpusEntry entry = parseCorpusLine(line);
++
++            // Create a fresh subscription for each case
++            SubscriptionParameters subParams{};
++            subParams.publishingInterval = 100.0;
++            auto sub = client.createSubscription(subParams);
++            sub.setPublishingMode(false);
++
++            NodeId nodeDataChange(VariableId::Server_ServerStatus_CurrentTime);
++            NodeId nodeEvent(ObjectId::Server);
++
++            std::vector<uint32_t> callbackMonIds;
++            std::mutex mtx;
++            std::vector<MonitoredItem<Client>> returnedItems;
++
++            for (int i = 0; i < entry.num_monitors; ++i) {
++                if (entry.use_event) {
++                    MonitoringParameters mp{};
++                    auto mon = sub.subscribeEvent(
++                        nodeEvent,
++                        MonitoringMode::Sampling,
++                        mp,
++                        [&](const MonitoredItem<Client>& item, const std::vector<Variant>&) {
++                            std::lock_guard<std::mutex> lock(mtx);
++                            callbackMonIds.push_back(item.getMonitoredItemId());
++                        }
++                    );
++                    returnedItems.push_back(std::move(mon));
++                } else {
++                    MonitoringParameters mp{};
++                    auto mon = sub.subscribeDataChange(
++                        nodeDataChange,
++                        AttributeId::Value,
++                        MonitoringMode::Sampling,
++                        mp,
++                        [&](const MonitoredItem<Client>& item, const DataValue&) {
++                            std::lock_guard<std::mutex> lock(mtx);
++                            callbackMonIds.push_back(item.getMonitoredItemId());
++                        }
++                    );
++                    returnedItems.push_back(std::move(mon));
++                }
++            }
++
++            // Process subscription and monitor creation
++            client.runIterate();
++
++            // Enable publishing
++            sub.setPublishingMode(true);
++            client.runIterate();
++
++            // Switch to Reporting mode to trigger callbacks
++            for (auto& item : returnedItems) {
++                item.setMonitoringMode(MonitoringMode::Reporting);
++            }
++            client.runIterate();
++
++            // Collect returned monitored item IDs
++            std::vector<uint32_t> returnedMonIds;
++            for (const auto& item : returnedItems) {
++                returnedMonIds.push_back(item.getMonitoredItemId());
++            }
++
++            // --- Oracle checks ---
++            bool caseOk = true;
++            std::string failDetail;
++
++            // 1. All returned monitored item IDs must be non-zero
++            for (size_t idx = 0; idx < returnedMonIds.size(); ++idx) {
++                if (returnedMonIds[idx] == 0) {
++                    caseOk = false;
++                    failDetail = "returned monitoredItemId is 0 for index " + std::to_string(idx);
++                    break;
++                }
++            }
++
++            // 2. All returned monitored item IDs must be unique (core property)
++            if (caseOk && returnedMonIds.size() >= 2) {
++                auto sorted = returnedMonIds;
++                std::sort(sorted.begin(), sorted.end());
++                auto last = std::unique(sorted.begin(), sorted.end());
++                if (last != sorted.end()) {
++                    caseOk = false;
++                    failDetail = "duplicate returned monitoredItemId detected";
++                }
++            }
++
++            // 3. If callbacks fired, check callback IDs are unique
++            if (caseOk && callbackMonIds.size() >= 2) {
++                auto sorted = callbackMonIds;
++                std::sort(sorted.begin(), sorted.end());
++                auto last = std::unique(sorted.begin(), sorted.end());
++                if (last != sorted.end()) {
++                    caseOk = false;
++                    failDetail = "duplicate callback monitoredItemId detected";
++                }
++            }
++
++            // 4. Returned IDs should match callback IDs (if callbacks fired)
++            if (caseOk && !callbackMonIds.empty()) {
++                for (auto rid : returnedMonIds) {
++                    if (std::find(callbackMonIds.begin(), callbackMonIds.end(), rid) == callbackMonIds.end()) {
++                        caseOk = false;
++                        failDetail = "returned monitoredItemId " + std::to_string(rid) + " not found in callback IDs";
++                        break;
++                    }
++                }
++            }
++
++            if (caseOk) {
++                writeResult(out, entry.case_id, true, 0, "pass");
++            } else {
++                writeResult(out, entry.case_id, false, 1, "fail", failDetail);
++                failedCases++;
++            }
++
++            // Clean up server-side resources before next iteration
++            for (auto& item : returnedItems) {
++                try { item.deleteMonitoredItem(); } catch (...) {}
++            }
++            returnedItems.clear();
++            try { sub.deleteSubscription(); } catch (...) {}
++        }
++
++        if (totalCases == 0) {
++            writeResult(out, "error", false, 1, "error", "corpus is empty");
++            out.flush();
++            exitCode = 1;
++        } else {
++            std::cout << "BRATA harness: " << totalCases << " cases, "
++                      << failedCases << " failures" << std::endl;
++            out.flush();
++            if (failedCases > 0) {
++                exitCode = 1;
++            }
++        }
++
++        // Disconnect client before destroying server
++        client.disconnect();
++    }
++    // Server and ServerRunner destroyed here, in correct order
++
++    return exitCode;
++}

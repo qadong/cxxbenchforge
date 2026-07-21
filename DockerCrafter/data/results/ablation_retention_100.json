@@ -1,0 +1,18 @@
+[
+  {
+    "configuration": "DockerCrafter (Full)",
+    "validated_instance_retention_percent": 100.0
+  },
+  {
+    "configuration": "w/o Compile Options Graph",
+    "validated_instance_retention_percent": 91.0
+  },
+  {
+    "configuration": "w/o Debugger",
+    "validated_instance_retention_percent": 60.0
+  },
+  {
+    "configuration": "w/o Compile Options Graph & Debugger",
+    "validated_instance_retention_percent": 48.0
+  }
+]

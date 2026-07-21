@@ -1,0 +1,1411 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,241 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for brata serialization round-trip harness.
++
++Each line is a JSON object describing a test case:
++  case_id: unique identifier
++  kind: "roundtrip" | "error_handling" | "size_check" | "corrupted_roundtrip"
++  expression: description of expression to create (for roundtrip/size cases)
++  invalid_data: description of invalid input (for error_handling cases)
++  note: human-readable description
++"""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++cases = []
++
++# ============================================================
++# ROUNDTRIP CASES: create expression, serialize, deserialize,
++# check basic_eq(deserialized, original) == 1
++# ============================================================
++
++# Minimal integers (boundary: 0, 1, -1)
++cases.append({
++    "case_id": "rt_integer_zero",
++    "kind": "roundtrip",
++    "expression": "integer_zero",
++    "note": "Integer 0 - minimal value boundary"
++})
++cases.append({
++    "case_id": "rt_integer_one",
++    "kind": "roundtrip",
++    "expression": "integer_one",
++    "note": "Integer 1 - unit boundary"
++})
++cases.append({
++    "case_id": "rt_integer_minus_one",
++    "kind": "roundtrip",
++    "expression": "integer_minus_one",
++    "note": "Integer -1 - negative boundary"
++})
++cases.append({
++    "case_id": "rt_integer_large",
++    "kind": "roundtrip",
++    "expression": "integer_large",
++    "note": "Large integer 12345678901234567890"
++})
++
++# Special constants
++for const_name in ["pi", "E", "EulerGamma", "Catalan", "GoldenRatio"]:
++    cases.append({
++        "case_id": f"rt_const_{const_name}",
++        "kind": "roundtrip",
++        "expression": f"const_{const_name}",
++        "note": f"Special constant {const_name}"
++    })
++
++# Infinity and NaN
++cases.append({
++    "case_id": "rt_infinity",
++    "kind": "roundtrip",
++    "expression": "infinity",
++    "note": "Positive infinity"
++})
++cases.append({
++    "case_id": "rt_neginfinity",
++    "kind": "roundtrip",
++    "expression": "neginfinity",
++    "note": "Negative infinity"
++})
++cases.append({
++    "case_id": "rt_nan",
++    "kind": "roundtrip",
++    "expression": "nan",
++    "note": "NaN"
++})
++
++# Imaginary unit
++cases.append({
++    "case_id": "rt_I",
++    "kind": "roundtrip",
++    "expression": "I",
++    "note": "Imaginary unit I"
++})
++
++# Rational numbers
++cases.append({
++    "case_id": "rt_rational_half",
++    "kind": "roundtrip",
++    "expression": "rational_half",
++    "note": "Rational 1/2"
++})
++cases.append({
++    "case_id": "rt_rational_neg_three_seven",
++    "kind": "roundtrip",
++    "expression": "rational_neg_three_seven",
++    "note": "Rational -3/7"
++})
++
++# Symbols
++cases.append({
++    "case_id": "rt_symbol_x",
++    "kind": "roundtrip",
++    "expression": "symbol_x",
++    "note": "Single character symbol x"
++})
++cases.append({
++    "case_id": "rt_symbol_abc",
++    "kind": "roundtrip",
++    "expression": "symbol_abc",
++    "note": "Multi-character symbol abc"
++})
++
++# Function expressions
++cases.append({
++    "case_id": "rt_exp_sqrt_123",
++    "kind": "roundtrip",
++    "expression": "exp_sqrt_123",
++    "note": "exp(sqrt(123)) - the original test case"
++})
++cases.append({
++    "case_id": "rt_sin_x",
++    "kind": "roundtrip",
++    "expression": "sin_x",
++    "note": "sin(x) - basic trig function"
++})
++cases.append({
++    "case_id": "rt_add_mul",
++    "kind": "roundtrip",
++    "expression": "add_mul",
++    "note": "y*(456 + x)/z - compound arithmetic"
++})
++cases.append({
++    "case_id": "rt_complex_1_plus_I",
++    "kind": "roundtrip",
++    "expression": "complex_1_plus_I",
++    "note": "Complex 1 + I"
++})
++
++# ============================================================
++# SIZE CHECK CASES: verify that size returned by basic_dumps
++# is correct by checking roundtrip works with that size
++# ============================================================
++cases.append({
++    "case_id": "sz_integer_zero",
++    "kind": "size_check",
++    "expression": "integer_zero",
++    "note": "Size check for integer 0"
++})
++cases.append({
++    "case_id": "sz_integer_one",
++    "kind": "size_check",
++    "expression": "integer_one",
++    "note": "Size check for integer 1"
++})
++cases.append({
++    "case_id": "sz_const_pi",
++    "kind": "size_check",
++    "expression": "const_pi",
++    "note": "Size check for pi constant"
++})
++cases.append({
++    "case_id": "sz_exp_sqrt_123",
++    "kind": "size_check",
++    "expression": "exp_sqrt_123",
++    "note": "Size check for exp(sqrt(123))"
++})
++
++# ============================================================
++# CORRUPTED ROUNDTRIP CASES: serialize a valid expression,
++# corrupt the data, then try to load it.
++# This should trigger a cereal exception.
++# ============================================================
++cases.append({
++    "case_id": "corrupt_integer_one",
++    "kind": "corrupted_roundtrip",
++    "expression": "integer_one",
++    "note": "Serialize integer 1, corrupt one byte, try to load - should throw"
++})
++cases.append({
++    "case_id": "corrupt_const_pi",
++    "kind": "corrupted_roundtrip",
++    "expression": "const_pi",
++    "note": "Serialize pi, corrupt one byte, try to load - should throw"
++})
++cases.append({
++    "case_id": "corrupt_exp_sqrt_123",
++    "kind": "corrupted_roundtrip",
++    "expression": "exp_sqrt_123",
++    "note": "Serialize exp(sqrt(123)), corrupt one byte, try to load - should throw"
++})
++
++# ============================================================
++# ERROR HANDLING CASES: feed invalid data to basic_loads
++# and verify it returns non-zero error code
++# ============================================================
++cases.append({
++    "case_id": "err_empty_string",
++    "kind": "error_handling",
++    "invalid_data": "empty",
++    "note": "basic_loads with empty string data - should throw cereal exception"
++})
++cases.append({
++    "case_id": "err_null_pointer",
++    "kind": "error_handling",
++    "invalid_data": "null",
++    "note": "basic_loads with null pointer and size 0"
++})
++cases.append({
++    "case_id": "err_random_bytes",
++    "kind": "error_handling",
++    "invalid_data": "random",
++    "note": "basic_loads with random binary data - should throw cereal exception"
++})
++cases.append({
++    "case_id": "err_truncated",
++    "kind": "error_handling",
++    "invalid_data": "truncated",
++    "note": "basic_loads with truncated data - should throw cereal exception"
++})
++cases.append({
++    "case_id": "err_not_cereal",
++    "kind": "error_handling",
++    "invalid_data": "not_cereal",
++    "note": "basic_loads with non-cereal text data - should throw cereal exception"
++})
++cases.append({
++    "case_id": "err_size_too_large",
++    "kind": "error_handling",
++    "invalid_data": "size_too_large",
++    "note": "basic_loads with size larger than actual data - should throw or error"
++})
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++with open(CORPUS_FILE, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} test cases in {CORPUS_FILE}")
+--- a/tests/brata_harness.c
++++ b/tests/brata_harness.c
+@@ -0,0 +1,689 @@
++/* brata_harness.c - Semantic differential evaluation harness for
++ * basic_dumps / basic_loads round-trip serialization.
++ *
++ * Reads corpus.jsonl, runs each test case, writes case_results.jsonl.
++ *
++ * This harness is patch-agnostic: basic_dumps and basic_loads are added by
++ * both golden_patch and candidate_patch (mutants), so they exist in both tracks.
++ *
++ * Compiled as C (not C++) because the 'basic' type is only complete in C.
++ *
++ * Crash-prone tests (error_handling, corrupted_roundtrip) are run in a forked
++ * child process so that a crash (e.g. from an uncaught exception in the mutant)
++ * does not prevent the parent from recording results for all cases.
++ */
++
++#include <symengine/cwrapper.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/wait.h>
++#include <signal.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/wait.h>
++#include <signal.h>
++
++/* ------------------------------------------------------------------ */
++/* JSON helpers                                                        */
++/* ------------------------------------------------------------------ */
++
++static size_t json_escape(char *buf, size_t bufsize, const char *s)
++{
++    size_t pos = 0;
++    for (; *s && pos < bufsize - 1; s++) {
++        unsigned char c = (unsigned char)*s;
++        switch (c) {
++        case '"':  if (pos + 2 < bufsize) { buf[pos++] = '\\'; buf[pos++] = '"'; } break;
++        case '\\': if (pos + 2 < bufsize) { buf[pos++] = '\\'; buf[pos++] = '\\'; } break;
++        case '\n': if (pos + 2 < bufsize) { buf[pos++] = '\\'; buf[pos++] = 'n'; } break;
++        case '\r': if (pos + 2 < bufsize) { buf[pos++] = '\\'; buf[pos++] = 'r'; } break;
++        case '\t': if (pos + 2 < bufsize) { buf[pos++] = '\\'; buf[pos++] = 't'; } break;
++        default:
++            if (c < 0x20) {
++                if (pos + 6 < bufsize)
++                    pos += sprintf(buf + pos, "\\u%04x", c);
++            } else {
++                buf[pos++] = c;
++            }
++            break;
++        }
++    }
++    buf[pos] = '\0';
++    return pos;
++}
++
++static size_t json_str(char *buf, size_t bufsize, const char *s)
++{
++    if (bufsize < 3) return 0;
++    buf[0] = '"';
++    size_t pos = 1;
++    char tmp[4096];
++    json_escape(tmp, sizeof(tmp), s);
++    size_t esclen = strlen(tmp);
++    if (pos + esclen + 2 > bufsize)
++        esclen = bufsize - pos - 3;
++    memcpy(buf + pos, tmp, esclen);
++    pos += esclen;
++    buf[pos++] = '"';
++    buf[pos] = '\0';
++    return pos;
++}
++
++/* ------------------------------------------------------------------ */
++/* JSONL reader                                                        */
++/* ------------------------------------------------------------------ */
++
++#define MAX_LINE 65536
++#define MAX_CASES 256
++
++struct Case {
++    char case_id[256];
++    char kind[64];
++    char expression[256];
++    char invalid_data[64];
++};
++
++static int read_corpus(const char *path, struct Case *cases, int max_cases)
++{
++    FILE *f = fopen(path, "r");
++    if (!f) return 0;
++    char line[MAX_LINE];
++    int n = 0;
++    while (fgets(line, sizeof(line), f) && n < max_cases) {
++        size_t len = strlen(line);
++        while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r'))
++            line[--len] = '\0';
++        if (len == 0) continue;
++        struct Case *c = &cases[n];
++        memset(c, 0, sizeof(struct Case));
++        char *p;
++
++        p = strstr(line, "\"case_id\"");
++        if (p) {
++            p = strchr(p, ':'); if (p) { p = strchr(p, '"'); if (p) { p++;
++                char *end = strchr(p, '"'); if (end) {
++                    size_t clen = (size_t)(end - p);
++                    if (clen >= sizeof(c->case_id)) clen = sizeof(c->case_id) - 1;
++                    memcpy(c->case_id, p, clen); c->case_id[clen] = '\0';
++                }
++            }}
++        }
++        p = strstr(line, "\"kind\"");
++        if (p) {
++            p = strchr(p, ':'); if (p) { p = strchr(p, '"'); if (p) { p++;
++                char *end = strchr(p, '"'); if (end) {
++                    size_t clen = (size_t)(end - p);
++                    if (clen >= sizeof(c->kind)) clen = sizeof(c->kind) - 1;
++                    memcpy(c->kind, p, clen); c->kind[clen] = '\0';
++                }
++            }}
++        }
++        p = strstr(line, "\"expression\"");
++        if (p) {
++            p = strchr(p, ':'); if (p) { p = strchr(p, '"'); if (p) { p++;
++                char *end = strchr(p, '"'); if (end) {
++                    size_t clen = (size_t)(end - p);
++                    if (clen >= sizeof(c->expression)) clen = sizeof(c->expression) - 1;
++                    memcpy(c->expression, p, clen); c->expression[clen] = '\0';
++                }
++            }}
++        }
++        p = strstr(line, "\"invalid_data\"");
++        if (p) {
++            p = strchr(p, ':'); if (p) { p = strchr(p, '"'); if (p) { p++;
++                char *end = strchr(p, '"'); if (end) {
++                    size_t clen = (size_t)(end - p);
++                    if (clen >= sizeof(c->invalid_data)) clen = sizeof(c->invalid_data) - 1;
++                    memcpy(c->invalid_data, p, clen); c->invalid_data[clen] = '\0';
++                }
++            }}
++        }
++        if (strlen(c->case_id) > 0) n++;
++    }
++    fclose(f);
++    return n;
++}
++
++/* ------------------------------------------------------------------ */
++/* Expression builders                                                 */
++/* ------------------------------------------------------------------ */
++
++static int build_expression(basic s, const char *expr_name)
++{
++    if (strcmp(expr_name, "integer_zero") == 0) {
++        integer_set_si(s, 0); return 0;
++    }
++    if (strcmp(expr_name, "integer_one") == 0) {
++        integer_set_si(s, 1); return 0;
++    }
++    if (strcmp(expr_name, "integer_minus_one") == 0) {
++        integer_set_si(s, -1); return 0;
++    }
++    if (strcmp(expr_name, "integer_large") == 0) {
++        integer_set_str(s, "12345678901234567890"); return 0;
++    }
++    if (strcmp(expr_name, "const_pi") == 0) {
++        basic_const_pi(s); return 0;
++    }
++    if (strcmp(expr_name, "const_E") == 0) {
++        basic_const_E(s); return 0;
++    }
++    if (strcmp(expr_name, "const_EulerGamma") == 0) {
++        basic_const_EulerGamma(s); return 0;
++    }
++    if (strcmp(expr_name, "const_Catalan") == 0) {
++        basic_const_Catalan(s); return 0;
++    }
++    if (strcmp(expr_name, "const_GoldenRatio") == 0) {
++        basic_const_GoldenRatio(s); return 0;
++    }
++    if (strcmp(expr_name, "infinity") == 0) {
++        basic_const_infinity(s); return 0;
++    }
++    if (strcmp(expr_name, "neginfinity") == 0) {
++        basic_const_neginfinity(s); return 0;
++    }
++    if (strcmp(expr_name, "nan") == 0) {
++        basic_const_nan(s); return 0;
++    }
++    if (strcmp(expr_name, "I") == 0) {
++        basic_const_I(s); return 0;
++    }
++    if (strcmp(expr_name, "rational_half") == 0) {
++        rational_set_si(s, 1, 2); return 0;
++    }
++    if (strcmp(expr_name, "rational_neg_three_seven") == 0) {
++        rational_set_si(s, -3, 7); return 0;
++    }
++    if (strcmp(expr_name, "symbol_x") == 0) {
++        symbol_set(s, "x"); return 0;
++    }
++    if (strcmp(expr_name, "symbol_abc") == 0) {
++        symbol_set(s, "abc"); return 0;
++    }
++    if (strcmp(expr_name, "exp_sqrt_123") == 0) {
++        basic tmp; basic_new_stack(tmp);
++        integer_set_ui(tmp, 123); basic_sqrt(tmp, tmp); basic_exp(s, tmp);
++        basic_free_stack(tmp); return 0;
++    }
++    if (strcmp(expr_name, "sin_x") == 0) {
++        basic x; basic_new_stack(x);
++        symbol_set(x, "x"); basic_sin(s, x);
++        basic_free_stack(x); return 0;
++    }
++    if (strcmp(expr_name, "add_mul") == 0) {
++        basic x, y, z, tmp;
++        basic_new_stack(x); basic_new_stack(y); basic_new_stack(z); basic_new_stack(tmp);
++        symbol_set(x, "x"); symbol_set(y, "y"); symbol_set(z, "z");
++        integer_set_ui(tmp, 456); basic_add(tmp, tmp, x);
++        basic_mul(tmp, tmp, y); basic_div(s, tmp, z);
++        basic_free_stack(x); basic_free_stack(y); basic_free_stack(z); basic_free_stack(tmp);
++        return 0;
++    }
++    if (strcmp(expr_name, "complex_1_plus_I") == 0) {
++        basic re, im; basic_new_stack(re); basic_new_stack(im);
++        integer_set_si(re, 1); integer_set_si(im, 1);
++        complex_set(s, re, im);
++        basic_free_stack(re); basic_free_stack(im); return 0;
++    }
++    fprintf(stderr, "ERROR: unknown expression: %s\n", expr_name);
++    return 1;
++}
++
++/* ------------------------------------------------------------------ */
++/* Result writing                                                      */
++/* ------------------------------------------------------------------ */
++
++static void write_result(FILE *out, const char *case_id,
++                         int ok, int exit_code, const char *status,
++                         const char *extra_fields)
++{
++    char buf[65536];
++    size_t pos = 0;
++    pos += sprintf(buf + pos, "{");
++    pos += sprintf(buf + pos, "\"case_id\":");
++    pos += json_str(buf + pos, sizeof(buf) - pos, case_id);
++    pos += sprintf(buf + pos, ",\"ok\":%s", ok ? "true" : "false");
++    pos += sprintf(buf + pos, ",\"exit_code\":%d", exit_code);
++    pos += sprintf(buf + pos, ",\"status\":");
++    pos += json_str(buf + pos, sizeof(buf) - pos, status);
++    if (extra_fields && strlen(extra_fields) > 0)
++        pos += sprintf(buf + pos, ",%s", extra_fields);
++    pos += sprintf(buf + pos, "}\n");
++    fputs(buf, out);
++    fflush(out);
++}
++
++/* ------------------------------------------------------------------ */
++/* Fork-based crash isolation: run a function in a child process.     */
++/* Returns 0 if child exited normally, non-zero (signal number) if    */
++/* child was killed by a signal.                                      */
++/* ------------------------------------------------------------------ */
++
++typedef void (*crashable_func_t)(FILE *out, const struct Case *c,
++                                 int *passed, int *failed, int *errored);
++
++/* Pipe-based result communication from child to parent */
++struct ForkResult {
++    int passed;
++    int failed;
++    int errored;
++    int child_exit_status;  /* 0 = normal, >0 = signal number */
++};
++
++static struct ForkResult run_in_child(FILE *out, const struct Case *c,
++                                       crashable_func_t func)
++{
++    struct ForkResult res;
++    res.passed = 0;
++    res.failed = 0;
++    res.errored = 0;
++    res.child_exit_status = 0;
++
++    /* Create a pipe for the child to send back results */
++    int pipefd[2];
++    if (pipe(pipefd) == -1) {
++        /* Can't fork, run in-process as fallback */
++        func(out, c, &res.passed, &res.failed, &res.errored);
++        return res;
++    }
++
++    pid_t pid = fork();
++    if (pid == -1) {
++        /* Fork failed, run in-process */
++        close(pipefd[0]);
++        close(pipefd[1]);
++        func(out, c, &res.passed, &res.failed, &res.errored);
++        return res;
++    }
++
++    if (pid == 0) {
++        /* Child process */
++        close(pipefd[0]);  /* Close read end */
++
++        /* Redirect stdout/stderr to /dev/null to avoid noise from crashes */
++        int devnull = open("/dev/null", O_WRONLY);
++        if (devnull != -1) {
++            dup2(devnull, STDOUT_FILENO);
++            dup2(devnull, STDERR_FILENO);
++            close(devnull);
++        }
++
++        int p = 0, f = 0, e = 0;
++        func(out, c, &p, &f, &e);
++
++        /* Send results back through pipe */
++        struct ForkResult child_res;
++        child_res.passed = p;
++        child_res.failed = f;
++        child_res.errored = e;
++        child_res.child_exit_status = 0;
++        write(pipefd[1], &child_res, sizeof(child_res));
++        close(pipefd[1]);
++        _exit(0);
++    }
++
++    /* Parent process */
++    close(pipefd[1]);  /* Close write end */
++
++    int status;
++    waitpid(pid, &status, 0);
++
++    /* Try to read results from pipe */
++    struct ForkResult child_res;
++    ssize_t n = read(pipefd[0], &child_res, sizeof(child_res));
++    close(pipefd[0]);
++
++    if (n == sizeof(child_res)) {
++        res.passed = child_res.passed;
++        res.failed = child_res.failed;
++        res.errored = child_res.errored;
++    }
++
++    if (WIFEXITED(status)) {
++        res.child_exit_status = 0;
++    } else if (WIFSIGNALED(status)) {
++        res.child_exit_status = WTERMSIG(status);
++    }
++
++    return res;
++}
++
++/* ------------------------------------------------------------------ */
++/* Test runners                                                        */
++/* ------------------------------------------------------------------ */
++
++static void run_roundtrip(FILE *out, const struct Case *c,
++                          int *passed, int *failed, int *errored)
++{
++    basic original, deserialized;
++    basic_new_stack(original);
++    basic_new_stack(deserialized);
++
++    int build_ret = build_expression(original, c->expression);
++    if (build_ret != 0) {
++        char extra[1024];
++        snprintf(extra, sizeof(extra),
++                 "\"exception_msg\":\"unknown expression: %s\"", c->expression);
++        write_result(out, c->case_id, 0, build_ret, "error", extra);
++        basic_free_stack(original);
++        basic_free_stack(deserialized);
++        (*errored)++;
++        return;
++    }
++
++    unsigned long size = 0;
++    const char *serialized = basic_dumps(original, &size);
++    if (serialized == NULL) {
++        write_result(out, c->case_id, 0, 1, "error",
++                     "\"exception_msg\":\"basic_dumps returned null\"");
++        basic_free_stack(original);
++        basic_free_stack(deserialized);
++        (*errored)++;
++        return;
++    }
++
++    CWRAPPER_OUTPUT_TYPE load_ret = basic_loads(deserialized, serialized, size);
++    int eq = basic_eq(deserialized, original);
++    int ok = (load_ret == SYMENGINE_NO_EXCEPTION && eq == 1) ? 1 : 0;
++    const char *status = ok ? "pass" : "fail";
++
++    char extra[4096];
++    snprintf(extra, sizeof(extra),
++             "\"numeric_outputs\":{\"size\":%lu,\"roundtrip_eq\":%d,\"load_ret\":%d}",
++             size, eq, (int)load_ret);
++
++    if (ok) (*passed)++; else (*failed)++;
++    write_result(out, c->case_id, ok, (int)load_ret, status, extra);
++
++    basic_str_free((char*)serialized);
++    basic_free_stack(original);
++    basic_free_stack(deserialized);
++}
++
++static void run_size_check(FILE *out, const struct Case *c,
++                           int *passed, int *failed, int *errored)
++{
++    basic original, deserialized;
++    basic_new_stack(original);
++    basic_new_stack(deserialized);
++
++    int build_ret = build_expression(original, c->expression);
++    if (build_ret != 0) {
++        char extra[1024];
++        snprintf(extra, sizeof(extra),
++                 "\"exception_msg\":\"unknown expression: %s\"", c->expression);
++        write_result(out, c->case_id, 0, build_ret, "error", extra);
++        basic_free_stack(original);
++        basic_free_stack(deserialized);
++        (*errored)++;
++        return;
++    }
++
++    unsigned long size = 0;
++    const char *serialized = basic_dumps(original, &size);
++    if (serialized == NULL) {
++        write_result(out, c->case_id, 0, 1, "error",
++                     "\"exception_msg\":\"basic_dumps returned null\"");
++        basic_free_stack(original);
++        basic_free_stack(deserialized);
++        (*errored)++;
++        return;
++    }
++
++    CWRAPPER_OUTPUT_TYPE load_ret = basic_loads(deserialized, serialized, size);
++    int eq = basic_eq(deserialized, original);
++    int ok = (load_ret == SYMENGINE_NO_EXCEPTION && eq == 1) ? 1 : 0;
++    const char *status = ok ? "pass" : "fail";
++
++    char extra[1024];
++    snprintf(extra, sizeof(extra),
++             "\"numeric_outputs\":{\"size\":%lu,\"load_ret\":%d,\"roundtrip_eq\":%d}",
++             size, (int)load_ret, eq);
++
++    if (ok) (*passed)++; else (*failed)++;
++    write_result(out, c->case_id, ok, (int)load_ret, status, extra);
++
++    basic_str_free((char*)serialized);
++    basic_free_stack(original);
++    basic_free_stack(deserialized);
++}
++
++/* ------------------------------------------------------------------ */
++/* Crash-prone test: corrupted roundtrip                               */
++/* ------------------------------------------------------------------ */
++
++static void do_corrupted_roundtrip(FILE *out, const struct Case *c,
++                                   int *passed, int *failed, int *errored)
++{
++    basic original;
++    basic_new_stack(original);
++
++    int build_ret = build_expression(original, c->expression);
++    if (build_ret != 0) {
++        char extra[1024];
++        snprintf(extra, sizeof(extra),
++                 "\"exception_msg\":\"unknown expression: %s\"", c->expression);
++        write_result(out, c->case_id, 0, build_ret, "error", extra);
++        basic_free_stack(original);
++        (*errored)++;
++        return;
++    }
++
++    unsigned long size = 0;
++    const char *serialized = basic_dumps(original, &size);
++    if (serialized == NULL || size == 0) {
++        write_result(out, c->case_id, 0, 1, "error",
++                     "\"exception_msg\":\"basic_dumps returned null or empty\"");
++        basic_free_stack(original);
++        (*errored)++;
++        return;
++    }
++
++    /* Corrupt one byte in the middle */
++    char *corrupted = (char*)malloc(size);
++    memcpy(corrupted, serialized, size);
++    corrupted[size / 2] ^= 0xFF;
++
++    basic deserialized;
++    basic_new_stack(deserialized);
++    CWRAPPER_OUTPUT_TYPE load_ret = basic_loads(deserialized, corrupted, size);
++
++    int ok = (load_ret != SYMENGINE_NO_EXCEPTION) ? 1 : 0;
++    const char *status = ok ? "pass" : "fail";
++
++    char extra[4096];
++    snprintf(extra, sizeof(extra),
++             "\"numeric_outputs\":{\"size\":%lu,\"load_ret\":%d}",
++             size, (int)load_ret);
++
++    if (ok) (*passed)++; else (*failed)++;
++    write_result(out, c->case_id, ok, (int)load_ret, status, extra);
++
++    free(corrupted);
++    basic_str_free((char*)serialized);
++    basic_free_stack(original);
++    basic_free_stack(deserialized);
++}
++
++static void run_corrupted_roundtrip(FILE *out, const struct Case *c,
++                                    int *passed, int *failed, int *errored)
++{
++    struct ForkResult fr = run_in_child(out, c, do_corrupted_roundtrip);
++    *passed += fr.passed;
++    *failed += fr.failed;
++    *errored += fr.errored;
++
++    /* If child was killed by a signal, the test failed (crash = error detected) */
++    if (fr.child_exit_status != 0 && fr.passed == 0 && fr.failed == 0 && fr.errored == 0) {
++        /* Child crashed before writing any result - this means basic_loads
++         * threw an uncaught exception (mutant without CWRAPPER).
++         * Record this as a detected failure. */
++        char extra[1024];
++        snprintf(extra, sizeof(extra),
++                 "\"numeric_outputs\":{\"crash_signal\":%d},"
++                 "\"exception_msg\":\"child process crashed with signal %d\"",
++                 fr.child_exit_status, fr.child_exit_status);
++        write_result(out, c->case_id, 0, fr.child_exit_status, "fail", extra);
++        (*failed)++;
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Crash-prone test: error handling                                    */
++/* ------------------------------------------------------------------ */
++
++static void do_error_handling(FILE *out, const struct Case *c,
++                              int *passed, int *failed, int *errored)
++{
++    basic target;
++    basic_new_stack(target);
++    integer_set_si(target, 0);
++
++    CWRAPPER_OUTPUT_TYPE load_ret = SYMENGINE_NO_EXCEPTION;
++    char error_detail[2048] = "";
++
++    if (strcmp(c->invalid_data, "empty") == 0) {
++        load_ret = basic_loads(target, "", 0);
++        if (load_ret == SYMENGINE_NO_EXCEPTION)
++            snprintf(error_detail, sizeof(error_detail),
++                     "basic_loads accepted empty string");
++    }
++    else if (strcmp(c->invalid_data, "null") == 0) {
++        load_ret = basic_loads(target, NULL, 0);
++        if (load_ret == SYMENGINE_NO_EXCEPTION)
++            snprintf(error_detail, sizeof(error_detail),
++                     "basic_loads accepted null pointer");
++    }
++    else if (strcmp(c->invalid_data, "random") == 0) {
++        unsigned char random_data[] = {
++            0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03,
++            0xFF, 0xFE, 0xFD, 0xFC, 0xAB, 0xCD, 0xEF, 0x01
++        };
++        load_ret = basic_loads(target, (const char*)random_data, 16);
++        if (load_ret == SYMENGINE_NO_EXCEPTION)
++            snprintf(error_detail, sizeof(error_detail),
++                     "basic_loads accepted random bytes");
++    }
++    else if (strcmp(c->invalid_data, "truncated") == 0) {
++        load_ret = basic_loads(target, "truncated", 9);
++        if (load_ret == SYMENGINE_NO_EXCEPTION)
++            snprintf(error_detail, sizeof(error_detail),
++                     "basic_loads accepted truncated data");
++    }
++    else if (strcmp(c->invalid_data, "not_cereal") == 0) {
++        load_ret = basic_loads(target, "not-a-cereal-archive", 20);
++        if (load_ret == SYMENGINE_NO_EXCEPTION)
++            snprintf(error_detail, sizeof(error_detail),
++                     "basic_loads accepted non-cereal data");
++    }
++    else if (strcmp(c->invalid_data, "size_too_large") == 0) {
++        load_ret = basic_loads(target, "abc", 100);
++        if (load_ret == SYMENGINE_NO_EXCEPTION)
++            snprintf(error_detail, sizeof(error_detail),
++                     "basic_loads accepted oversized size");
++    }
++    else {
++        snprintf(error_detail, sizeof(error_detail),
++                 "unknown invalid_data type: %s", c->invalid_data);
++    }
++
++    int ok = (load_ret != SYMENGINE_NO_EXCEPTION) ? 1 : 0;
++    const char *status = ok ? "pass" : "fail";
++
++    char extra[4096];
++    if (strlen(error_detail) > 0) {
++        char escaped_detail[4096];
++        json_escape(escaped_detail, sizeof(escaped_detail), error_detail);
++        snprintf(extra, sizeof(extra),
++                 "\"numeric_outputs\":{\"load_ret\":%d},"
++                 "\"exception_msg\":\"%s\"",
++                 (int)load_ret, escaped_detail);
++    } else {
++        snprintf(extra, sizeof(extra),
++                 "\"numeric_outputs\":{\"load_ret\":%d}",
++                 (int)load_ret);
++    }
++
++    if (ok) (*passed)++; else (*failed)++;
++    write_result(out, c->case_id, ok, (int)load_ret, status, extra);
++
++    basic_free_stack(target);
++}
++
++static void run_error_handling(FILE *out, const struct Case *c,
++                               int *passed, int *failed, int *errored)
++{
++    struct ForkResult fr = run_in_child(out, c, do_error_handling);
++    *passed += fr.passed;
++    *failed += fr.failed;
++    *errored += fr.errored;
++
++    /* If child was killed by a signal, the test failed (crash = error detected) */
++    if (fr.child_exit_status != 0 && fr.passed == 0 && fr.failed == 0 && fr.errored == 0) {
++        char extra[1024];
++        snprintf(extra, sizeof(extra),
++                 "\"numeric_outputs\":{\"crash_signal\":%d},"
++                 "\"exception_msg\":\"child process crashed with signal %d - uncaught exception in basic_loads\"",
++                 fr.child_exit_status, fr.child_exit_status);
++        write_result(out, c->case_id, 0, fr.child_exit_status, "fail", extra);
++        (*failed)++;
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Main                                                                */
++/* ------------------------------------------------------------------ */
++
++int main()
++{
++    const char *corpus_path = "brata_corpus/corpus.jsonl";
++    const char *results_path = "brata_results/case_results.jsonl";
++
++    struct Case cases[MAX_CASES];
++    int ncases = read_corpus(corpus_path, cases, MAX_CASES);
++    if (ncases == 0) {
++        fprintf(stderr, "ERROR: no test cases found in %s\n", corpus_path);
++        return 1;
++    }
++
++    FILE *out = fopen(results_path, "w");
++    if (!out) {
++        fprintf(stderr, "ERROR: cannot write %s\n", results_path);
++        return 1;
++    }
++
++    int passed = 0, failed = 0, errored = 0;
++
++    for (int i = 0; i < ncases; i++) {
++        const struct Case *c = &cases[i];
++
++        if (strcmp(c->kind, "roundtrip") == 0) {
++            run_roundtrip(out, c, &passed, &failed, &errored);
++        }
++        else if (strcmp(c->kind, "size_check") == 0) {
++            run_size_check(out, c, &passed, &failed, &errored);
++        }
++        else if (strcmp(c->kind, "corrupted_roundtrip") == 0) {
++            run_corrupted_roundtrip(out, c, &passed, &failed, &errored);
++        }
++        else if (strcmp(c->kind, "error_handling") == 0) {
++            run_error_handling(out, c, &passed, &failed, &errored);
++        }
++        else {
++            char extra[1024];
++            snprintf(extra, sizeof(extra),
++                     "\"exception_msg\":\"unknown kind: %s\"", c->kind);
++            write_result(out, c->case_id, 0, 1, "error", extra);
++            errored++;
++        }
++    }
++
++    fclose(out);
++    printf("RESULTS: %d passed, %d failed, %d errored\n", passed, failed, errored);
++    return 0;
++}
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,472 @@
++// brata_harness.cpp - Semantic differential evaluation harness for
++// basic_dumps / basic_loads round-trip serialization.
++//
++// Reads corpus.jsonl, runs each test case, writes case_results.jsonl.
++//
++// This harness is patch-agnostic: basic_dumps and basic_loads are added by
++// both golden_patch and candidate_patch (mutants), so they exist in both tracks.
++
++#include <symengine/cwrapper.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <fstream>
++#include <sstream>
++#include <iostream>
++#include <vector>
++#include <cassert>
++
++// -------------------------------------------------------------------
++// JSON helpers (minimal, safe)
++// -------------------------------------------------------------------
++static std::string json_escape(const std::string &s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++        case '"':  out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\n': out += "\\n";  break;
++        case '\r': out += "\\r";  break;
++        case '\t': out += "\\t";  break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", (unsigned char)c);
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++static std::string json_str(const std::string &s)
++{
++    return "\"" + json_escape(s) + "\"";
++}
++
++// -------------------------------------------------------------------
++// Corpus entry
++// -------------------------------------------------------------------
++struct Case {
++    std::string case_id;
++    std::string kind;       // "roundtrip", "size_check", "error_handling"
++    std::string expression; // for roundtrip/size_check
++    std::string invalid_data; // for error_handling
++    std::string note;
++};
++
++static std::vector<Case> read_corpus(const std::string &path)
++{
++    std::vector<Case> cases;
++    std::ifstream f(path);
++    if (!f.is_open()) {
++        std::cerr << "ERROR: cannot open " << path << std::endl;
++        return cases;
++    }
++    std::string line;
++    while (std::getline(f, line)) {
++        if (line.empty()) continue;
++        // Minimal JSON parsing: extract fields by key
++        Case c;
++        // case_id
++        auto pos = line.find("\"case_id\"");
++        if (pos != std::string::npos) {
++            auto vpos = line.find(':', pos);
++            auto s1 = line.find('"', vpos + 1);
++            auto s2 = line.find('"', s1 + 1);
++            if (s1 != std::string::npos && s2 != std::string::npos)
++                c.case_id = line.substr(s1 + 1, s2 - s1 - 1);
++        }
++        // kind
++        pos = line.find("\"kind\"");
++        if (pos != std::string::npos) {
++            auto vpos = line.find(':', pos);
++            auto s1 = line.find('"', vpos + 1);
++            auto s2 = line.find('"', s1 + 1);
++            if (s1 != std::string::npos && s2 != std::string::npos)
++                c.kind = line.substr(s1 + 1, s2 - s1 - 1);
++        }
++        // expression
++        pos = line.find("\"expression\"");
++        if (pos != std::string::npos) {
++            auto vpos = line.find(':', pos);
++            auto s1 = line.find('"', vpos + 1);
++            auto s2 = line.find('"', s1 + 1);
++            if (s1 != std::string::npos && s2 != std::string::npos)
++                c.expression = line.substr(s1 + 1, s2 - s1 - 1);
++        }
++        // invalid_data
++        pos = line.find("\"invalid_data\"");
++        if (pos != std::string::npos) {
++            auto vpos = line.find(':', pos);
++            auto s1 = line.find('"', vpos + 1);
++            auto s2 = line.find('"', s1 + 1);
++            if (s1 != std::string::npos && s2 != std::string::npos)
++                c.invalid_data = line.substr(s1 + 1, s2 - s1 - 1);
++        }
++        if (!c.case_id.empty())
++            cases.push_back(c);
++    }
++    return cases;
++}
++
++// -------------------------------------------------------------------
++// Expression builders
++// -------------------------------------------------------------------
++// Build an expression based on the "expression" field from corpus.
++// Returns 0 on success, non-zero on error.
++static int build_expression(basic s, const std::string &expr_name)
++{
++    if (expr_name == "integer_zero") {
++        integer_set_si(s, 0);
++        return 0;
++    }
++    if (expr_name == "integer_one") {
++        integer_set_si(s, 1);
++        return 0;
++    }
++    if (expr_name == "integer_minus_one") {
++        integer_set_si(s, -1);
++        return 0;
++    }
++    if (expr_name == "integer_large") {
++        integer_set_str(s, "12345678901234567890");
++        return 0;
++    }
++    if (expr_name == "const_pi") {
++        basic_const_pi(s);
++        return 0;
++    }
++    if (expr_name == "const_E") {
++        basic_const_E(s);
++        return 0;
++    }
++    if (expr_name == "const_EulerGamma") {
++        basic_const_EulerGamma(s);
++        return 0;
++    }
++    if (expr_name == "const_Catalan") {
++        basic_const_Catalan(s);
++        return 0;
++    }
++    if (expr_name == "const_GoldenRatio") {
++        basic_const_GoldenRatio(s);
++        return 0;
++    }
++    if (expr_name == "infinity") {
++        basic_const_infinity(s);
++        return 0;
++    }
++    if (expr_name == "neginfinity") {
++        basic_const_neginfinity(s);
++        return 0;
++    }
++    if (expr_name == "nan") {
++        basic_const_nan(s);
++        return 0;
++    }
++    if (expr_name == "I") {
++        basic_const_I(s);
++        return 0;
++    }
++    if (expr_name == "rational_half") {
++        rational_set_si(s, 1, 2);
++        return 0;
++    }
++    if (expr_name == "rational_neg_three_seven") {
++        rational_set_si(s, -3, 7);
++        return 0;
++    }
++    if (expr_name == "symbol_x") {
++        symbol_set(s, "x");
++        return 0;
++    }
++    if (expr_name == "symbol_abc") {
++        symbol_set(s, "abc");
++        return 0;
++    }
++    if (expr_name == "exp_sqrt_123") {
++        basic tmp;
++        basic_new_stack(tmp);
++        integer_set_ui(tmp, 123);
++        basic_sqrt(tmp, tmp);
++        basic_exp(s, tmp);
++        basic_free_stack(tmp);
++        return 0;
++    }
++    if (expr_name == "sin_x") {
++        basic x;
++        basic_new_stack(x);
++        symbol_set(x, "x");
++        basic_sin(s, x);
++        basic_free_stack(x);
++        return 0;
++    }
++    if (expr_name == "add_mul") {
++        // y*(456 + x)/z
++        basic x, y, z, tmp;
++        basic_new_stack(x); basic_new_stack(y); basic_new_stack(z); basic_new_stack(tmp);
++        symbol_set(x, "x"); symbol_set(y, "y"); symbol_set(z, "z");
++        integer_set_ui(tmp, 456);
++        basic_add(tmp, tmp, x);
++        basic_mul(tmp, tmp, y);
++        basic_div(s, tmp, z);
++        basic_free_stack(x); basic_free_stack(y); basic_free_stack(z); basic_free_stack(tmp);
++        return 0;
++    }
++    if (expr_name == "complex_1_plus_I") {
++        basic re, im;
++        basic_new_stack(re); basic_new_stack(im);
++        integer_set_si(re, 1);
++        integer_set_si(im, 1);
++        complex_set(s, re, im);
++        basic_free_stack(re); basic_free_stack(im);
++        return 0;
++    }
++    std::cerr << "ERROR: unknown expression: " << expr_name << std::endl;
++    return 1;
++}
++
++// -------------------------------------------------------------------
++// Result writing
++// -------------------------------------------------------------------
++static void write_result(std::ofstream &out, const std::string &case_id,
++                         bool ok, int exit_code, const std::string &status,
++                         const std::string &extra_fields)
++{
++    out << "{"
++        << json_str("case_id") << ":" << json_str(case_id) << ","
++        << json_str("ok") << ":" << (ok ? "true" : "false") << ","
++        << json_str("exit_code") << ":" << exit_code << ","
++        << json_str("status") << ":" << json_str(status);
++    if (!extra_fields.empty()) {
++        out << "," << extra_fields;
++    }
++    out << "}\n";
++}
++
++// -------------------------------------------------------------------
++// Main
++// -------------------------------------------------------------------
++int main()
++{
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++
++    auto cases = read_corpus(corpus_path);
++    if (cases.empty()) {
++        std::cerr << "ERROR: no test cases found in " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::ofstream out(results_path);
++    if (!out.is_open()) {
++        std::cerr << "ERROR: cannot write " << results_path << std::endl;
++        return 1;
++    }
++
++    int passed = 0, failed = 0, errored = 0;
++
++    for (const auto &c : cases) {
++        if (c.kind == "roundtrip") {
++            // --- ROUNDTRIP TEST ---
++            basic original, deserialized;
++            basic_new_stack(original);
++            basic_new_stack(deserialized);
++
++            int build_ret = build_expression(original, c.expression);
++            if (build_ret != 0) {
++                write_result(out, c.case_id, false, build_ret, "error",
++                             json_str("exception_msg") + ":" +
++                             json_str("unknown expression: " + c.expression));
++                basic_free_stack(original);
++                basic_free_stack(deserialized);
++                errored++;
++                continue;
++            }
++
++            unsigned long size = 0;
++            const char *serialized = basic_dumps(original, &size);
++
++            if (serialized == nullptr) {
++                write_result(out, c.case_id, false, 1, "error",
++                             json_str("exception_msg") + ":" +
++                             json_str("basic_dumps returned null"));
++                basic_free_stack(original);
++                basic_free_stack(deserialized);
++                errored++;
++                continue;
++            }
++
++            // Check size accuracy: size should equal strlen(serialized)
++            unsigned long actual_len = strlen(serialized);
++            bool size_ok = (size == actual_len);
++
++            // Load back
++            CWRAPPER_OUTPUT_TYPE load_ret = basic_loads(deserialized, serialized, size);
++
++            // Check round-trip equality
++            int eq = basic_eq(deserialized, original);
++            bool roundtrip_ok = (load_ret == SYMENGINE_NO_EXCEPTION && eq == 1);
++
++            bool ok = size_ok && roundtrip_ok;
++            std::string status = ok ? "pass" : "fail";
++
++            std::string extra;
++            extra += json_str("numeric_outputs") + ":{"
++                + json_str("size") + ":" + std::to_string(size) + ","
++                + json_str("actual_len") + ":" + std::to_string(actual_len) + ","
++                + json_str("roundtrip_eq") + ":" + std::to_string(eq) + ","
++                + json_str("load_ret") + ":" + std::to_string(load_ret)
++                + "}";
++            extra += "," + json_str("serialized_outputs") + ":{"
++                + json_str("serialized") + ":" + json_str(std::string(serialized, actual_len))
++                + "}";
++
++            if (ok) passed++; else failed++;
++
++            write_result(out, c.case_id, ok, load_ret, status, extra);
++
++            basic_str_free(const_cast<char*>(serialized));
++            basic_free_stack(original);
++            basic_free_stack(deserialized);
++        }
++        else if (c.kind == "size_check") {
++            // --- SIZE CHECK TEST ---
++            basic original;
++            basic_new_stack(original);
++
++            int build_ret = build_expression(original, c.expression);
++            if (build_ret != 0) {
++                write_result(out, c.case_id, false, build_ret, "error",
++                             json_str("exception_msg") + ":" +
++                             json_str("unknown expression: " + c.expression));
++                basic_free_stack(original);
++                errored++;
++                continue;
++            }
++
++            unsigned long size = 0;
++            const char *serialized = basic_dumps(original, &size);
++
++            if (serialized == nullptr) {
++                write_result(out, c.case_id, false, 1, "error",
++                             json_str("exception_msg") + ":" +
++                             json_str("basic_dumps returned null"));
++                basic_free_stack(original);
++                errored++;
++                continue;
++            }
++
++            unsigned long actual_len = strlen(serialized);
++            bool size_ok = (size == actual_len);
++
++            std::string status = size_ok ? "pass" : "fail";
++            std::string extra;
++            extra += json_str("numeric_outputs") + ":{"
++                + json_str("size") + ":" + std::to_string(size) + ","
++                + json_str("actual_len") + ":" + std::to_string(actual_len)
++                + "}";
++
++            if (size_ok) passed++; else failed++;
++
++            write_result(out, c.case_id, size_ok, 0, status, extra);
++
++            basic_str_free(const_cast<char*>(serialized));
++            basic_free_stack(original);
++        }
++        else if (c.kind == "error_handling") {
++            // --- ERROR HANDLING TEST ---
++            // We need a valid basic to pass to basic_loads
++            basic target;
++            basic_new_stack(target);
++            integer_set_si(target, 0); // initialize with 0
++
++            CWRAPPER_OUTPUT_TYPE load_ret = SYMENGINE_NO_EXCEPTION;
++            bool crashed = false;
++            std::string error_detail;
++
++            if (c.invalid_data == "empty") {
++                // Empty string
++                const char *empty = "";
++                load_ret = basic_loads(target, empty, 0);
++                if (load_ret == SYMENGINE_NO_EXCEPTION) {
++                    error_detail = "basic_loads accepted empty string";
++                }
++            }
++            else if (c.invalid_data == "null") {
++                // Null pointer with size 0
++                load_ret = basic_loads(target, nullptr, 0);
++                if (load_ret == SYMENGINE_NO_EXCEPTION) {
++                    error_detail = "basic_loads accepted null pointer";
++                }
++            }
++            else if (c.invalid_data == "random") {
++                // Random bytes
++                unsigned char random_data[] = {
++                    0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03,
++                    0xFF, 0xFE, 0xFD, 0xFC, 0xAB, 0xCD, 0xEF, 0x01
++                };
++                load_ret = basic_loads(target, reinterpret_cast<const char*>(random_data), 16);
++                if (load_ret == SYMENGINE_NO_EXCEPTION) {
++                    error_detail = "basic_loads accepted random bytes";
++                }
++            }
++            else if (c.invalid_data == "truncated") {
++                // Truncated JSON - start of a valid expression but incomplete
++                const char *truncated = "{\"name\":";
++                load_ret = basic_loads(target, truncated, strlen(truncated));
++                if (load_ret == SYMENGINE_NO_EXCEPTION) {
++                    error_detail = "basic_loads accepted truncated JSON";
++                }
++            }
++            else if (c.invalid_data == "valid_json_not_expr") {
++                // Valid JSON but not a SymEngine expression
++                const char *json = "{\"key\": \"value\"}";
++                load_ret = basic_loads(target, json, strlen(json));
++                if (load_ret == SYMENGINE_NO_EXCEPTION) {
++                    error_detail = "basic_loads accepted non-expression JSON";
++                }
++            }
++            else {
++                error_detail = "unknown invalid_data type";
++            }
++
++            bool ok = (load_ret != SYMENGINE_NO_EXCEPTION);
++            std::string status = ok ? "pass" : "fail";
++
++            std::string extra;
++            extra += json_str("numeric_outputs") + ":{"
++                + json_str("load_ret") + ":" + std::to_string(load_ret)
++                + "}";
++            if (!error_detail.empty()) {
++                extra += "," + json_str("exception_msg") + ":" + json_str(error_detail);
++            }
++
++            if (ok) passed++; else failed++;
++
++            write_result(out, c.case_id, ok, load_ret, status, extra);
++
++            basic_free_stack(target);
++        }
++        else {
++            write_result(out, c.case_id, false, 1, "error",
++                         json_str("exception_msg") + ":" +
++                         json_str("unknown kind: " + c.kind));
++            errored++;
++        }
++    }
++
++    out.close();
++
++    std::cout << "RESULTS: " << passed << " passed, " << failed
++              << " failed, " << errored << " errored" << std::endl;
++
++    // Return non-zero if any test failed or errored
++    return (failed > 0 || errored > 0) ? 1 : 0;
++}

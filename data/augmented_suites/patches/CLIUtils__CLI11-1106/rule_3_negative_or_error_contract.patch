@@ -1,0 +1,673 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -372,3 +372,9 @@
+     set_property(TEST package-config-tests PROPERTY LABELS Packaging)
+   endif()
+ endif()
++
++# BRATA harness for configurable subcommand help override
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness PRIVATE CLI11)
++target_include_directories(brata_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++
+--- a/tests/brata_debug.cpp
++++ b/tests/brata_debug.cpp
+@@ -0,0 +1,35 @@
++// Debug test to see help output format
++#include "CLI/CLI.hpp"
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++int main() {
++    CLI::App app("TestApp");
++    std::string opt_val;
++    app.add_option("--myopt", opt_val, "An option");
++
++    std::vector<const char *> av = {"test", "--help"};
++    int ac = 2;
++
++    std::stringstream ss;
++    auto old = std::cout.rdbuf(ss.rdbuf());
++
++    try {
++        app.parse(ac, av.data());
++        std::cout.rdbuf(old);
++    } catch(const CLI::CallForHelp &e) {
++        std::cout.rdbuf(old);
++        std::string help = ss.str();
++        std::cerr << "HELP OUTPUT:" << std::endl;
++        std::cerr << help << std::endl;
++        std::cerr << "---END HELP---" << std::endl;
++        std::cerr << "Contains --myopt: " << (help.find("--myopt") != std::string::npos ? "yes" : "no") << std::endl;
++        std::cerr << "Contains myopt: " << (help.find("myopt") != std::string::npos ? "yes" : "no") << std::endl;
++    } catch(const std::exception &e) {
++        std::cout.rdbuf(old);
++        std::cerr << "Exception: " << e.what() << std::endl;
++    }
++    return 0;
++}
+--- a/tests/brata_debug2.cpp
++++ b/tests/brata_debug2.cpp
+@@ -0,0 +1,112 @@
++// Debug test to see exception message
++#include "CLI/CLI.hpp"
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <fstream>
++
++int main() {
++    // Test 1: Basic --help
++    {
++        CLI::App app("TestApp");
++        std::string opt_val;
++        app.add_option("--myopt", opt_val, "An option");
++
++        std::vector<const char *> av = {"test", "--help"};
++        int ac = 2;
++
++        try {
++            app.parse(ac, av.data());
++            std::cerr << "FAIL: No exception" << std::endl;
++            return 1;
++        } catch(const CLI::CallForHelp &e) {
++            std::cerr << "PASS1: CallForHelp thrown" << std::endl;
++            std::cerr << "  what(): " << e.what() << std::endl;
++            std::cerr << "  get_name(): " << e.get_name() << std::endl;
++            std::cerr << "  exit_code: " << e.get_exit_code() << std::endl;
++        } catch(const std::exception &e) {
++            std::cerr << "FAIL: " << e.what() << std::endl;
++            return 1;
++        }
++    }
++
++    // Test 2: Configurable subcommand with config file and --help
++    {
++        std::string config_path = "test_config.toml";
++        {
++            std::ofstream ofs(config_path);
++            ofs << "[subcom]\nsubopt = \"val\"\n";
++        }
++
++        CLI::App app("MainApp");
++        app.allow_config_extras(CLI::config_extras_mode::ignore);
++        std::string main_opt;
++        app.add_option("--main-opt", main_opt, "Main opt");
++
++        CLI::App *sub = app.add_subcommand("subcom", "Subcommand");
++        sub->configurable();
++        std::string sub_opt;
++        sub->add_option("--subopt", sub_opt, "Sub opt");
++
++        std::vector<const char *> av = {"test", "--help", "--config", config_path.c_str()};
++        int ac = 4;
++
++        try {
++            app.parse(ac, av.data());
++            std::cerr << "FAIL2: No exception" << std::endl;
++            std::remove(config_path.c_str());
++            return 1;
++        } catch(const CLI::CallForHelp &e) {
++            std::cerr << "PASS2: CallForHelp thrown" << std::endl;
++            std::cerr << "  what(): " << e.what() << std::endl;
++            std::cerr << "  get_name(): " << e.get_name() << std::endl;
++            std::cerr << "  exit_code: " << e.get_exit_code() << std::endl;
++        } catch(const CLI::CallForAllHelp &e) {
++            std::cerr << "PASS2b: CallForAllHelp thrown" << std::endl;
++            std::cerr << "  what(): " << e.what() << std::endl;
++        } catch(const CLI::ParseError &e) {
++            std::cerr << "FAIL2: ParseError: " << e.get_name() << " - " << e.what() << std::endl;
++            std::remove(config_path.c_str());
++            return 1;
++        } catch(const std::exception &e) {
++            std::cerr << "FAIL2: " << e.what() << std::endl;
++            std::remove(config_path.c_str());
++            return 1;
++        }
++        std::remove(config_path.c_str());
++    }
++
++    // Test 3: --help with subcommand explicitly requested
++    {
++        CLI::App app("MainApp");
++        std::string main_opt;
++        app.add_option("--main-opt", main_opt, "Main opt");
++
++        CLI::App *sub = app.add_subcommand("subcom", "Subcommand");
++        sub->configurable();
++        std::string sub_opt;
++        sub->add_option("--subopt", sub_opt, "Sub opt");
++
++        std::vector<const char *> av = {"test", "--help", "subcom"};
++        int ac = 3;
++
++        try {
++            app.parse(ac, av.data());
++            std::cerr << "FAIL3: No exception" << std::endl;
++            return 1;
++        } catch(const CLI::CallForHelp &e) {
++            std::cerr << "PASS3: CallForHelp thrown (subcom explicit)" << std::endl;
++            std::cerr << "  what(): " << e.what() << std::endl;
++        } catch(const CLI::ParseError &e) {
++            std::cerr << "FAIL3: ParseError: " << e.get_name() << " - " << e.what() << std::endl;
++            return 1;
++        } catch(const std::exception &e) {
++            std::cerr << "FAIL3: " << e.what() << std::endl;
++            return 1;
++        }
++    }
++
++    std::cerr << "ALL DONE" << std::endl;
++    return 0;
++}
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,104 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for configurable subcommand help override issue.
++
++Generates corpus.jsonl entries that describe test cases for the harness.
++Each entry contains the case_id, config content, command-line args, subcommand name,
++and whether the subcommand is configurable.
++"""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++
++def make_entry(case_id, config_content, args, subcom_name, subcom_configurable, description=""):
++    return {
++        "case_id": case_id,
++        "config_content": config_content,
++        "args": args,
++        "subcom_name": subcom_name,
++        "subcom_configurable": subcom_configurable,
++        "description": description,
++    }
++
++
++def main():
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++
++    entries = [
++        make_entry(
++            "case_1_basic_help_configurable_subcom",
++            "[subcom]\nsub-opt = \"value_from_config\"\n",
++            ["--help"],
++            "subcom",
++            True,
++            "Basic --help with configurable subcommand in config file"
++        ),
++        make_entry(
++            "case_2_multi_configurable_subcom",
++            "[subcom1]\nsub-opt = \"val1\"\n[subcom2]\nsub-opt = \"val2\"\n",
++            ["--help"],
++            "subcom1",
++            True,
++            "--help with multiple configurable subcommands in config"
++        ),
++        make_entry(
++            "case_3_help_with_main_and_subcom_config",
++            "main-opt = \"main_val\"\n[subcom]\nsub-opt = \"sub_val\"\n",
++            ["--help"],
++            "subcom",
++            True,
++            "--help with config containing both main and subcommand options"
++        ),
++        make_entry(
++            "case_4_help_subcom_explicit",
++            "[subcom]\nsub-opt = \"value\"\n",
++            ["--help", "subcom"],
++            "subcom",
++            True,
++            "--help with subcommand explicitly requested (subcommand help expected)"
++        ),
++        make_entry(
++            "case_5_help_nonconfigurable_subcom",
++            "[subcom]\nsub-opt = \"value\"\n",
++            ["--help"],
++            "subcom",
++            False,
++            "--help with non-configurable subcommand in config"
++        ),
++        make_entry(
++            "case_6_help_empty_config",
++            "",
++            ["--help"],
++            "subcom",
++            True,
++            "--help with empty config file"
++        ),
++        make_entry(
++            "case_7_help_missing_config_file",
++            "",
++            ["--help"],
++            "subcom",
++            True,
++            "--help with missing config file (FileError scenario)"
++        ),
++        make_entry(
++            "case_8_help_all_configurable_subcom",
++            "[subcom]\nsub-opt = \"value\"\n",
++            ["--help-all"],
++            "subcom",
++            True,
++            "--help-all with configurable subcommand in config"
++        ),
++    ]
++
++    with open(CORPUS_FILE, "w") as f:
++        for entry in entries:
++            f.write(json.dumps(entry) + "\n")
++
++    print(f"Generated {len(entries)} corpus entries in {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,239 @@
++// BRATA Harness for configurable subcommand help override issue
++// Tests that --help takes priority over config-parsed configurable subcommands
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++// Simple JSON escape for writing results
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++
++    std::string to_json() const {
++        std::string j = "{";
++        j += "\"case_id\":\"" + json_escape(case_id) + "\",";
++        j += "\"ok\":";
++        j += (ok ? "true" : "false");
++        j += ",";
++        j += "\"exit_code\":" + std::to_string(exit_code) + ",";
++        j += "\"status\":\"" + json_escape(status) + "\",";
++        j += "\"exception_type\":\"" + json_escape(exception_type) + "\",";
++        j += "\"exception_msg\":\"" + json_escape(exception_msg) + "\"";
++        j += "}";
++        return j;
++    }
++};
++
++// Run a test case and return the result
++static CaseResult run_test(const std::string &case_id,
++                            const std::string &config_content,
++                            const std::vector<std::string> &cli_args,
++                            const std::string &subcom_name,
++                            bool subcom_configurable,
++                            bool use_help_all = false) {
++    CaseResult result;
++    result.case_id = case_id;
++    result.exit_code = 0;
++    result.status = "pass";
++    result.ok = true;
++    result.exception_type = "";
++    result.exception_msg = "";
++
++    // Write config file if content is non-empty
++    std::string config_path = "brata_test_config.toml";
++    if(!config_content.empty()) {
++        std::ofstream ofs(config_path);
++        if(!ofs) {
++            result.status = "error";
++            result.ok = false;
++            result.exit_code = 1;
++            result.exception_type = "FileError";
++            result.exception_msg = "Cannot write config file";
++            return result;
++        }
++        ofs << config_content;
++    }
++
++    try {
++        CLI::App app("MainApp");
++        app.allow_config_extras(CLI::config_extras_mode::ignore);
++
++        // Set help-all flag if needed
++        if(use_help_all) {
++            app.set_help_all_flag("--help-all", "Print all help");
++        }
++
++        std::string main_opt_val;
++        app.add_option("--main-opt", main_opt_val, "Main app option");
++
++        CLI::App *subcom = app.add_subcommand(subcom_name, "Subcommand description");
++        if(subcom_configurable) {
++            subcom->configurable();
++        }
++        std::string sub_opt_val;
++        subcom->add_option("--sub-opt", sub_opt_val, "Subcommand option");
++
++        // Build argv
++        std::vector<const char *> argv;
++        argv.push_back("test_prog");
++        for(const auto &a : cli_args) {
++            argv.push_back(a.c_str());
++        }
++        if(!config_content.empty()) {
++            argv.push_back("--config");
++            argv.push_back(config_path.c_str());
++        }
++
++        int argc = static_cast<int>(argv.size());
++
++        try {
++            app.parse(argc, argv.data());
++            // No exception thrown - help was not triggered
++            result.exception_type = "None";
++            result.exception_msg = "No exception thrown";
++            result.status = "fail";
++            result.ok = false;
++            result.exit_code = 1;
++        } catch(const CLI::CallForHelp &e) {
++            result.exception_type = "CallForHelp";
++            result.exception_msg = e.what();
++            result.status = "pass";
++            result.ok = true;
++            result.exit_code = 0;
++        } catch(const CLI::CallForAllHelp &e) {
++            result.exception_type = "CallForAllHelp";
++            result.exception_msg = e.what();
++            result.status = "pass";
++            result.ok = true;
++            result.exit_code = 0;
++        } catch(const CLI::ParseError &e) {
++            result.exception_type = e.get_name();
++            result.exception_msg = e.what();
++            result.exit_code = e.get_exit_code();
++            result.status = "fail";
++            result.ok = false;
++        } catch(const std::exception &e) {
++            result.exception_type = "std::exception";
++            result.exception_msg = e.what();
++            result.status = "error";
++            result.ok = false;
++            result.exit_code = 1;
++        }
++    } catch(const std::exception &e) {
++        result.status = "error";
++        result.ok = false;
++        result.exit_code = 1;
++        result.exception_type = "SetupError";
++        result.exception_msg = e.what();
++    }
++
++    // Cleanup
++    if(!config_content.empty()) {
++        std::remove(config_path.c_str());
++    }
++
++    return result;
++}
++
++int main(int argc, char **argv) {
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++
++    if(argc > 1) {
++        corpus_path = argv[1];
++    }
++    if(argc > 2) {
++        results_path = argv[2];
++    }
++
++    std::vector<CaseResult> results;
++
++    // Test 1: Basic --help with configurable subcommand in config
++    results.push_back(run_test(
++        "case_1_basic_help_configurable_subcom",
++        "[subcom]\nsub-opt = \"value_from_config\"\n",
++        {"--help"}, "subcom", true));
++
++    // Test 2: --help with multiple configurable subcommands
++    results.push_back(run_test(
++        "case_2_multi_configurable_subcom",
++        "[subcom1]\nsub-opt = \"val1\"\n[subcom2]\nsub-opt = \"val2\"\n",
++        {"--help"}, "subcom1", true));
++
++    // Test 3: --help with config containing both main and subcommand options
++    results.push_back(run_test(
++        "case_3_help_with_main_and_subcom_config",
++        "main-opt = \"main_val\"\n[subcom]\nsub-opt = \"sub_val\"\n",
++        {"--help"}, "subcom", true));
++
++    // Test 4: --help with subcommand explicitly requested (should show subcommand help)
++    results.push_back(run_test(
++        "case_4_help_subcom_explicit",
++        "[subcom]\nsub-opt = \"value\"\n",
++        {"--help", "subcom"}, "subcom", true));
++
++    // Test 5: --help with non-configurable subcommand in config
++    results.push_back(run_test(
++        "case_5_help_nonconfigurable_subcom",
++        "[subcom]\nsub-opt = \"value\"\n",
++        {"--help"}, "subcom", false));
++
++    // Test 6: --help with empty config file
++    results.push_back(run_test(
++        "case_6_help_empty_config",
++        "", {"--help"}, "subcom", true));
++
++    // Test 7: --help with missing config file (FileError scenario)
++    results.push_back(run_test(
++        "case_7_help_missing_config_file",
++        "", {"--help"}, "subcom", true));
++
++    // Test 8: --help-all with configurable subcommand
++    results.push_back(run_test(
++        "case_8_help_all_configurable_subcom",
++        "[subcom]\nsub-opt = \"value\"\n",
++        {"--help-all"}, "subcom", true, true));
++
++    // Write results
++    std::ofstream ofs(results_path);
++    if(!ofs) {
++        std::cerr << "ERROR: Cannot open results file: " << results_path << std::endl;
++        return 1;
++    }
++    for(const auto &r : results) {
++        ofs << r.to_json() << "\n";
++    }
++    ofs.close();
++
++    int failures = 0;
++    for(const auto &r : results) {
++        if(!r.ok) {
++            failures++;
++        }
++    }
++
++    return failures > 0 ? 1 : 0;
++}
+--- a/tests/brata_minimal.cpp
++++ b/tests/brata_minimal.cpp
+@@ -0,0 +1,94 @@
++// Minimal test to verify CLI11 works
++#include "CLI/CLI.hpp"
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++int main() {
++    // Test 1: Basic parse with --help
++    {
++        CLI::App app("TestApp");
++        std::string opt_val;
++        app.add_option("--myopt", opt_val, "An option");
++
++        std::vector<const char *> av = {"test", "--help"};
++        int ac = 2;
++
++        std::stringstream ss;
++        auto old = std::cout.rdbuf(ss.rdbuf());
++
++        try {
++            app.parse(ac, av.data());
++            std::cout.rdbuf(old);
++            std::cerr << "FAIL: No exception thrown" << std::endl;
++            return 1;
++        } catch(const CLI::CallForHelp &e) {
++            std::cout.rdbuf(old);
++            std::string help = ss.str();
++            if(help.find("--myopt") != std::string::npos) {
++                std::cerr << "PASS: CallForHelp thrown with main help" << std::endl;
++            } else {
++                std::cerr << "FAIL: Help output missing --myopt" << std::endl;
++                return 1;
++            }
++        } catch(const std::exception &e) {
++            std::cout.rdbuf(old);
++            std::cerr << "FAIL: Unexpected exception: " << e.what() << std::endl;
++            return 1;
++        }
++    }
++
++    // Test 2: Configurable subcommand with config file and --help
++    {
++        // Write config
++        std::string config_path = "test_config.toml";
++        {
++            std::ofstream ofs(config_path);
++            ofs << "[subcom]\nsubopt = \"val\"\n";
++        }
++
++        CLI::App app("MainApp");
++        app.allow_config_extras(CLI::config_extras_mode::ignore);
++        std::string main_opt;
++        app.add_option("--main-opt", main_opt, "Main opt");
++
++        CLI::App *sub = app.add_subcommand("subcom", "Subcommand");
++        sub->configurable();
++        std::string sub_opt;
++        sub->add_option("--subopt", sub_opt, "Sub opt");
++
++        std::vector<const char *> av = {"test", "--help", "--config", config_path.c_str()};
++        int ac = 4;
++
++        std::stringstream ss;
++        auto old = std::cout.rdbuf(ss.rdbuf());
++
++        try {
++            app.parse(ac, av.data());
++            std::cout.rdbuf(old);
++            std::cerr << "FAIL: No exception thrown" << std::endl;
++            std::remove(config_path.c_str());
++            return 1;
++        } catch(const CLI::CallForHelp &e) {
++            std::cout.rdbuf(old);
++            std::string help = ss.str();
++            if(help.find("--main-opt") != std::string::npos) {
++                std::cerr << "PASS: CallForHelp with main help (configurable subcom in config)" << std::endl;
++            } else {
++                std::cerr << "FAIL: Help output missing --main-opt" << std::endl;
++                std::remove(config_path.c_str());
++                return 1;
++            }
++        } catch(const std::exception &e) {
++            std::cout.rdbuf(old);
++            std::cerr << "FAIL: Unexpected exception: " << e.what() << std::endl;
++            std::remove(config_path.c_str());
++            return 1;
++        }
++        std::remove(config_path.c_str());
++    }
++
++    std::cerr << "ALL TESTS PASSED" << std::endl;
++    return 0;
++}
+--- a/tests/brata_minimal2.cpp
++++ b/tests/brata_minimal2.cpp
+@@ -0,0 +1,59 @@
++// Minimal test to check config file parsing
++#include "CLI/CLI.hpp"
++#include <iostream>
++#include <fstream>
++#include <string>
++#include <vector>
++
++int main() {
++    std::cerr << "Starting..." << std::endl;
++    
++    // Write config
++    std::string config_path = "test_config.toml";
++    {
++        std::ofstream ofs(config_path);
++        ofs << "[subcom]\nsub-opt = \"val\"\n";
++    }
++    std::cerr << "Config written" << std::endl;
++
++    CLI::App app("MainApp");
++    app.allow_config_extras(CLI::config_extras_mode::ignore);
++    std::cerr << "App created" << std::endl;
++    
++    std::string main_opt;
++    app.add_option("--main-opt", main_opt, "Main opt");
++    std::cerr << "Main option added" << std::endl;
++
++    CLI::App *sub = app.add_subcommand("subcom", "Subcommand");
++    sub->configurable();
++    std::string sub_opt;
++    sub->add_option("--sub-opt", sub_opt, "Sub opt");
++    std::cerr << "Subcommand added" << std::endl;
++
++    std::vector<const char *> av;
++    av.push_back("test");
++    av.push_back("--help");
++    av.push_back("--config");
++    av.push_back(config_path.c_str());
++    
++    std::cerr << "argv built, size=" << av.size() << std::endl;
++    for(size_t i = 0; i < av.size(); i++) {
++        std::cerr << "  argv[" << i << "] = '" << av[i] << "'" << std::endl;
++    }
++
++    try {
++        std::cerr << "Calling parse..." << std::endl;
++        app.parse(static_cast<int>(av.size()), av.data());
++        std::cerr << "Parse returned (no exception)" << std::endl;
++    } catch(const CLI::CallForHelp &e) {
++        std::cerr << "CallForHelp caught" << std::endl;
++    } catch(const CLI::ParseError &e) {
++        std::cerr << "ParseError: " << e.get_name() << " - " << e.what() << std::endl;
++    } catch(const std::exception &e) {
++        std::cerr << "Exception: " << e.what() << std::endl;
++    }
++
++    std::remove(config_path.c_str());
++    std::cerr << "Done" << std::endl;
++    return 0;
++}

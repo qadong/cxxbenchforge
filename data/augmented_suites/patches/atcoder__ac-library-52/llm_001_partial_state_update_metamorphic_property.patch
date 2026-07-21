@@ -1,0 +1,450 @@
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,110 @@
++#!/usr/bin/env python3
++"""Generate corpus for mcf_graph::add_edge precondition testing.
++
++Generation mode: seed_mutation
++We start from concrete seeds derived from the issue (negative cap, negative cost,
++invalid to/from) and expand to boundary families.
++"""
++import json
++import os
++import sys
++
++CORPUS_PATH = os.path.join(os.environ.get("CONTAINER_REPO", "/home/ac-library"),
++                           "brata_corpus", "corpus.jsonl")
++
++def make_case(case_id, n, frm, to, cap, cost, expect_abort, boundary_tag, failure_mode):
++    return {
++        "case_id": case_id,
++        "n": n,
++        "from": frm,
++        "to": to,
++        "cap": cap,
++        "cost": cost,
++        "expect_abort": expect_abort,
++        "boundary_tag": boundary_tag,
++        "failure_mode": failure_mode,
++    }
++
++def generate():
++    cases = []
++
++    # === Boundary Family 1: Negative capacity ===
++    # Targets: bg_negative_cap - precondition cap >= 0
++    for cap_val in [-1, -2, -100, -2147483648]:  # INT_MIN
++        cases.append(make_case(
++            f"neg_cap_{cap_val}", 2, 0, 0, cap_val, 0, True,
++            "negative_capacity", "bg_negative_cap"
++        ))
++
++    # === Boundary Family 2: Negative cost ===
++    # Targets: bg_negative_cost - precondition cost >= 0
++    for cost_val in [-1, -2, -100, -2147483648]:  # INT_MIN
++        cases.append(make_case(
++            f"neg_cost_{cost_val}", 2, 0, 0, 0, cost_val, True,
++            "negative_cost", "bg_negative_cost"
++        ))
++
++    # === Boundary Family 3: Invalid 'to' (out of range) ===
++    # Targets: llm_001_partial_state_update mutant that removes assert(0 <= to && to < _n)
++    # Golden: aborts. Mutant: does not abort (proceeds with UB).
++    cases.append(make_case("to_neg_one", 2, 0, -1, 1, 1, True,
++                           "invalid_to_negative", "bg_missing_to_assert"))
++    cases.append(make_case("to_equal_n", 2, 0, 2, 1, 1, True,
++                           "invalid_to_equal_n", "bg_missing_to_assert"))
++    cases.append(make_case("to_greater_n", 2, 0, 5, 1, 1, True,
++                           "invalid_to_greater_n", "bg_missing_to_assert"))
++    cases.append(make_case("to_large", 2, 0, 1000, 1, 1, True,
++                           "invalid_to_large", "bg_missing_to_assert"))
++
++    # === Boundary Family 4: Invalid 'from' (out of range) ===
++    # Both golden and mutant assert this, so both abort.
++    cases.append(make_case("from_neg_one", 2, -1, 0, 1, 1, True,
++                           "invalid_from_negative", "bg_invalid_from"))
++    cases.append(make_case("from_equal_n", 2, 2, 0, 1, 1, True,
++                           "invalid_from_equal_n", "bg_invalid_from"))
++
++    # === Boundary Family 5: Valid edge cases (should NOT abort) ===
++    # cap = 0 is valid (distinguishes from mutant rule_2 that requires cap >= 1)
++    cases.append(make_case("valid_zero_cap", 2, 0, 1, 0, 1, False,
++                           "valid_zero_cap", "bg_valid_usage"))
++    cases.append(make_case("valid_zero_cost", 2, 0, 1, 1, 0, False,
++                           "valid_zero_cost", "bg_valid_usage"))
++    cases.append(make_case("valid_normal", 2, 0, 1, 5, 3, False,
++                           "valid_normal", "bg_valid_usage"))
++    cases.append(make_case("valid_self_loop", 2, 0, 0, 10, 5, False,
++                           "valid_self_loop", "bg_valid_usage"))
++    cases.append(make_case("valid_max_cap", 2, 0, 1, 2147483647, 1, False,
++                           "valid_max_cap", "bg_valid_usage"))
++    cases.append(make_case("valid_max_cost", 2, 0, 1, 1, 2147483647, False,
++                           "valid_max_cost", "bg_valid_usage"))
++
++    # === Boundary Family 6: Both negative cap AND negative cost ===
++    cases.append(make_case("neg_both_m1", 2, 0, 0, -1, -1, True,
++                           "negative_both", "bg_negative_cap_and_cost"))
++    cases.append(make_case("neg_both_intmin", 2, 0, 0, -2147483648, -2147483648, True,
++                           "negative_both_intmin", "bg_negative_cap_and_cost"))
++
++    # === Boundary Family 7: Invalid to AND negative cap/cost ===
++    # Golden: aborts (multiple reasons). Mutant: may not abort if only 'to' is invalid
++    # but cap/cost are valid. Actually mutant still asserts cap/cost, so if cap/cost
++    # are valid but 'to' is invalid, mutant won't abort.
++    cases.append(make_case("invalid_to_neg_cap", 2, 0, 5, -1, 1, True,
++                           "invalid_to_plus_neg_cap", "bg_missing_to_assert"))
++    cases.append(make_case("invalid_to_neg_cost", 2, 0, 5, 1, -1, True,
++                           "invalid_to_plus_neg_cost", "bg_missing_to_assert"))
++
++    # === Boundary Family 8: Large graph, boundary indices ===
++    cases.append(make_case("large_n_last_idx", 100, 0, 99, 1, 1, False,
++                           "large_n_valid", "bg_valid_usage"))
++    cases.append(make_case("large_n_oob_to", 100, 0, 100, 1, 1, True,
++                           "large_n_oob_to", "bg_missing_to_assert"))
++
++    os.makedirs(os.path.dirname(CORPUS_PATH), exist_ok=True)
++    with open(CORPUS_PATH, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} corpus cases to {CORPUS_PATH}")
++
++
++if __name__ == "__main__":
++    generate()
+--- a/test/brata_replay_harness.cpp
++++ b/test/brata_replay_harness.cpp
+@@ -0,0 +1,322 @@
++// BRATA replay harness for mcf_graph::add_edge precondition testing.
++//
++// Reads corpus.jsonl, executes each case in a subprocess to detect
++// assertion-failure (SIGABRT) vs normal completion, and writes
++// case_results.jsonl.
++//
++// This harness uses only public API from the base image (pre-patch).
++// It does NOT depend on any functions/types introduced by golden_patch.
++
++#include <algorithm>
++#include <cassert>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <signal.h>
++
++#include <atcoder/mincostflow>
++
++// -----------------------------------------------------------------------
++// Minimal JSON string escape (for writing safe JSONL output)
++// -----------------------------------------------------------------------
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", (unsigned char)c);
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// -----------------------------------------------------------------------
++// Signal name helper
++// -----------------------------------------------------------------------
++static std::string signal_name(int sig) {
++    switch (sig) {
++        case 0: return "EXIT_SUCCESS";
++        case SIGABRT: return "SIGABRT";
++        case SIGSEGV: return "SIGSEGV";
++        case SIGBUS: return "SIGBUS";
++        case SIGILL: return "SIGILL";
++        case SIGFPE: return "SIGFPE";
++        case SIGTERM: return "SIGTERM";
++        default: {
++            char buf[32];
++            snprintf(buf, sizeof(buf), "SIGNAL_%d", sig);
++            return buf;
++        }
++    }
++}
++
++// -----------------------------------------------------------------------
++// Case definition (mirrors corpus JSON fields)
++// -----------------------------------------------------------------------
++struct Case {
++    std::string case_id;
++    int n;
++    int from;
++    int to;
++    long long cap;
++    long long cost;
++    bool expect_abort;
++    std::string boundary_tag;
++    std::string failure_mode;
++};
++
++// -----------------------------------------------------------------------
++// Parse one JSONL line into a Case (minimal parser, no external deps)
++// -----------------------------------------------------------------------
++static Case parse_case(const std::string &line) {
++    Case c;
++    c.n = 0;
++    c.from = 0;
++    c.to = 0;
++    c.cap = 0;
++    c.cost = 0;
++    c.expect_abort = false;
++
++    auto extract_str = [&](const std::string &key) -> std::string {
++        auto pos = line.find("\"" + key + "\":");
++        if (pos == std::string::npos) return "";
++        pos = line.find('"', pos + key.size() + 4);
++        if (pos == std::string::npos) return "";
++        auto end = line.find('"', pos + 1);
++        if (end == std::string::npos) return "";
++        return line.substr(pos + 1, end - pos - 1);
++    };
++    auto extract_int = [&](const std::string &key) -> long long {
++        auto pos = line.find("\"" + key + "\":");
++        if (pos == std::string::npos) return 0;
++        pos = line.find(':', pos) + 1;
++        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++        bool neg = false;
++        if (pos < line.size() && line[pos] == '-') { neg = true; pos++; }
++        long long val = 0;
++        while (pos < line.size() && line[pos] >= '0' && line[pos] <= '9') {
++            val = val * 10 + (line[pos] - '0');
++            pos++;
++        }
++        return neg ? -val : val;
++    };
++    auto extract_bool = [&](const std::string &key) -> bool {
++        auto pos = line.find("\"" + key + "\":");
++        if (pos == std::string::npos) return false;
++        pos = line.find(':', pos) + 1;
++        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++        return (line.substr(pos, 4) == "true");
++    };
++
++    c.case_id = extract_str("case_id");
++    c.n = static_cast<int>(extract_int("n"));
++    c.from = static_cast<int>(extract_int("from"));
++    c.to = static_cast<int>(extract_int("to"));
++    c.cap = extract_int("cap");
++    c.cost = extract_int("cost");
++    c.expect_abort = extract_bool("expect_abort");
++    c.boundary_tag = extract_str("boundary_tag");
++    c.failure_mode = extract_str("failure_mode");
++    return c;
++}
++
++// -----------------------------------------------------------------------
++// Run a single case in a child process.
++// Captures child stderr via pipe to classify abort source.
++// Returns: (signal_or_exit_code, stderr_classification)
++// -----------------------------------------------------------------------
++static std::string classify_stderr(const std::string &text) {
++    if (text.empty()) return "";
++    if (text.find("Assertion `0 <= to && to < _n' failed") != std::string::npos)
++        return "assert_to";
++    if (text.find("Assertion `0 <= from && from < _n' failed") != std::string::npos)
++        return "assert_from";
++    if (text.find("Assertion `0 <= cap' failed") != std::string::npos)
++        return "assert_cap";
++    if (text.find("Assertion `0 <= cost' failed") != std::string::npos)
++        return "assert_cost";
++    if (text.find("heap-buffer-overflow") != std::string::npos)
++        return "asan_oob";
++    if (text.find("AddressSanitizer") != std::string::npos)
++        return "asan_other";
++    if (text.find("Assertion") != std::string::npos)
++        return "assert_other";
++    return "unknown_abort";
++}
++
++static std::pair<int, std::string> run_case_child(const Case &c) {
++    int pipefd[2];
++    if (pipe(pipefd) == -1) {
++        return {-1, "pipe_failed"};
++    }
++
++    pid_t pid = fork();
++    if (pid == -1) {
++        close(pipefd[0]);
++        close(pipefd[1]);
++        return {-1, "fork_failed"};
++    }
++
++    if (pid == 0) {
++        // Child: redirect stderr to pipe write end
++        close(pipefd[0]);
++        dup2(pipefd[1], STDERR_FILENO);
++        close(pipefd[1]);
++
++        atcoder::mcf_graph<long long, long long> g(c.n);
++        g.add_edge(c.from, c.to, c.cap, c.cost);
++        _exit(0);
++    }
++
++    // Parent: close write end, read stderr from child
++    close(pipefd[1]);
++    std::string child_stderr;
++    char buf[4096];
++    ssize_t n;
++    while ((n = read(pipefd[0], buf, sizeof(buf) - 1)) > 0) {
++        buf[n] = '\0';
++        child_stderr += buf;
++    }
++    close(pipefd[0]);
++
++    int status;
++    waitpid(pid, &status, 0);
++
++    int result;
++    if (WIFEXITED(status)) {
++        result = 0;
++    } else if (WIFSIGNALED(status)) {
++        result = WTERMSIG(status);
++    } else {
++        result = -2;
++    }
++
++    std::string classification = classify_stderr(child_stderr);
++    return {result, classification};
++}
++
++// -----------------------------------------------------------------------
++// Write a JSON result line with rich semantic fields
++// -----------------------------------------------------------------------
++static void write_result(std::ostream &out,
++                         const std::string &case_id,
++                         bool ok,
++                         int child_signal,
++                         const std::string &status,
++                         const std::string &abort_source,
++                         bool expect_abort,
++                         const std::string &boundary_tag,
++                         const std::string &failure_mode)
++{
++    out << "{"
++        << "\"case_id\":\"" << json_escape(case_id) << "\","
++        << "\"ok\":" << (ok ? "true" : "false") << ","
++        << "\"exit_code\":" << child_signal << ","
++        << "\"status\":\"" << json_escape(status) << "\","
++        << "\"numeric_outputs\":{"
++        << "\"child_signal\":" << child_signal
++        << "},"
++        << "\"serialized_outputs\":{"
++        << "\"signal_name\":\"" << json_escape(signal_name(child_signal)) << "\","
++        << "\"abort_source\":\"" << json_escape(abort_source) << "\","
++        << "\"boundary_tag\":\"" << json_escape(boundary_tag) << "\","
++        << "\"failure_mode\":\"" << json_escape(failure_mode) << "\","
++        << "\"expect_abort\":" << (expect_abort ? "true" : "false")
++        << "}"
++        << "}\n";
++}
++
++// -----------------------------------------------------------------------
++// Main
++// -----------------------------------------------------------------------
++int main(int argc, char *argv[]) {
++    std::string repo_root = "/home/ac-library";
++    if (const char *env = std::getenv("CONTAINER_REPO")) {
++        repo_root = env;
++    }
++    std::string corpus_path = repo_root + "/brata_corpus/corpus.jsonl";
++    std::string results_path = repo_root + "/brata_results/case_results.jsonl";
++
++    if (argc >= 2) corpus_path = argv[1];
++    if (argc >= 3) results_path = argv[2];
++
++    std::ifstream corpus_file(corpus_path);
++    if (!corpus_file.is_open()) {
++        std::cerr << "ERROR: cannot open corpus: " << corpus_path << std::endl;
++        // Write empty results to avoid framework confusion
++        std::string results_dir = results_path.substr(0, results_path.rfind('/'));
++        std::string mkdir_cmd = "mkdir -p " + results_dir;
++        system(mkdir_cmd.c_str());
++        std::ofstream results_file(results_path);
++        results_file << "[]\n";
++        results_file.close();
++        return 0;
++    }
++
++    std::string results_dir = results_path.substr(0, results_path.rfind('/'));
++    std::string mkdir_cmd = "mkdir -p " + results_dir;
++    system(mkdir_cmd.c_str());
++
++    std::ofstream results_file(results_path);
++    if (!results_file.is_open()) {
++        std::cerr << "ERROR: cannot open results file: " << results_path << std::endl;
++        return 0;
++    }
++
++    std::string line;
++    int total = 0, passed = 0, failed = 0;
++    while (std::getline(corpus_file, line)) {
++        if (line.empty()) continue;
++        Case c = parse_case(line);
++        total++;
++
++        std::pair<int, std::string> child_result = run_case_child(c);
++        int child_signal = child_result.first;
++        std::string abort_source = child_result.second;
++
++        bool actual_abort = (child_signal == SIGABRT);
++        bool ok = (actual_abort == c.expect_abort);
++
++        std::string status;
++        if (ok) {
++            status = "pass";
++            passed++;
++        } else {
++            status = "fail";
++            failed++;
++        }
++
++        write_result(results_file,
++                     c.case_id, ok, child_signal, status,
++                     abort_source,
++                     c.expect_abort,
++                     c.boundary_tag, c.failure_mode);
++    }
++
++    results_file.close();
++
++    std::cerr << "BRATA replay complete: " << total << " total, "
++              << passed << " passed, " << failed << " failed" << std::endl;
++
++    // Always return 0 so framework can read results
++    return 0;
++}
+--- a/test/unittest/CMakeLists.txt
++++ b/test/unittest/CMakeLists.txt
+@@ -102,3 +102,9 @@
+ add_executable(UtilsMathTest utils/math_test.cpp)
+ target_link_libraries(UtilsMathTest gtest gtest_main)
+ gtest_discover_tests(UtilsMathTest)
++
++# BRATA harness for mcf_graph precondition testing
++add_executable(BrataMcfGraphHarness ../brata_replay_harness.cpp)
++target_link_libraries(BrataMcfGraphHarness gtest gtest_main)
++target_include_directories(BrataMcfGraphHarness PRIVATE ../../)
++

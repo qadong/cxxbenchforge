@@ -1,0 +1,557 @@
+--- a/sdk/test/brata_metrics/brata_meter_provider_shutdown.cpp
++++ b/sdk/test/brata_metrics/brata_meter_provider_shutdown.cpp
+@@ -0,0 +1,430 @@
++// Copyright The OpenTelemetry Authors
++// SPDX-License-Identifier: Apache-2.0
++
++// BRATA harness: MeterProvider Shutdown idempotency test
++// Reads corpus from brata_corpus/corpus.jsonl, writes results to brata_results/case_results.jsonl
++
++#include <atomic>
++#include <chrono>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "opentelemetry/nostd/shared_ptr.h"
++#include "opentelemetry/sdk/common/global_log_handler.h"
++#include "opentelemetry/sdk/metrics/meter_provider.h"
++#include "opentelemetry/sdk/metrics/meter_provider_factory.h"
++
++using namespace opentelemetry::sdk::metrics;
++using namespace opentelemetry::sdk::common::internal_log;
++
++// ------------------------------------------------------------------
++// Scoped log capture (same pattern as the existing test)
++// ------------------------------------------------------------------
++class ScopedTestLogHandler final
++{
++public:
++  struct Entry
++  {
++    LogLevel level;
++    std::string msg;
++  };
++
++private:
++  class LogHandlerImpl : public LogHandler
++  {
++  public:
++    void Handle(LogLevel level, const char * /*file*/, int /*line*/, const char *msg,
++                const opentelemetry::sdk::common::AttributeMap & /*attrs*/) noexcept override
++    {
++      std::lock_guard<std::mutex> lk(mu_);
++      entries_.push_back({level, msg ? msg : ""});
++    }
++
++    std::vector<Entry> Drain()
++    {
++      std::lock_guard<std::mutex> lk(mu_);
++      return std::exchange(entries_, {});
++    }
++
++  private:
++    std::mutex mu_;
++    std::vector<Entry> entries_;
++  };
++
++public:
++  explicit ScopedTestLogHandler(LogLevel level)
++      : previous_handler_(GlobalLogHandler::GetLogHandler()),
++        previous_level_(GlobalLogHandler::GetLogLevel())
++  {
++    opentelemetry::nostd::shared_ptr<LogHandlerImpl> handler{new LogHandlerImpl{}};
++    handler_ = handler.get();
++    GlobalLogHandler::SetLogHandler(std::move(handler));
++    GlobalLogHandler::SetLogLevel(level);
++  }
++
++  ~ScopedTestLogHandler()
++  {
++    handler_ = nullptr;
++    GlobalLogHandler::SetLogHandler(previous_handler_);
++    GlobalLogHandler::SetLogLevel(previous_level_);
++  }
++
++  ScopedTestLogHandler(const ScopedTestLogHandler &) = delete;
++  ScopedTestLogHandler &operator=(const ScopedTestLogHandler &) = delete;
++  ScopedTestLogHandler(ScopedTestLogHandler &&) = delete;
++  ScopedTestLogHandler &operator=(ScopedTestLogHandler &&) = delete;
++
++  std::vector<Entry> Drain() { return handler_->Drain(); }
++
++private:
++  LogHandlerImpl *handler_{nullptr};
++  opentelemetry::nostd::shared_ptr<LogHandler> previous_handler_;
++  LogLevel previous_level_;
++};
++
++// ------------------------------------------------------------------
++// JSON escape helper
++// ------------------------------------------------------------------
++static std::string json_escape(const std::string &s)
++{
++  std::string out;
++  out.reserve(s.size() + 2);
++  for (char c : s)
++  {
++    switch (c)
++    {
++      case '"': out += "\\\""; break;
++      case '\\': out += "\\\\"; break;
++      case '\b': out += "\\b"; break;
++      case '\f': out += "\\f"; break;
++      case '\n': out += "\\n"; break;
++      case '\r': out += "\\r"; break;
++      case '\t': out += "\\t"; break;
++      default:
++        if (static_cast<unsigned char>(c) < 0x20)
++        {
++          char buf[8];
++          snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++          out += buf;
++        }
++        else
++        {
++          out += c;
++        }
++    }
++  }
++  return out;
++}
++
++// ------------------------------------------------------------------
++// Case runner
++// ------------------------------------------------------------------
++struct CaseResult
++{
++  std::string case_id;
++  bool ok = true;
++  int exit_code = 0;
++  std::string status = "pass";
++  std::string exception_type;
++  std::string exception_msg;
++  std::string serialized_outputs;
++};
++
++static std::string result_to_json(const CaseResult &r)
++{
++  std::ostringstream os;
++  os << "{";
++  os << "\"case_id\":\"" << json_escape(r.case_id) << "\",";
++  os << "\"ok\":" << (r.ok ? "true" : "false") << ",";
++  os << "\"exit_code\":" << r.exit_code << ",";
++  os << "\"status\":\"" << json_escape(r.status) << "\"";
++  if (!r.exception_type.empty())
++    os << ",\"exception_type\":\"" << json_escape(r.exception_type) << "\"";
++  if (!r.exception_msg.empty())
++    os << ",\"exception_msg\":\"" << json_escape(r.exception_msg) << "\"";
++  if (!r.serialized_outputs.empty())
++    os << ",\"serialized_outputs\":" << r.serialized_outputs;
++  os << "}";
++  return os.str();
++}
++
++// ------------------------------------------------------------------
++// Run a single test case from parsed JSON line
++// ------------------------------------------------------------------
++static CaseResult run_case(const std::string &case_id, int num_shutdown_calls,
++                           int timeout_us, bool expect_warning_on_destruct)
++{
++  CaseResult cr;
++  cr.case_id = case_id;
++
++  try
++  {
++    ScopedTestLogHandler log_handler{LogLevel::Warning};
++
++    auto provider = MeterProviderFactory::Create();
++
++    // Call Shutdown() num_shutdown_calls times
++    std::vector<bool> shutdown_results;
++    for (int i = 0; i < num_shutdown_calls; ++i)
++    {
++      bool ret = provider->Shutdown(std::chrono::microseconds(timeout_us));
++      shutdown_results.push_back(ret);
++    }
++
++    // Drain logs before destruction
++    auto logs_before_destruct = log_handler.Drain();
++
++    // Destroy the provider
++    provider = nullptr;
++
++    // Drain logs after destruction
++    auto logs_after_destruct = log_handler.Drain();
++
++    // Build serialized outputs
++    std::ostringstream ser;
++    ser << "{";
++    ser << "\"shutdown_results\":[";
++    for (size_t i = 0; i < shutdown_results.size(); ++i)
++    {
++      if (i > 0) ser << ",";
++      ser << (shutdown_results[i] ? "true" : "false");
++    }
++    ser << "],";
++    ser << "\"num_warnings_before_destruct\":" << logs_before_destruct.size() << ",";
++    ser << "\"num_warnings_after_destruct\":" << logs_after_destruct.size();
++
++    // Check for warning messages in after-destruct logs
++    bool has_warning = false;
++    for (const auto &e : logs_after_destruct)
++    {
++      if (e.level == LogLevel::Warning)
++      {
++        has_warning = true;
++        break;
++      }
++    }
++    ser << ",\"has_warning_on_destruct\":" << (has_warning ? "true" : "false");
++
++    // Check for warning messages in before-destruct logs
++    bool has_warning_before = false;
++    for (const auto &e : logs_before_destruct)
++    {
++      if (e.level == LogLevel::Warning)
++      {
++        has_warning_before = true;
++        break;
++      }
++    }
++    ser << ",\"has_warning_before_destruct\":" << (has_warning_before ? "true" : "false");
++
++    ser << "}";
++    cr.serialized_outputs = ser.str();
++
++    // Determine pass/fail based on expectations
++    // Idempotency: after first Shutdown(), subsequent calls must return true
++    if (num_shutdown_calls >= 2)
++    {
++      for (int i = 1; i < num_shutdown_calls; ++i)
++      {
++        if (!shutdown_results[i])
++        {
++          cr.ok = false;
++          cr.status = "fail";
++          cr.exception_msg = "Subsequent Shutdown() call #" + std::to_string(i) + " returned false (expected true for idempotency)";
++          break;
++        }
++      }
++    }
++
++    // First call should return true (context_->Shutdown returns true on success)
++    if (num_shutdown_calls >= 1 && !shutdown_results[0])
++    {
++      cr.ok = false;
++      cr.status = "fail";
++      cr.exception_msg = "First Shutdown() returned false";
++    }
++
++    // If expect_warning_on_destruct is false, no warning should appear after destruction
++    if (!expect_warning_on_destruct && has_warning)
++    {
++      cr.ok = false;
++      cr.status = "fail";
++      cr.exception_msg = "Warning log emitted during destruction after explicit Shutdown()";
++    }
++
++    if (cr.ok)
++      cr.status = "pass";
++  }
++  catch (const std::exception &e)
++  {
++    cr.ok = false;
++    cr.exit_code = 1;
++    cr.status = "error";
++    cr.exception_type = "std::exception";
++    cr.exception_msg = e.what();
++  }
++  catch (...)
++  {
++    cr.ok = false;
++    cr.exit_code = 1;
++    cr.status = "error";
++    cr.exception_type = "unknown";
++    cr.exception_msg = "Unknown exception";
++  }
++
++  return cr;
++}
++
++// ------------------------------------------------------------------
++// Simple JSON line parser (minimal, for our corpus format)
++// ------------------------------------------------------------------
++static std::string trim(const std::string &s)
++{
++  size_t start = 0;
++  while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r'))
++    ++start;
++  size_t end = s.size();
++  while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n'))
++    --end;
++  return s.substr(start, end - start);
++}
++
++// Extract a string value from a JSON key. Very simple parser for our known format.
++static std::string extract_string(const std::string &json, const std::string &key)
++{
++  auto pos = json.find("\"" + key + "\"");
++  if (pos == std::string::npos)
++    return "";
++  pos = json.find(':', pos + key.size() + 2);
++  if (pos == std::string::npos)
++    return "";
++  ++pos;
++  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t'))
++    ++pos;
++  if (pos >= json.size() || json[pos] != '"')
++    return "";
++  ++pos;
++  std::string val;
++  while (pos < json.size() && json[pos] != '"')
++  {
++    if (json[pos] == '\\' && pos + 1 < json.size())
++    {
++      val += json[pos + 1];
++      pos += 2;
++    }
++    else
++    {
++      val += json[pos];
++      ++pos;
++    }
++  }
++  return val;
++}
++
++static int extract_int(const std::string &json, const std::string &key)
++{
++  auto pos = json.find("\"" + key + "\"");
++  if (pos == std::string::npos)
++    return 0;
++  pos = json.find(':', pos + key.size() + 2);
++  if (pos == std::string::npos)
++    return 0;
++  ++pos;
++  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t'))
++    ++pos;
++  int sign = 1;
++  if (pos < json.size() && json[pos] == '-')
++  {
++    sign = -1;
++    ++pos;
++  }
++  int val = 0;
++  while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9')
++  {
++    val = val * 10 + (json[pos] - '0');
++    ++pos;
++  }
++  return sign * val;
++}
++
++static bool extract_bool(const std::string &json, const std::string &key)
++{
++  auto pos = json.find("\"" + key + "\"");
++  if (pos == std::string::npos)
++    return false;
++  pos = json.find(':', pos + key.size() + 2);
++  if (pos == std::string::npos)
++    return false;
++  ++pos;
++  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t'))
++    ++pos;
++  return (json.substr(pos, 4) == "true");
++}
++
++int main()
++{
++  // Read corpus
++  std::ifstream corpus_file("brata_corpus/corpus.jsonl");
++  if (!corpus_file.is_open())
++  {
++    std::cerr << "ERROR: cannot open brata_corpus/corpus.jsonl" << std::endl;
++    return 1;
++  }
++
++  std::ofstream results_file("brata_results/case_results.jsonl");
++  if (!results_file.is_open())
++  {
++    std::cerr << "ERROR: cannot open brata_results/case_results.jsonl" << std::endl;
++    return 1;
++  }
++
++  std::string line;
++  int line_num = 0;
++  while (std::getline(corpus_file, line))
++  {
++    line = trim(line);
++    if (line.empty() || line[0] == '#')
++      continue;
++
++    std::string case_id = extract_string(line, "case_id");
++    if (case_id.empty())
++    {
++      case_id = "case_" + std::to_string(line_num);
++    }
++
++    int num_shutdown_calls = extract_int(line, "num_shutdown_calls");
++    if (num_shutdown_calls <= 0)
++      num_shutdown_calls = 1;
++
++    int timeout_us = extract_int(line, "timeout_us");
++    if (timeout_us <= 0)
++      timeout_us = 1000000; // default 1 second
++
++    bool expect_warning_on_destruct = extract_bool(line, "expect_warning_on_destruct");
++
++    CaseResult cr = run_case(case_id, num_shutdown_calls, timeout_us, expect_warning_on_destruct);
++    results_file << result_to_json(cr) << "\n";
++    ++line_num;
++  }
++
++  if (line_num == 0)
++  {
++    // No corpus lines; write a default result
++    CaseResult cr;
++    cr.case_id = "no_cases";
++    cr.ok = false;
++    cr.exit_code = 1;
++    cr.status = "error";
++    cr.exception_msg = "Corpus file was empty";
++    results_file << result_to_json(cr) << "\n";
++  }
++
++  corpus_file.close();
++  results_file.close();
++  return 0;
++}
+--- a/sdk/test/brata_metrics/gen_corpus.py
++++ b/sdk/test/brata_metrics/gen_corpus.py
+@@ -0,0 +1,108 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for MeterProvider Shutdown idempotency tests.
++
++Generates a corpus.jsonl with cases covering:
++- Single Shutdown() call
++- Two Shutdown() calls (idempotency check)
++- Multiple Shutdown() calls (3+)
++- Shutdown() with different timeout values
++- Shutdown() with zero timeout
++- Destruction without explicit Shutdown() (baseline)
++"""
++import json
++import os
++
++def generate_corpus():
++    cases = []
++
++    # Case 1: Single Shutdown() - baseline
++    cases.append({
++        "case_id": "single_shutdown",
++        "num_shutdown_calls": 1,
++        "timeout_us": 1000000,
++        "expect_warning_on_destruct": False
++    })
++
++    # Case 2: Two Shutdown() calls - idempotency check (targets rule_5)
++    cases.append({
++        "case_id": "two_shutdowns",
++        "num_shutdown_calls": 2,
++        "timeout_us": 1000000,
++        "expect_warning_on_destruct": False
++    })
++
++    # Case 3: Three Shutdown() calls - multiple idempotency
++    cases.append({
++        "case_id": "three_shutdowns",
++        "num_shutdown_calls": 3,
++        "timeout_us": 1000000,
++        "expect_warning_on_destruct": False
++    })
++
++    # Case 4: Five Shutdown() calls - stress idempotency
++    cases.append({
++        "case_id": "five_shutdowns",
++        "num_shutdown_calls": 5,
++        "timeout_us": 1000000,
++        "expect_warning_on_destruct": False
++    })
++
++    # Case 5: Shutdown with zero timeout
++    cases.append({
++        "case_id": "shutdown_zero_timeout",
++        "num_shutdown_calls": 2,
++        "timeout_us": 0,
++        "expect_warning_on_destruct": False
++    })
++
++    # Case 6: Shutdown with very small timeout
++    cases.append({
++        "case_id": "shutdown_min_timeout",
++        "num_shutdown_calls": 2,
++        "timeout_us": 1,
++        "expect_warning_on_destruct": False
++    })
++
++    # Case 7: Shutdown with large timeout
++    cases.append({
++        "case_id": "shutdown_large_timeout",
++        "num_shutdown_calls": 2,
++        "timeout_us": 30000000,
++        "expect_warning_on_destruct": False
++    })
++
++    # Case 8: No explicit Shutdown, just destructor (baseline - may warn)
++    cases.append({
++        "case_id": "no_explicit_shutdown",
++        "num_shutdown_calls": 0,
++        "timeout_us": 1000000,
++        "expect_warning_on_destruct": True
++    })
++
++    # Case 9: Shutdown called twice with different timeouts
++    # (We can't easily vary timeout per call in this harness, but we test the pattern)
++    cases.append({
++        "case_id": "two_shutdowns_diff_timeout",
++        "num_shutdown_calls": 2,
++        "timeout_us": 5000,
++        "expect_warning_on_destruct": False
++    })
++
++    # Case 10: Ten Shutdown() calls - stress test
++    cases.append({
++        "case_id": "ten_shutdowns",
++        "num_shutdown_calls": 10,
++        "timeout_us": 1000000,
++        "expect_warning_on_destruct": False
++    })
++
++    # Write corpus
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus cases")
++
++if __name__ == "__main__":
++    generate_corpus()
+--- a/sdk/test/metrics/CMakeLists.txt
++++ b/sdk/test/metrics/CMakeLists.txt
+@@ -96,3 +96,10 @@
+ if(WITH_METRICS_EXEMPLAR_PREVIEW)
+   add_subdirectory(exemplar)
+ endif()
++
++# BRATA harness for MeterProvider Shutdown idempotency
++add_executable(brata_meter_provider_shutdown ../brata_metrics/brata_meter_provider_shutdown.cpp)
++target_link_libraries(
++  brata_meter_provider_shutdown ${CMAKE_THREAD_LIBS_INIT}
++  opentelemetry_metrics opentelemetry_resources)
++

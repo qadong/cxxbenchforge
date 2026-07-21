@@ -1,0 +1,444 @@
+--- a/test/extension/dynamic_image/CMakeLists.txt
++++ b/test/extension/dynamic_image/CMakeLists.txt
+@@ -25,3 +25,14 @@
+   unset(_target)
+   unset(_test)
+ endforeach()
++
++# BRATA harness for any_image rvalue construction test
++add_executable(test_ext_dynamic_image_brata_harness
++    brata_harness.cpp)
++target_link_libraries(test_ext_dynamic_image_brata_harness
++    PRIVATE
++        gil_compile_options
++        gil_include_directories
++        gil_dependencies)
++target_compile_definitions(test_ext_dynamic_image_brata_harness PRIVATE BOOST_GIL_USE_CONCEPT_CHECK)
++add_test(NAME t_ext_dynamic_image_brata_harness COMMAND test_ext_dynamic_image_brata_harness)
+--- a/tests/extension/dynamic_image/brata_gen_corpus.py
++++ b/tests/extension/dynamic_image/brata_gen_corpus.py
+@@ -0,0 +1,78 @@
++#!/usr/bin/env python3
++"""Generate corpus for any_image rvalue construction test.
++
++Each case specifies:
++  - image_type: one of the supported concrete image types
++  - width, height: dimensions
++  - channel_value: fill value for pixels
++  - use_const_rvalue: 0 for non-const rvalue, 1 for const rvalue
++
++Output: JSONL to brata_corpus/corpus.jsonl
++"""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++# Image types that are available in the base codebase
++IMAGE_TYPES = [
++    "gray8_image_t",
++    "gray16_image_t",
++    "gray32_image_t",
++    "rgb8_image_t",
++    "rgb16_image_t",
++    "rgb32_image_t",
++    "rgba8_image_t",
++]
++
++# Boundary-focused dimension families
++DIMENSIONS = [
++    (0, 0),     # zero-sized
++    (1, 1),     # single pixel
++    (2, 3),     # small non-square
++    (4, 4),     # small square
++    (10, 1),    # wide but short
++    (1, 10),    # tall but narrow
++    (16, 16),   # moderate
++    (64, 64),   # larger
++]
++
++# Channel fill values covering boundaries
++CHANNEL_VALUES = [0, 1, 127, 128, 255]
++
++def main():
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++    case_id = 0
++    with open(CORPUS_FILE, "w") as f:
++        for img_type in IMAGE_TYPES:
++            for w, h in DIMENSIONS:
++                for val in CHANNEL_VALUES:
++                    # Non-const rvalue case (tests the move constructor)
++                    case = {
++                        "case_id": f"case_{case_id}",
++                        "image_type": img_type,
++                        "width": w,
++                        "height": h,
++                        "channel_value": val,
++                        "use_const_rvalue": 0,
++                    }
++                    f.write(json.dumps(case) + "\n")
++                    case_id += 1
++
++                    # Const rvalue case (tests the const&& constructor path)
++                    case = {
++                        "case_id": f"case_{case_id}",
++                        "image_type": img_type,
++                        "width": w,
++                        "height": h,
++                        "channel_value": val,
++                        "use_const_rvalue": 1,
++                    }
++                    f.write(json.dumps(case) + "\n")
++                    case_id += 1
++
++    print(f"Generated {case_id} cases to {CORPUS_FILE}")
++
++if __name__ == "__main__":
++    main()
+--- a/tests/extension/dynamic_image/brata_harness.cpp
++++ b/tests/extension/dynamic_image/brata_harness.cpp
+@@ -0,0 +1,343 @@
++//
++// Copyright 2024
++//
++// Distributed under the Boost Software License, Version 1.0
++// See accompanying file LICENSE_1_0.txt or copy at
++// http://www.boost.org/LICENSE_1_0.txt
++//
++// BRATA replay harness: tests any_image construction from rvalue concrete images.
++// Reads corpus from brata_corpus/corpus.jsonl, writes results to brata_results/case_results.jsonl.
++//
++#include <boost/gil.hpp>
++#include <boost/gil/extension/dynamic_image/any_image.hpp>
++
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <map>
++
++// Helper: create an image filled with a constant channel value
++// (copied from test/core/image/test_fixture.hpp to avoid include path issues)
++namespace {
++
++template <typename Image>
++Image create_image(std::ptrdiff_t size_x, std::ptrdiff_t size_y, int channel_value)
++{
++    using pixel_t = typename Image::value_type;
++    using channel_t = typename boost::gil::channel_type<pixel_t>::type;
++
++    Image out(size_x, size_y);
++    boost::gil::for_each_pixel(boost::gil::view(out), [&channel_value](pixel_t& p) {
++        boost::gil::static_fill(p, static_cast<channel_t>(channel_value));
++    });
++    return out;
++}
++
++} // anonymous namespace
++
++// ---------------------------------------------------------------------------
++// JSON helpers (minimal, safe)
++// ---------------------------------------------------------------------------
++static std::string json_escape(std::string const& s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s)
++    {
++        switch (c)
++        {
++        case '"':  out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b";  break;
++        case '\f': out += "\\f";  break;
++        case '\n': out += "\\n";  break;
++        case '\r': out += "\\r";  break;
++        case '\t': out += "\\t";  break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20)
++            {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
++                out += buf;
++            }
++            else
++            {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++static std::string json_string(std::string const& s)
++{
++    return "\"" + json_escape(s) + "\"";
++}
++
++// ---------------------------------------------------------------------------
++// Corpus case
++// ---------------------------------------------------------------------------
++struct Case
++{
++    std::string case_id;
++    std::string image_type;
++    std::ptrdiff_t width;
++    std::ptrdiff_t height;
++    int channel_value;
++    bool use_const_rvalue;
++};
++
++static bool parse_case(std::string const& line, Case& c)
++{
++    auto find_str = [&](std::string const& key) -> std::string {
++        auto pos = line.find("\"" + key + "\"");
++        if (pos == std::string::npos) return "";
++        auto colon = line.find(':', pos);
++        if (colon == std::string::npos) return "";
++        auto start = line.find('"', colon);
++        if (start == std::string::npos) return "";
++        auto end = line.find('"', start + 1);
++        if (end == std::string::npos) return "";
++        return line.substr(start + 1, end - start - 1);
++    };
++    auto find_int = [&](std::string const& key) -> long long {
++        auto pos = line.find("\"" + key + "\"");
++        if (pos == std::string::npos) return -1;
++        auto colon = line.find(':', pos);
++        if (colon == std::string::npos) return -1;
++        auto start = line.find_first_of("0123456789-", colon);
++        if (start == std::string::npos) return -1;
++        auto end = line.find_first_not_of("0123456789-", start);
++        return std::stoll(line.substr(start, end - start));
++    };
++
++    c.case_id = find_str("case_id");
++    c.image_type = find_str("image_type");
++    c.width = static_cast<std::ptrdiff_t>(find_int("width"));
++    c.height = static_cast<std::ptrdiff_t>(find_int("height"));
++    c.channel_value = static_cast<int>(find_int("channel_value"));
++    c.use_const_rvalue = (find_int("use_const_rvalue") == 1);
++
++    return !c.case_id.empty() && !c.image_type.empty();
++}
++
++// ---------------------------------------------------------------------------
++// Test helper: run a single test case for a given image type
++// ---------------------------------------------------------------------------
++template <typename Image>
++bool test_rvalue_construct(std::ptrdiff_t w, std::ptrdiff_t h, int val,
++                           bool use_const_rvalue,
++                           std::ptrdiff_t& out_dim_x, std::ptrdiff_t& out_dim_y,
++                           std::ptrdiff_t& out_src_after_x, std::ptrdiff_t& out_src_after_y,
++                           std::string& error_msg)
++{
++    using namespace boost::gil;
++
++    try
++    {
++        Image img = create_image<Image>(w, h, val);
++
++        if (use_const_rvalue)
++        {
++            // Construct from a const rvalue
++            Image const& const_ref = img;
++            any_image<Image> ai = std::move(const_ref);  // const Image&&
++
++            auto dst_dims = ai.dimensions();
++            out_dim_x = dst_dims.x;
++            out_dim_y = dst_dims.y;
++            out_src_after_x = img.dimensions().x;
++            out_src_after_y = img.dimensions().y;
++
++            if (dst_dims.x != w || dst_dims.y != h)
++            {
++                std::ostringstream oss;
++                oss << "const-rvalue: dim mismatch: expected ("
++                    << w << "," << h << ") got (" << dst_dims.x << "," << dst_dims.y << ")";
++                error_msg = oss.str();
++                return false;
++            }
++
++            return true;
++        }
++        else
++        {
++            // Construct from a non-const rvalue (the key operation)
++            any_image<Image> ai = std::move(img);
++
++            auto dst_dims = ai.dimensions();
++            out_dim_x = dst_dims.x;
++            out_dim_y = dst_dims.y;
++            out_src_after_x = img.dimensions().x;
++            out_src_after_y = img.dimensions().y;
++
++            if (dst_dims.x != w || dst_dims.y != h)
++            {
++                std::ostringstream oss;
++                oss << "dim mismatch: expected (" << w << "," << h
++                    << ") got (" << dst_dims.x << "," << dst_dims.y << ")";
++                error_msg = oss.str();
++                return false;
++            }
++
++            // Check source is moved-from (dimensions should be 0x0 after a proper move)
++            if (w > 0 && h > 0)
++            {
++                if (img.dimensions().x != 0 || img.dimensions().y != 0)
++                {
++                    std::ostringstream oss;
++                    oss << "source not moved-from: before (" << w << "," << h
++                        << ") after (" << img.dimensions().x << "," << img.dimensions().y << ")";
++                    error_msg = oss.str();
++                    return false;
++                }
++            }
++
++            return true;
++        }
++    }
++    catch (std::exception const& e)
++    {
++        error_msg = std::string("exception: ") + e.what();
++        return false;
++    }
++    catch (...)
++    {
++        error_msg = "unknown exception";
++        return false;
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Main
++// ---------------------------------------------------------------------------
++int main()
++{
++    std::system("mkdir -p brata_results");
++
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open())
++    {
++        std::cerr << "ERROR: cannot open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results("brata_results/case_results.jsonl");
++    if (!results.is_open())
++    {
++        std::cerr << "ERROR: cannot open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int total = 0;
++    int passed = 0;
++    int failed = 0;
++
++    while (std::getline(corpus, line))
++    {
++        if (line.empty()) continue;
++
++        Case c;
++        if (!parse_case(line, c))
++        {
++            std::cerr << "WARN: skipping unparseable line: " << line << std::endl;
++            continue;
++        }
++
++        total++;
++
++        bool ok = false;
++        std::string error_msg;
++        std::ptrdiff_t dim_x = 0;
++        std::ptrdiff_t dim_y = 0;
++        std::ptrdiff_t src_after_x = -1;
++        std::ptrdiff_t src_after_y = -1;
++
++        if (c.image_type == "gray8_image_t")
++        {
++            ok = test_rvalue_construct<boost::gil::gray8_image_t>(
++                c.width, c.height, c.channel_value, c.use_const_rvalue,
++                dim_x, dim_y, src_after_x, src_after_y, error_msg);
++        }
++        else if (c.image_type == "gray16_image_t")
++        {
++            ok = test_rvalue_construct<boost::gil::gray16_image_t>(
++                c.width, c.height, c.channel_value, c.use_const_rvalue,
++                dim_x, dim_y, src_after_x, src_after_y, error_msg);
++        }
++        else if (c.image_type == "gray32_image_t")
++        {
++            ok = test_rvalue_construct<boost::gil::gray32_image_t>(
++                c.width, c.height, c.channel_value, c.use_const_rvalue,
++                dim_x, dim_y, src_after_x, src_after_y, error_msg);
++        }
++        else if (c.image_type == "rgb8_image_t")
++        {
++            ok = test_rvalue_construct<boost::gil::rgb8_image_t>(
++                c.width, c.height, c.channel_value, c.use_const_rvalue,
++                dim_x, dim_y, src_after_x, src_after_y, error_msg);
++        }
++        else if (c.image_type == "rgb16_image_t")
++        {
++            ok = test_rvalue_construct<boost::gil::rgb16_image_t>(
++                c.width, c.height, c.channel_value, c.use_const_rvalue,
++                dim_x, dim_y, src_after_x, src_after_y, error_msg);
++        }
++        else if (c.image_type == "rgb32_image_t")
++        {
++            ok = test_rvalue_construct<boost::gil::rgb32_image_t>(
++                c.width, c.height, c.channel_value, c.use_const_rvalue,
++                dim_x, dim_y, src_after_x, src_after_y, error_msg);
++        }
++        else if (c.image_type == "rgba8_image_t")
++        {
++            ok = test_rvalue_construct<boost::gil::rgba8_image_t>(
++                c.width, c.height, c.channel_value, c.use_const_rvalue,
++                dim_x, dim_y, src_after_x, src_after_y, error_msg);
++        }
++        else
++        {
++            error_msg = "unknown image_type: " + c.image_type;
++        }
++
++        // Build result JSON with rich semantic fields
++        std::ostringstream result_json;
++        result_json << "{";
++        result_json << json_string("case_id") << ":" << json_string(c.case_id) << ",";
++        result_json << json_string("ok") << ":" << (ok ? "true" : "false") << ",";
++        result_json << json_string("exit_code") << ":" << (ok ? "0" : "1") << ",";
++        result_json << json_string("status") << ":" << json_string(ok ? "pass" : "fail") << ",";
++        result_json << json_string("image_type") << ":" << json_string(c.image_type) << ",";
++        result_json << json_string("width") << ":" << c.width << ",";
++        result_json << json_string("height") << ":" << c.height << ",";
++        result_json << json_string("dimensions_x") << ":" << dim_x << ",";
++        result_json << json_string("dimensions_y") << ":" << dim_y << ",";
++        result_json << json_string("src_after_x") << ":" << src_after_x << ",";
++        result_json << json_string("src_after_y") << ":" << src_after_y << ",";
++        result_json << json_string("use_const_rvalue") << ":" << (c.use_const_rvalue ? "1" : "0");
++        if (!error_msg.empty())
++        {
++            result_json << "," << json_string("error_msg") << ":" << json_string(error_msg);
++        }
++        result_json << "}";
++
++        results << result_json.str() << "\n";
++
++        if (ok)
++            passed++;
++        else
++            failed++;
++    }
++
++    corpus.close();
++    results.close();
++
++    std::cout << "Total: " << total << " Passed: " << passed << " Failed: " << failed << std::endl;
++
++    // Always exit 0 so the framework can compare case_results.jsonl
++    // Failures are encoded in the JSON output (ok, status, error_msg fields)
++    return 0;
++}

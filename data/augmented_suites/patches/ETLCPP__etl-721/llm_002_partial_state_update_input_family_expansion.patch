@@ -1,0 +1,866 @@
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,100 @@
++#!/usr/bin/env python3
++"""
++BRATA corpus generator for intrusive_list::iterator operator-> semantic test.
++
++Generates a corpus of test cases covering:
++  - intrusive_list iterator operator-> (primary target - detects the bug)
++  - intrusive_list const_iterator operator->
++  - intrusive_forward_list iterator operator->
++  - intrusive_forward_list const_iterator operator->
++  - Multiple elements
++  - Single element
++  - Boundary: empty list (iterator == end, but we don't dereference end)
++  - Boundary: single element list
++  - Boundary: many elements
++
++The key test uses a type with overloaded operator&() to distinguish
++the buggy implementation (which dereferences before returning, calling
++the overloaded operator&) from the correct implementation (which returns
++the raw pointer directly).
++"""
++
++import json
++import os
++
++def generate_corpus():
++    """Generate the corpus JSONL file."""
++    corpus_dir = "brata_corpus"
++    os.makedirs(corpus_dir, exist_ok=True)
++
++    corpus_path = os.path.join(corpus_dir, "corpus.jsonl")
++    cases = []
++
++    # Case 1: intrusive_list iterator operator-> with two elements
++    # This is the primary test that detects the bug.
++    # With a type that has overloaded operator&(), the buggy implementation
++    # returns &dummy instead of the actual node address.
++    cases.append({
++        "case_id": "intrusive_list_arrow_two_elements",
++        "test_type": "intrusive_list_arrow",
++        "description": "intrusive_list iterator operator-> with two elements and overloaded operator&",
++        "boundary": "nominal",
++        "failure_mode": "operator&_called_instead_of_raw_pointer"
++    })
++
++    # Case 2: intrusive_list const_iterator operator-> with two elements
++    cases.append({
++        "case_id": "intrusive_list_const_arrow_two_elements",
++        "test_type": "intrusive_list_const_arrow",
++        "description": "intrusive_list const_iterator operator-> with two elements",
++        "boundary": "nominal",
++        "failure_mode": "const_iterator_wrong_pointer"
++    })
++
++    # Case 3: intrusive_forward_list iterator operator->
++    cases.append({
++        "case_id": "intrusive_fwd_list_arrow_two_elements",
++        "test_type": "intrusive_forward_list_arrow",
++        "description": "intrusive_forward_list iterator operator-> with two elements",
++        "boundary": "nominal",
++        "failure_mode": "forward_list_wrong_pointer"
++    })
++
++    # Case 4: intrusive_forward_list const_iterator operator->
++    cases.append({
++        "case_id": "intrusive_fwd_list_const_arrow_two_elements",
++        "test_type": "intrusive_forward_list_const_arrow",
++        "description": "intrusive_forward_list const_iterator operator-> with two elements",
++        "boundary": "nominal",
++        "failure_mode": "forward_list_const_wrong_pointer"
++    })
++
++    # Case 5: intrusive_list iterator operator-> with multiple elements (3)
++    cases.append({
++        "case_id": "intrusive_list_arrow_multiple",
++        "test_type": "intrusive_list_arrow_multiple",
++        "description": "intrusive_list iterator operator-> with three elements",
++        "boundary": "multiple_elements",
++        "failure_mode": "operator&_called_on_any_element"
++    })
++
++    # Case 6: intrusive_list iterator operator-> with single element
++    # Boundary: minimal non-empty list
++    cases.append({
++        "case_id": "intrusive_list_arrow_single",
++        "test_type": "intrusive_list_arrow_single",
++        "description": "intrusive_list iterator operator-> with single element",
++        "boundary": "singleton",
++        "failure_mode": "operator&_called_on_single_element"
++    })
++
++    # Write corpus
++    with open(corpus_path, 'w') as f:
++        for case in cases:
++            f.write(json.dumps(case) + '\n')
++
++    print(f"Generated {len(cases)} corpus cases to {corpus_path}")
++    return 0
++
++if __name__ == "__main__":
++    exit(generate_corpus())
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,613 @@
++/******************************************************************************
++The MIT License(MIT)
++
++Embedded Template Library.
++https://github.com/ETLCPP/etl
++https://www.etlcpp.com
++
++Copyright(c) 2016 John Wellbelove
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files(the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and / or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions :
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++******************************************************************************/
++
++/// BRATA shared-corpus replay harness for intrusive_list::iterator operator->
++///
++/// Tests the contract: iter.operator->() == &(*iter)
++/// Uses a type with overloaded operator&() to distinguish the buggy
++/// implementation (which dereferences first, calling the overloaded operator&)
++/// from the correct implementation (which returns the raw pointer directly).
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <sstream>
++
++#include "etl/intrusive_list.h"
++#include "etl/intrusive_forward_list.h"
++
++//------------------------------------------------------------------------------
++// JSON escape helper for writing valid JSONL output
++//------------------------------------------------------------------------------
++static std::string json_escape(const std::string& s)
++{
++  std::string out;
++  out.reserve(s.size() + 8);
++  for (std::size_t i = 0; i < s.size(); ++i)
++  {
++    char c = s[i];
++    switch (c)
++    {
++      case '"':  out += "\\\""; break;
++      case '\\': out += "\\\\"; break;
++      case '\b': out += "\\b";  break;
++      case '\f': out += "\\f";  break;
++      case '\n': out += "\\n";  break;
++      case '\r': out += "\\r";  break;
++      case '\t': out += "\\t";  break;
++      default:
++        if (static_cast<unsigned char>(c) < 0x20)
++        {
++          char buf[8];
++          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++          out += buf;
++        }
++        else
++        {
++          out += c;
++        }
++    }
++  }
++  return out;
++}
++
++//------------------------------------------------------------------------------
++// A type with overloaded operator&() that returns a distinguishable sentinel.
++// This allows us to detect whether operator->() dereferences before returning.
++//
++// The key insight: the intrusive list's internal linking code uses TLink&
++// (base class reference) and the built-in operator&() on TLink. So overloading
++// operator&() on the derived class TrackedNode does NOT break the linking.
++//
++// However, when iterator::operator->() does *static_cast<pointer>(p_value),
++// the result is a TrackedNode& (derived class reference), and converting it
++// back to TrackedNode* uses TrackedNode's overloaded operator&().
++//------------------------------------------------------------------------------
++struct TrackedNode : public etl::bidirectional_link<0>
++{
++  int id;
++  static TrackedNode* sentinel_ptr;
++
++  TrackedNode(int id_)
++    : id(id_)
++  {
++  }
++
++  // Overloaded operator& that returns a pointer to a static sentinel.
++  // This allows us to detect whether operator->() dereferences before returning.
++  TrackedNode* operator&()
++  {
++    return sentinel_ptr;
++  }
++
++  const TrackedNode* operator&() const
++  {
++    return sentinel_ptr;
++  }
++};
++
++TrackedNode* TrackedNode::sentinel_ptr = reinterpret_cast<TrackedNode*>(static_cast<uintptr_t>(0xDEADBEEF));
++
++//------------------------------------------------------------------------------
++// A type with overloaded operator&() for forward_list testing
++//------------------------------------------------------------------------------
++struct TrackedFwdNode : public etl::forward_link<0>
++{
++  int id;
++  static TrackedFwdNode* sentinel_ptr;
++
++  TrackedFwdNode(int id_)
++    : id(id_)
++  {
++  }
++
++  TrackedFwdNode* operator&()
++  {
++    return sentinel_ptr;
++  }
++
++  const TrackedFwdNode* operator&() const
++  {
++    return sentinel_ptr;
++  }
++};
++
++TrackedFwdNode* TrackedFwdNode::sentinel_ptr = reinterpret_cast<TrackedFwdNode*>(static_cast<uintptr_t>(0xDEADBEEF));
++
++//------------------------------------------------------------------------------
++// Helper to get actual address without calling overloaded operator&()
++//------------------------------------------------------------------------------
++template <typename T>
++static const void* actual_address(T& obj)
++{
++  return std::addressof(obj);
++}
++
++//------------------------------------------------------------------------------
++// Case result writer
++//------------------------------------------------------------------------------
++static void write_result(std::ofstream& out,
++                         const std::string& case_id,
++                         bool ok,
++                         int exit_code,
++                         const std::string& status,
++                         const std::string& detail = "",
++                         const std::string& exception_type = "",
++                         const std::string& exception_msg = "",
++                         const std::string& ptr_value = "",
++                         const std::string& expected_ptr = "",
++                         const std::string& sentinel_ptr = "")
++{
++  out << "{"
++      << "\"case_id\":\"" << json_escape(case_id) << "\","
++      << "\"ok\":" << (ok ? "true" : "false") << ","
++      << "\"exit_code\":" << exit_code << ","
++      << "\"status\":\"" << json_escape(status) << "\""
++      << ",\"detail\":\"" << json_escape(detail) << "\""
++      << ",\"exception_type\":\"" << json_escape(exception_type) << "\""
++      << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\""
++      << ",\"serialized_outputs\":{"
++      << "\"ptr_value\":\"" << json_escape(ptr_value) << "\""
++      << ",\"expected_ptr\":\"" << json_escape(expected_ptr) << "\""
++      << ",\"sentinel_ptr\":\"" << json_escape(sentinel_ptr) << "\""
++      << "}"
++      << "}\n";
++}
++
++//------------------------------------------------------------------------------
++// Convert pointer to string for JSON output
++//------------------------------------------------------------------------------
++static std::string ptr_to_string(const void* p)
++{
++  if (p == nullptr) return "null";
++  std::ostringstream oss;
++  oss << p;
++  return oss.str();
++}
++
++//------------------------------------------------------------------------------
++// Test: intrusive_list iterator operator-> returns pointer, not reference
++//
++// The contract: iter.operator->() should return a pointer to the element.
++// We verify this by checking that the pointer points to the actual node,
++// not to a sentinel returned by an overloaded operator&().
++//
++// The buggy implementation does *static_cast<pointer>(p_value) which:
++//   1. Casts link* to value_type*
++//   2. Dereferences to get value_type&
++//   3. Returns the reference, which decays to pointer (address-of)
++//
++// Step 3 uses operator&() on the value_type. If value_type has overloaded
++// operator&(), the buggy version calls that overloaded operator&() and
++// returns the wrong address.
++//
++// The correct implementation does static_cast<pointer>(p_value) which:
++//   1. Casts link* to value_type*
++//   2. Returns the pointer directly
++//
++// No operator&() is called in the correct version.
++//------------------------------------------------------------------------------
++static bool test_intrusive_list_arrow_operator(std::string& out_ptr_value,
++                                               std::string& out_expected_ptr,
++                                               std::string& out_sentinel_ptr)
++{
++  TrackedNode node1(42);
++  TrackedNode node2(100);
++
++  // Get actual address without calling overloaded operator&()
++  const void* expected = actual_address(node1);
++  out_expected_ptr = ptr_to_string(expected);
++  out_sentinel_ptr = ptr_to_string(TrackedNode::sentinel_ptr);
++
++  etl::intrusive_list<TrackedNode> list;
++  list.push_back(node1);
++  list.push_back(node2);
++
++  auto iter = list.begin();
++
++  // Get the pointer from operator->()
++  TrackedNode* ptr = iter.operator->();
++  out_ptr_value = ptr_to_string(ptr);
++
++  // The correct implementation returns the raw pointer to the node.
++  // The buggy implementation returns the sentinel (because operator&() is called
++  // when converting the reference back to a pointer).
++  if (ptr == expected)
++  {
++    return true; // Correct behavior - operator->() returned raw pointer
++  }
++  else if (ptr == TrackedNode::sentinel_ptr)
++  {
++    return false; // Buggy behavior - operator&() was called
++  }
++  else
++  {
++    return false; // Unexpected
++  }
++}
++
++//------------------------------------------------------------------------------
++// Test: intrusive_list const_iterator operator-> returns pointer
++//------------------------------------------------------------------------------
++static bool test_intrusive_list_const_arrow_operator(std::string& out_ptr_value,
++                                                     std::string& out_expected_ptr,
++                                                     std::string& out_sentinel_ptr)
++{
++  TrackedNode node1(42);
++  TrackedNode node2(100);
++
++  const void* expected = actual_address(node1);
++  out_expected_ptr = ptr_to_string(expected);
++  out_sentinel_ptr = ptr_to_string(TrackedNode::sentinel_ptr);
++
++  etl::intrusive_list<TrackedNode> list;
++  list.push_back(node1);
++  list.push_back(node2);
++
++  auto iter = list.cbegin();
++  const TrackedNode* ptr = iter.operator->();
++  out_ptr_value = ptr_to_string(ptr);
++
++  return (ptr == expected);
++}
++
++//------------------------------------------------------------------------------
++// Test: intrusive_forward_list iterator operator-> returns pointer
++//------------------------------------------------------------------------------
++static bool test_intrusive_forward_list_arrow_operator(std::string& out_ptr_value,
++                                                       std::string& out_expected_ptr,
++                                                       std::string& out_sentinel_ptr)
++{
++  TrackedFwdNode node1(42);
++  TrackedFwdNode node2(100);
++
++  const void* expected = actual_address(node1);
++  out_expected_ptr = ptr_to_string(expected);
++  out_sentinel_ptr = ptr_to_string(TrackedFwdNode::sentinel_ptr);
++
++  etl::intrusive_forward_list<TrackedFwdNode> list;
++  list.push_front(node2);
++  list.push_front(node1);
++
++  auto iter = list.begin();
++  TrackedFwdNode* ptr = iter.operator->();
++  out_ptr_value = ptr_to_string(ptr);
++
++  return (ptr == expected);
++}
++
++//------------------------------------------------------------------------------
++// Test: intrusive_forward_list const_iterator operator-> returns pointer
++//------------------------------------------------------------------------------
++static bool test_intrusive_forward_list_const_arrow_operator(std::string& out_ptr_value,
++                                                             std::string& out_expected_ptr,
++                                                             std::string& out_sentinel_ptr)
++{
++  TrackedFwdNode node1(42);
++  TrackedFwdNode node2(100);
++
++  const void* expected = actual_address(node1);
++  out_expected_ptr = ptr_to_string(expected);
++  out_sentinel_ptr = ptr_to_string(TrackedFwdNode::sentinel_ptr);
++
++  etl::intrusive_forward_list<TrackedFwdNode> list;
++  list.push_front(node2);
++  list.push_front(node1);
++
++  auto iter = list.cbegin();
++  const TrackedFwdNode* ptr = iter.operator->();
++  out_ptr_value = ptr_to_string(ptr);
++
++  return (ptr == expected);
++}
++
++//------------------------------------------------------------------------------
++// Test: intrusive_list iterator operator-> with multiple elements
++//------------------------------------------------------------------------------
++static bool test_intrusive_list_arrow_multiple(std::string& out_ptr_values,
++                                               std::string& out_expected_values,
++                                               std::string& out_sentinel_ptr)
++{
++  TrackedNode node1(1);
++  TrackedNode node2(2);
++  TrackedNode node3(3);
++
++  const void* expected[3] = { actual_address(node1), actual_address(node2), actual_address(node3) };
++  out_sentinel_ptr = ptr_to_string(TrackedNode::sentinel_ptr);
++
++  etl::intrusive_list<TrackedNode> list;
++  list.push_back(node1);
++  list.push_back(node2);
++  list.push_back(node3);
++
++  std::string ptr_vals;
++  std::string exp_vals;
++  int index = 0;
++  for (auto iter = list.begin(); iter != list.end(); ++iter)
++  {
++    TrackedNode* ptr = iter.operator->();
++    if (index > 0)
++    {
++      ptr_vals += ",";
++      exp_vals += ",";
++    }
++    ptr_vals += ptr_to_string(ptr);
++    exp_vals += ptr_to_string(expected[index]);
++
++    if (ptr != expected[index])
++    {
++      out_ptr_values = ptr_vals;
++      out_expected_values = exp_vals;
++      return false;
++    }
++    ++index;
++  }
++
++  out_ptr_values = ptr_vals;
++  out_expected_values = exp_vals;
++  return (index == 3);
++}
++
++//------------------------------------------------------------------------------
++// Test: intrusive_list iterator operator-> with single element
++//------------------------------------------------------------------------------
++static bool test_intrusive_list_arrow_single(std::string& out_ptr_value,
++                                             std::string& out_expected_ptr,
++                                             std::string& out_sentinel_ptr)
++{
++  TrackedNode node(99);
++
++  const void* expected = actual_address(node);
++  out_expected_ptr = ptr_to_string(expected);
++  out_sentinel_ptr = ptr_to_string(TrackedNode::sentinel_ptr);
++
++  etl::intrusive_list<TrackedNode> list;
++  list.push_back(node);
++
++  auto iter = list.begin();
++  TrackedNode* ptr = iter.operator->();
++  out_ptr_value = ptr_to_string(ptr);
++
++  return (ptr == expected);
++}
++
++//------------------------------------------------------------------------------
++// Main: read corpus, run tests, write results
++//------------------------------------------------------------------------------
++int main(int argc, char* argv[])
++{
++  // Determine corpus path
++  std::string corpus_path = "brata_corpus/corpus.jsonl";
++  if (argc > 1)
++  {
++    corpus_path = argv[1];
++  }
++
++  // Determine results path
++  std::string results_path = "brata_results/case_results.jsonl";
++  if (argc > 2)
++  {
++    results_path = argv[2];
++  }
++
++  // Open results file
++  std::ofstream results_file(results_path);
++  if (!results_file.is_open())
++  {
++    std::cerr << "ERROR: Cannot open results file: " << results_path << std::endl;
++    return 1;
++  }
++
++  // Open corpus file
++  std::ifstream corpus_file(corpus_path);
++  if (!corpus_file.is_open())
++  {
++    std::cerr << "ERROR: Cannot open corpus file: " << corpus_path << std::endl;
++    write_result(results_file, "error_no_corpus", false, 1, "error",
++                 "Cannot open corpus file: " + corpus_path);
++    results_file.close();
++    return 1;
++  }
++
++  std::string line;
++  int line_num = 0;
++  int pass_count = 0;
++  int fail_count = 0;
++  int error_count = 0;
++
++  while (std::getline(corpus_file, line))
++  {
++    ++line_num;
++
++    // Parse the JSON line to extract case_id and test_type
++    std::string case_id = "case_" + std::to_string(line_num);
++    std::string test_type = "intrusive_list_arrow";
++
++    // Extract case_id
++    std::size_t cid_pos = line.find("\"case_id\"");
++    if (cid_pos != std::string::npos)
++    {
++      std::size_t val_start = line.find('"', cid_pos + 9);
++      if (val_start != std::string::npos)
++      {
++        std::size_t val_end = line.find('"', val_start + 1);
++        if (val_end != std::string::npos)
++        {
++          case_id = line.substr(val_start + 1, val_end - val_start - 1);
++        }
++      }
++    }
++
++    // Extract test_type
++    std::size_t tt_pos = line.find("\"test_type\"");
++    if (tt_pos != std::string::npos)
++    {
++      std::size_t val_start = line.find('"', tt_pos + 11);
++      if (val_start != std::string::npos)
++      {
++        std::size_t val_end = line.find('"', val_start + 1);
++        if (val_end != std::string::npos)
++        {
++          test_type = line.substr(val_start + 1, val_end - val_start - 1);
++        }
++      }
++    }
++
++    // Run the appropriate test
++    bool ok = false;
++    std::string status = "error";
++    std::string detail = "";
++    std::string exception_type = "";
++    std::string exception_msg = "";
++    std::string ptr_value = "";
++    std::string expected_ptr = "";
++    std::string sentinel_ptr = "";
++
++    try
++    {
++      if (test_type == "intrusive_list_arrow")
++      {
++        ok = test_intrusive_list_arrow_operator(ptr_value, expected_ptr, sentinel_ptr);
++        status = ok ? "pass" : "fail";
++        detail = ok ? "operator->() returned correct pointer" : "operator->() returned sentinel (operator& was called)";
++        if (!ok)
++        {
++          exception_type = "semantic_mismatch";
++          exception_msg = "operator->() returned sentinel from overloaded operator& instead of raw pointer";
++        }
++      }
++      else if (test_type == "intrusive_list_const_arrow")
++      {
++        ok = test_intrusive_list_const_arrow_operator(ptr_value, expected_ptr, sentinel_ptr);
++        status = ok ? "pass" : "fail";
++        detail = ok ? "const_iterator operator->() returned correct pointer" : "const_iterator operator->() returned wrong pointer";
++        if (!ok)
++        {
++          exception_type = "semantic_mismatch";
++          exception_msg = "const_iterator operator->() returned wrong address";
++        }
++      }
++      else if (test_type == "intrusive_forward_list_arrow")
++      {
++        ok = test_intrusive_forward_list_arrow_operator(ptr_value, expected_ptr, sentinel_ptr);
++        status = ok ? "pass" : "fail";
++        detail = ok ? "forward_list operator->() returned correct pointer" : "forward_list operator->() returned wrong pointer";
++        if (!ok)
++        {
++          exception_type = "semantic_mismatch";
++          exception_msg = "forward_list iterator operator->() returned wrong address";
++        }
++      }
++      else if (test_type == "intrusive_forward_list_const_arrow")
++      {
++        ok = test_intrusive_forward_list_const_arrow_operator(ptr_value, expected_ptr, sentinel_ptr);
++        status = ok ? "pass" : "fail";
++        detail = ok ? "forward_list const_iterator operator->() returned correct pointer" : "forward_list const_iterator operator->() returned wrong pointer";
++        if (!ok)
++        {
++          exception_type = "semantic_mismatch";
++          exception_msg = "forward_list const_iterator operator->() returned wrong address";
++        }
++      }
++      else if (test_type == "intrusive_list_arrow_multiple")
++      {
++        ok = test_intrusive_list_arrow_multiple(ptr_value, expected_ptr, sentinel_ptr);
++        status = ok ? "pass" : "fail";
++        detail = ok ? "operator->() correct for all elements" : "operator->() failed for some elements";
++        if (!ok)
++        {
++          exception_type = "semantic_mismatch";
++          exception_msg = "operator->() returned wrong address for one or more elements";
++        }
++      }
++      else if (test_type == "intrusive_list_arrow_single")
++      {
++        ok = test_intrusive_list_arrow_single(ptr_value, expected_ptr, sentinel_ptr);
++        status = ok ? "pass" : "fail";
++        detail = ok ? "operator->() correct for single element" : "operator->() failed for single element";
++        if (!ok)
++        {
++          exception_type = "semantic_mismatch";
++          exception_msg = "operator->() returned wrong address for single element";
++        }
++      }
++      else
++      {
++        // Unknown test type - skip
++        ok = true;
++        status = "pass";
++        detail = "unknown test type, skipped";
++      }
++    }
++    catch (const std::exception& e)
++    {
++      ok = false;
++      status = "error";
++      exception_type = "std::exception";
++      exception_msg = e.what();
++      detail = std::string("Exception: ") + e.what();
++    }
++    catch (...)
++    {
++      ok = false;
++      status = "error";
++      exception_type = "unknown";
++      exception_msg = "unknown exception";
++      detail = "Unknown exception";
++    }
++
++    if (ok)
++    {
++      ++pass_count;
++    }
++    else if (status == "error")
++    {
++      ++error_count;
++    }
++    else
++    {
++      ++fail_count;
++    }
++
++    write_result(results_file, case_id, ok, ok ? 0 : 1, status, detail, exception_type, exception_msg,
++                 ptr_value, expected_ptr, sentinel_ptr);
++  }
++
++  results_file.close();
++
++  // Summary to stderr
++  std::cerr << "BRATA harness results: " << pass_count << " pass, "
++            << fail_count << " fail, " << error_count << " error ("
++            << line_num << " total)" << std::endl;
++
++  return (fail_count > 0 || error_count > 0) ? 1 : 0;
++}
+--- a/test/debug_harness.cpp
++++ b/test/debug_harness.cpp
+@@ -0,0 +1,90 @@
++// Debug version of brata_harness - fixed comparison using std::addressof
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <memory>
++
++#include "etl/intrusive_list.h"
++
++struct TestNode : public etl::bidirectional_link<0>
++{
++  int id;
++  static TestNode* sentinel_ptr;
++  
++  TestNode(int id_) : id(id_) {}
++  
++  TestNode* operator&() { return sentinel_ptr; }
++  const TestNode* operator&() const { return sentinel_ptr; }
++};
++
++TestNode* TestNode::sentinel_ptr = reinterpret_cast<TestNode*>(static_cast<uintptr_t>(0xDEADBEEF));
++
++int main()
++{
++  std::cerr << "Starting brata_harness debug" << std::endl;
++  
++  std::ifstream corpus_file("brata_corpus/corpus.jsonl");
++  if (!corpus_file.is_open())
++  {
++    std::cerr << "ERROR: Cannot open corpus file" << std::endl;
++    return 1;
++  }
++  
++  std::string line;
++  int line_num = 0;
++  
++  while (std::getline(corpus_file, line))
++  {
++    ++line_num;
++    
++    // Extract test_type
++    std::string test_type = "intrusive_list_arrow";
++    std::size_t tt_pos = line.find("\"test_type\"");
++    if (tt_pos != std::string::npos)
++    {
++      std::size_t val_start = line.find('"', tt_pos + 11);
++      if (val_start != std::string::npos)
++      {
++        std::size_t val_end = line.find('"', val_start + 1);
++        if (val_end != std::string::npos)
++        {
++          test_type = line.substr(val_start + 1, val_end - val_start - 1);
++        }
++      }
++    }
++    
++    if (test_type == "intrusive_list_arrow")
++    {
++      TestNode node1(42);
++      TestNode node2(100);
++      
++      // Use std::addressof to get the actual address without calling overloaded operator&()
++      const void* actual_addr = std::addressof(node1);
++      
++      etl::intrusive_list<TestNode> list;
++      list.push_back(node1);
++      list.push_back(node2);
++      
++      auto iter = list.begin();
++      TestNode* ptr = iter.operator->();
++      
++      std::cerr << "ptr = " << ptr << " actual_addr = " << actual_addr << " sentinel = " << TestNode::sentinel_ptr << std::endl;
++      
++      if (ptr == actual_addr)
++      {
++        std::cerr << "PASS: operator->() returned correct pointer (raw pointer, no operator& call)" << std::endl;
++      }
++      else if (ptr == TestNode::sentinel_ptr)
++      {
++        std::cerr << "FAIL: operator->() returned sentinel (operator& was called)" << std::endl;
++      }
++      else
++      {
++        std::cerr << "UNEXPECTED: ptr = " << ptr << " actual_addr = " << actual_addr << std::endl;
++      }
++    }
++  }
++  
++  std::cerr << "Done" << std::endl;
++  return 0;
++}
+--- a/test/minimal_test.cpp
++++ b/test/minimal_test.cpp
+@@ -0,0 +1,51 @@
++// Minimal test to check if overloaded operator&() breaks intrusive list
++#include <iostream>
++#include "etl/intrusive_list.h"
++
++struct TestNode : public etl::bidirectional_link<0>
++{
++  int id;
++  static TestNode* sentinel_ptr;
++  
++  TestNode(int id_) : id(id_) {}
++  
++  TestNode* operator&() { return sentinel_ptr; }
++  const TestNode* operator&() const { return sentinel_ptr; }
++};
++
++TestNode* TestNode::sentinel_ptr = reinterpret_cast<TestNode*>(static_cast<uintptr_t>(0xDEADBEEF));
++
++int main()
++{
++  TestNode n1(1);
++  TestNode n2(2);
++  
++  std::cerr << "&n1 = " << &n1 << std::endl;
++  std::cerr << "sentinel = " << TestNode::sentinel_ptr << std::endl;
++  
++  // Check if the overloaded operator& works
++  TestNode* p = &n1;
++  std::cerr << "p = " << p << std::endl;
++  if (p == TestNode::sentinel_ptr) {
++    std::cerr << "operator& works correctly" << std::endl;
++  }
++  
++  // Now try intrusive list
++  etl::intrusive_list<TestNode> list;
++  std::cerr << "Created list" << std::endl;
++  
++  list.push_back(n1);
++  std::cerr << "push_back n1 OK" << std::endl;
++  
++  list.push_back(n2);
++  std::cerr << "push_back n2 OK" << std::endl;
++  
++  auto it = list.begin();
++  std::cerr << "Got iterator" << std::endl;
++  
++  TestNode* ptr = it.operator->();
++  std::cerr << "operator-> returned: " << ptr << std::endl;
++  std::cerr << "Expected: " << &n1 << " or sentinel: " << TestNode::sentinel_ptr << std::endl;
++  
++  return 0;
++}

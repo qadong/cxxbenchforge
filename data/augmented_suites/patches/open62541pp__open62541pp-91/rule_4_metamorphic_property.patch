@@ -1,0 +1,585 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -56,6 +56,26 @@
+ include(${PROJECT_SOURCE_DIR}/3rdparty/doctest/scripts/cmake/doctest.cmake)
+ doctest_discover_tests(open62541pp_tests)
+ 
++# BRATA replay harness for browseRecursive semantic differential testing
++add_executable(
++    brata_replay
++    brata_replay.cpp
++)
++target_link_libraries(
++    brata_replay
++    PRIVATE
++        open62541pp::open62541pp
++        open62541pp_project_options
++)
++target_include_directories(brata_replay PRIVATE ../src)
++set_target_properties(
++    brata_replay
++    PROPERTIES
++        OUTPUT_NAME brata_replay
++        CXX_CLANG_TIDY ""
++)
++
++
+ if(UAPP_BUILD_TESTS_AUTORUN)
+     add_custom_command(
+         TARGET open62541pp_tests POST_BUILD
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,270 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for browseRecursive semantic differential testing.
++
++Each case describes a BrowseDescription configuration to test
++services::browseRecursive on a default OPC UA server.
++
++The key invariant: browseRecursive must copy ALL results from the native
++array starting at index 0. The mutant (rule_4) starts the copy loop at
++index 1, skipping the first element.
++
++Detection strategy:
++  - Custom node cases: Add a known number of child nodes to the server,
++    then browse recursively and check the exact count. The mutant returns
++    one fewer element.
++  - Built-in node cases: Check minimum expected counts and specific node
++    presence.
++
++Boundary families targeted:
++  - Custom nodes with known exact expected counts (5 children)
++  - Different starting nodes (Root, Objects, Server, Types)
++  - Different nodeClassMask values (Variable, Object, all)
++  - Empty results (mask that matches nothing)
++  - Multiple results with different node classes
++"""
++import json
++import os
++
++# OPC UA NodeClass constants
++UA_NODECLASS_UNSPECIFIED = 0
++UA_NODECLASS_OBJECT = 1 << 0
++UA_NODECLASS_VARIABLE = 1 << 1
++UA_NODECLASS_METHOD = 1 << 2
++UA_NODECLASS_OBJECTTYPE = 1 << 3
++UA_NODECLASS_VARIABLETYPE = 1 << 4
++UA_NODECLASS_REFERENCETYPE = 1 << 5
++UA_NODECLASS_DATATYPE = 1 << 6
++UA_NODECLASS_VIEW = 1 << 7
++
++# BrowseDirection constants
++BROWSE_DIRECTION_FORWARD = 0
++BROWSE_DIRECTION_INVERSE = 1
++BROWSE_DIRECTION_BOTH = 2
++
++# ReferenceTypeId constants
++REFERENCE_TYPE_ID_REFERENCES = 31  # ns=0;i=31
++REFERENCE_TYPE_ID_HIERARCHICALREFERENCES = 33  # ns=0;i=33
++
++# ObjectId constants
++OBJECT_ID_ROOTFOLDER = 84  # ns=0;i=84
++OBJECT_ID_OBJECTSFOLDER = 85  # ns=0;i=85
++OBJECT_ID_TYPESFOLDER = 86  # ns=0;i=86
++OBJECT_ID_SERVER = 2253  # ns=0;i=2253
++
++cases = []
++
++# ============================================================
++# CUSTOM NODE CASES - exact expected counts known
++# ============================================================
++# We add a parent object with 5 child variables under ObjectsFolder.
++# Browsing the parent with Variable mask should return exactly 5 results.
++# The mutant returns 4 (skips first), so the count check fails.
++
++# Browse the custom parent object directly for Variables
++# The parent has 5 child variables, so expected count is 5
++# Note: starting_node_namespace=1 because custom nodes are in ns=1
++cases.append({
++    "case_id": "custom_parent_direct_variables",
++    "starting_node": 5000,
++    "starting_node_namespace": 1,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_HIERARCHICALREFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_VARIABLE,
++    "description": "Browse custom parent object for Variables (expect exactly 5)",
++    "expected_count": 5,
++    "use_custom_nodes": True
++})
++
++# Browse the custom parent for Objects (should be 0 - no object children)
++cases.append({
++    "case_id": "custom_parent_objects",
++    "starting_node": 5000,
++    "starting_node_namespace": 1,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_HIERARCHICALREFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_OBJECT,
++    "description": "Browse custom parent for Objects (expect 0)",
++    "expected_count": 0,
++    "use_custom_nodes": True
++})
++
++# Browse the custom parent for all node classes (expect 5 variables + 0 objects = 5)
++cases.append({
++    "case_id": "custom_parent_all",
++    "starting_node": 5000,
++    "starting_node_namespace": 1,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_HIERARCHICALREFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_UNSPECIFIED,
++    "description": "Browse custom parent for all classes (expect 5)",
++    "expected_count": 5,
++    "use_custom_nodes": True
++})
++
++# ============================================================
++# BUILT-IN NODE CASES - check minimum counts and presence
++# ============================================================
++
++# Case: Browse Server node for Variables
++cases.append({
++    "case_id": "browse_server_variables",
++    "starting_node": OBJECT_ID_SERVER,
++    "starting_node_namespace": 0,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_REFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_VARIABLE,
++    "description": "Browse Server node for Variable nodes",
++    "expected_count": -1,
++    "use_custom_nodes": False
++})
++
++# Case: Browse Server node for Objects
++cases.append({
++    "case_id": "browse_server_objects",
++    "starting_node": OBJECT_ID_SERVER,
++    "starting_node_namespace": 0,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_REFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_OBJECT,
++    "description": "Browse Server node for Object nodes",
++    "expected_count": -1,
++    "use_custom_nodes": False
++})
++
++# Case: Browse Server node for all node classes
++cases.append({
++    "case_id": "browse_server_all",
++    "starting_node": OBJECT_ID_SERVER,
++    "starting_node_namespace": 0,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_REFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_UNSPECIFIED,
++    "description": "Browse Server node for all node classes",
++    "expected_count": -1,
++    "use_custom_nodes": False
++})
++
++# Case: Browse Objects folder for Variables
++cases.append({
++    "case_id": "browse_objects_variables",
++    "starting_node": OBJECT_ID_OBJECTSFOLDER,
++    "starting_node_namespace": 0,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_HIERARCHICALREFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_VARIABLE,
++    "description": "Browse Objects folder for Variable nodes",
++    "expected_count": -1,
++    "use_custom_nodes": False
++})
++
++# Case: Browse Objects folder for Objects
++cases.append({
++    "case_id": "browse_objects_objects",
++    "starting_node": OBJECT_ID_OBJECTSFOLDER,
++    "starting_node_namespace": 0,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_HIERARCHICALREFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_OBJECT,
++    "description": "Browse Objects folder for Object nodes",
++    "expected_count": -1,
++    "use_custom_nodes": False
++})
++
++# Case: Browse Root node for all (should return many results)
++cases.append({
++    "case_id": "browse_root_all",
++    "starting_node": OBJECT_ID_ROOTFOLDER,
++    "starting_node_namespace": 0,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_REFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_UNSPECIFIED,
++    "description": "Browse Root node for all node classes",
++    "expected_count": -1,
++    "use_custom_nodes": False
++})
++
++# Case: Browse Types folder for ObjectTypes
++cases.append({
++    "case_id": "browse_types_objecttypes",
++    "starting_node": OBJECT_ID_TYPESFOLDER,
++    "starting_node_namespace": 0,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_HIERARCHICALREFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_OBJECTTYPE,
++    "description": "Browse Types folder for ObjectType nodes",
++    "expected_count": -1,
++    "use_custom_nodes": False
++})
++
++# Case: Browse Types folder for DataTypes
++cases.append({
++    "case_id": "browse_types_datatypes",
++    "starting_node": OBJECT_ID_TYPESFOLDER,
++    "starting_node_namespace": 0,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_HIERARCHICALREFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_DATATYPE,
++    "description": "Browse Types folder for DataType nodes",
++    "expected_count": -1,
++    "use_custom_nodes": False
++})
++
++# Case: Browse Server with both directions
++cases.append({
++    "case_id": "browse_server_both",
++    "starting_node": OBJECT_ID_SERVER,
++    "starting_node_namespace": 0,
++    "browse_direction": BROWSE_DIRECTION_BOTH,
++    "reference_type": REFERENCE_TYPE_ID_REFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_VARIABLE,
++    "description": "Browse Server node with both directions for Variables",
++    "expected_count": -1,
++    "use_custom_nodes": False
++})
++
++# Case: Browse Server for Methods (may be empty)
++cases.append({
++    "case_id": "browse_server_methods",
++    "starting_node": OBJECT_ID_SERVER,
++    "starting_node_namespace": 0,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_REFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_METHOD,
++    "description": "Browse Server node for Method nodes (may be empty)",
++    "expected_count": -1,
++    "use_custom_nodes": False
++})
++
++# Case: Browse Server for Views (may be empty)
++cases.append({
++    "case_id": "browse_server_views",
++    "starting_node": OBJECT_ID_SERVER,
++    "starting_node_namespace": 0,
++    "browse_direction": BROWSE_DIRECTION_FORWARD,
++    "reference_type": REFERENCE_TYPE_ID_REFERENCES,
++    "include_subtypes": True,
++    "node_class_mask": UA_NODECLASS_VIEW,
++    "description": "Browse Server node for View nodes (may be empty)",
++    "expected_count": -1,
++    "use_custom_nodes": False
++})
++
++os.makedirs("brata_corpus", exist_ok=True)
++with open("brata_corpus/corpus.jsonl", "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} corpus cases to brata_corpus/corpus.jsonl")
+--- a/tests/brata_replay.cpp
++++ b/tests/brata_replay.cpp
+@@ -0,0 +1,280 @@
++/**
++ * brata_replay.cpp - Replay harness for browseRecursive semantic differential testing.
++ *
++ * The key invariant: browseRecursive must copy ALL results from the native
++ * array starting at index 0. The mutant (rule_4) starts the copy loop at
++ * index 1, skipping the first element. The vector size is unchanged, but
++ * results[0] is left as a default-constructed (null) ExpandedNodeId.
++ *
++ * Detection: Check that the first result element is NOT a null node ID.
++ * For custom node cases with 5 children, also verify exact count.
++ */
++
++#include <cstdint>
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <vector>
++
++#include "open62541pp/Server.h"
++#include "open62541pp/services/NodeManagement.h"
++#include "open62541pp/services/View.h"
++#include "open62541pp/types/Composed.h"
++#include "open62541pp/types/NodeId.h"
++
++using namespace opcua;
++
++static std::string jsonEscape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++static constexpr uint32_t OBJECTID_OBJECTSFOLDER = 85;
++static constexpr uint16_t CUSTOM_NS = 1;
++static constexpr uint32_t CUSTOM_PARENT = 5000;
++static constexpr uint32_t CUSTOM_CHILD_START = 5001;
++static constexpr uint32_t CUSTOM_CHILD_COUNT = 5;
++static constexpr uint32_t NODECLASS_VARIABLE = 1 << 1;
++
++struct CorpusCase {
++    std::string case_id;
++    uint32_t starting_node;
++    uint16_t starting_node_namespace;
++    uint32_t browse_direction;
++    uint32_t reference_type;
++    bool include_subtypes;
++    uint32_t node_class_mask;
++    int expected_count;
++    bool use_custom_nodes;
++};
++
++static CorpusCase parseCase(const std::string& line) {
++    CorpusCase c{};
++    c.expected_count = -1;
++    c.use_custom_nodes = false;
++    c.starting_node_namespace = 0;
++
++    auto extractStr = [&](const std::string& key) -> std::string {
++        auto pos = line.find("\"" + key + "\": \"");
++        if (pos == std::string::npos) return {};
++        pos += key.size() + 5;
++        auto end = line.find("\"", pos);
++        return line.substr(pos, end - pos);
++    };
++    auto extractUint = [&](const std::string& key) -> uint32_t {
++        auto pos = line.find("\"" + key + "\": ");
++        if (pos == std::string::npos) return 0;
++        pos += key.size() + 4;
++        auto end = line.find_first_of(",}", pos);
++        return static_cast<uint32_t>(std::stoul(line.substr(pos, end - pos)));
++    };
++    auto extractBool = [&](const std::string& key) -> bool {
++        auto pos = line.find("\"" + key + "\": ");
++        if (pos == std::string::npos) return false;
++        pos += key.size() + 4;
++        auto end = line.find_first_of(",}", pos);
++        return line.substr(pos, end - pos) == "true";
++    };
++    auto extractInt = [&](const std::string& key) -> int {
++        auto pos = line.find("\"" + key + "\": ");
++        if (pos == std::string::npos) return -1;
++        pos += key.size() + 4;
++        auto end = line.find_first_of(",}", pos);
++        return std::stoi(line.substr(pos, end - pos));
++    };
++
++    c.case_id = extractStr("case_id");
++    c.starting_node = extractUint("starting_node");
++    c.starting_node_namespace = static_cast<uint16_t>(extractUint("starting_node_namespace"));
++    c.browse_direction = extractUint("browse_direction");
++    c.reference_type = extractUint("reference_type");
++    c.include_subtypes = extractBool("include_subtypes");
++    c.node_class_mask = extractUint("node_class_mask");
++    c.expected_count = extractInt("expected_count");
++    c.use_custom_nodes = extractBool("use_custom_nodes");
++    return c;
++}
++
++static bool containsNodeId(const std::vector<ExpandedNodeId>& results, uint32_t ns, uint32_t id) {
++    NodeId target(ns, id);
++    for (const auto& r : results) {
++        if (r.getNodeId() == target) return true;
++    }
++    return false;
++}
++
++static void addCustomNodes(Server& server) {
++    const NodeId objectsId(0, OBJECTID_OBJECTSFOLDER);
++    services::addObject(server, objectsId, {CUSTOM_NS, CUSTOM_PARENT}, "BrataParent");
++    for (uint32_t i = 0; i < CUSTOM_CHILD_COUNT; ++i) {
++        services::addVariable(
++            server, {CUSTOM_NS, CUSTOM_PARENT}, {CUSTOM_NS, CUSTOM_CHILD_START + i},
++            "BrataChild_" + std::to_string(i)
++        );
++    }
++}
++
++/// Check if an ExpandedNodeId is null/empty (default-constructed).
++static bool isNullExpandedNodeId(const ExpandedNodeId& id) {
++    return id.getNodeId().isNull();
++}
++
++int main() {
++    std::ifstream corpusFile("brata_corpus/corpus.jsonl");
++    if (!corpusFile.is_open()) {
++        std::cout << "BRATA_ERROR cannot_open_corpus" << std::endl;
++        return 1;
++    }
++    std::ofstream resultsFile("brata_results/case_results.jsonl");
++    if (!resultsFile.is_open()) {
++        std::cout << "BRATA_ERROR cannot_open_results" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int totalCases = 0;
++    int passedCases = 0;
++
++    while (std::getline(corpusFile, line)) {
++        if (line.empty() || line[0] == '#') continue;
++        totalCases++;
++
++        CorpusCase cc = parseCase(line);
++
++        NodeId startNode(cc.starting_node_namespace, cc.starting_node);
++        NodeId refType(0, cc.reference_type);
++        BrowseDescription bd(
++            startNode,
++            static_cast<BrowseDirection>(cc.browse_direction),
++            refType,
++            cc.include_subtypes,
++            cc.node_class_mask
++        );
++
++        Server server;
++        if (cc.use_custom_nodes) {
++            addCustomNodes(server);
++        }
++
++        std::vector<ExpandedNodeId> results;
++        std::string exceptionType;
++        std::string exceptionMsg;
++        bool ok = true;
++        int exitCode = 0;
++        std::string status = "pass";
++
++        try {
++            results = services::browseRecursive(server, bd);
++        } catch (const BadStatus& e) {
++            exceptionType = "BadStatus";
++            exceptionMsg = e.what();
++            ok = false;
++            exitCode = 1;
++            status = "fail";
++        } catch (const std::exception& e) {
++            exceptionType = "std::exception";
++            exceptionMsg = e.what();
++            ok = false;
++            exitCode = 1;
++            status = "error";
++        } catch (...) {
++            exceptionType = "unknown";
++            ok = false;
++            exitCode = 1;
++            status = "error";
++        }
++
++        size_t resultCount = results.size();
++
++        // Check 1: Exact expected count
++        if (ok && cc.expected_count >= 0) {
++            if (static_cast<int>(resultCount) != cc.expected_count) {
++                ok = false;
++                status = "fail";
++            }
++        }
++
++        // Check 2: For custom nodes with Variable mask, verify all children present
++        if (ok && cc.use_custom_nodes && (cc.node_class_mask & NODECLASS_VARIABLE)) {
++            int found = 0;
++            for (uint32_t i = 0; i < CUSTOM_CHILD_COUNT; ++i) {
++                if (containsNodeId(results, CUSTOM_NS, CUSTOM_CHILD_START + i)) found++;
++            }
++            if (found != CUSTOM_CHILD_COUNT) {
++                ok = false;
++                status = "fail";
++            }
++        }
++
++        // Check 3: First element must not be null (mutant leaves results[0] as default)
++        if (ok && resultCount > 0) {
++            if (isNullExpandedNodeId(results[0])) {
++                ok = false;
++                status = "fail";
++            }
++        }
++
++        // Build first element info for serialized output
++        std::string firstElemStr = "null";
++        if (resultCount > 0 && !isNullExpandedNodeId(results[0])) {
++            firstElemStr = results[0].getNodeId().toString();
++        }
++
++        std::cout << "DIAG: " << cc.case_id << " count=" << resultCount
++                  << " expected=" << cc.expected_count
++                  << " first_null=" << (resultCount > 0 && isNullExpandedNodeId(results[0]))
++                  << " ok=" << ok << std::endl;
++
++        std::string serializedOutputs = "{";
++        serializedOutputs += "\"result_count\": " + std::to_string(resultCount);
++        serializedOutputs += ", \"first_element\": \"" + jsonEscape(firstElemStr) + "\"";
++        serializedOutputs += "}";
++
++        std::string resultLine = "{";
++        resultLine += "\"case_id\": \"" + jsonEscape(cc.case_id) + "\"";
++        resultLine += ", \"ok\": " + std::string(ok ? "true" : "false");
++        resultLine += ", \"exit_code\": " + std::to_string(exitCode);
++        resultLine += ", \"status\": \"" + jsonEscape(status) + "\"";
++        resultLine += ", \"numeric_outputs\": {\"result_count\": " + std::to_string(resultCount) + "}";
++        resultLine += ", \"serialized_outputs\": " + serializedOutputs;
++        if (!exceptionType.empty()) {
++            resultLine += ", \"exception_type\": \"" + jsonEscape(exceptionType) + "\"";
++            resultLine += ", \"exception_msg\": \"" + jsonEscape(exceptionMsg) + "\"";
++        }
++        resultLine += "}";
++
++        resultsFile << resultLine << "\n";
++        if (ok) passedCases++;
++    }
++
++    corpusFile.close();
++    resultsFile.close();
++
++    std::cout << "BRATA_RESULT total=" << totalCases
++              << " passed=" << passedCases
++              << " failed=" << (totalCases - passedCases) << std::endl;
++
++    // Always exit 0 so the framework can read case_results.jsonl for comparison.
++    // The oracle comparison is done by the framework comparing result fields.
++    return 0;
++}

@@ -1,0 +1,237 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -372,3 +372,9 @@
+     set_property(TEST package-config-tests PROPERTY LABELS Packaging)
+   endif()
+ endif()
++
++# BRATA harness for config round-trip semantic differential evaluation
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness PRIVATE CLI11)
++target_include_directories(brata_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,31 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA config round-trip harness."""
++import json, os
++
++def mc(cid, otype, dv=None, exp=None, cap=True, bnd="", desc=""):
++    if dv is None: dv = []
++    return {"case_id":cid,"option_type":otype,"default_values":dv,"expected":exp,"capture_default":cap,"boundary":bnd,"description":desc}
++
++cases = []
++cases.append(mc("array_float_2_default","array_float_2",[-1.0,1.0],bnd="original_issue"))
++cases.append(mc("array_int_2_default","array_int_2",[10,20],bnd="int_array"))
++cases.append(mc("array_double_3_default","array_double_3",[1.5,2.5,3.5],bnd="double_array_size3"))
++cases.append(mc("array_int_zero_neg","array_int_2",[0,-1],bnd="zero_and_negative"))
++cases.append(mc("array_float_zero_neg","array_float_2",[0.0,-3.14],bnd="float_zero_negative"))
++cases.append(mc("array_int_large","array_int_2",[2147483647,-2147483648],bnd="int_min_max"))
++cases.append(mc("vector_int_expected_2","vector_int",[5,10],exp=2,bnd="vector_with_expected_2"))
++cases.append(mc("vector_int_expected_3","vector_int",[1,2,3],exp=3,bnd="vector_with_expected_3"))
++cases.append(mc("vector_int_empty","vector_int",[],exp=-1,bnd="empty_vector"))
++cases.append(mc("pair_int_int","pair_int_int",[7,8],bnd="pair_type"))
++cases.append(mc("pair_float_double","pair_float_double",[1.5,2.5],bnd="pair_float_double"))
++cases.append(mc("array_string_2","array_string_2",[1,2],bnd="string_array"))
++cases.append(mc("array_int_2_expected_1","array_int_2",[42],exp=1,bnd="type_size_gt_1_expected_max_eq_1"))
++cases.append(mc("array_float_2_no_expected","array_float_2",[3.0,4.0],bnd="type_size_gt_1_no_expected"))
++cases.append(mc("vector_string_2","vector_string_2",[1,2],exp=2,bnd="vector_string_expected_2"))
++cases.append(mc("array_int_2_true_false","array_int_2",[1,0],bnd="binary_values"))
++cases.append(mc("array_float_2_same","array_float_2",[5.0,5.0],bnd="duplicate_values"))
++
++os.makedirs("brata_corpus",exist_ok=True)
++with open("brata_corpus/corpus.jsonl","w") as f:
++    for c in cases: f.write(json.dumps(c)+"\n")
++print(f"Generated {len(cases)} corpus cases")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,188 @@
++// BRATA replay harness for config round-trip semantic differential evaluation
++#include "CLI/CLI.hpp"
++#include <array>
++#include <cmath>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <utility>
++#include <vector>
++
++static std::string je(const std::string &s) {
++    std::string o; o.reserve(s.size()+2);
++    for (char c : s) {
++        switch (c) {
++        case '"': o+="\\\""; break; case '\\': o+="\\\\"; break;
++        case '\b': o+="\\b"; break; case '\f': o+="\\f"; break;
++        case '\n': o+="\\n"; break; case '\r': o+="\\r"; break;
++        case '\t': o+="\\t"; break;
++        default: if ((unsigned char)c<0x20){char b[8];snprintf(b,sizeof(b),"\\u%04x",(unsigned char)c);o+=b;}else o+=c;
++        }
++    }
++    return o;
++}
++
++static void wr(std::ostream &os, const std::string &cid, bool ok, int ec, const std::string &st,
++               const std::string &co="", const std::string &em="", const std::string &et="") {
++    os<<"{\"case_id\":\""<<je(cid)<<"\""
++      <<",\"ok\":"<<(ok?"true":"false")
++      <<",\"exit_code\":"<<ec
++      <<",\"status\":\""<<je(st)<<"\"";
++    if (!co.empty()) os<<",\"serialized_outputs\":{\"config_output\":\""<<je(co)<<"\"}";
++    if (!em.empty()) os<<",\"exception_msg\":\""<<je(em)<<"\"";
++    if (!et.empty()) os<<",\"exception_type\":\""<<je(et)<<"\"";
++    os<<"}\n";
++}
++
++template <std::size_t N>
++static int taf(const std::string &cid, const std::vector<double> &dv, int exp, bool cap) {
++    std::array<float,N> a{}; for (std::size_t i=0;i<N&&i<dv.size();++i) a[i]=static_cast<float>(dv[i]);
++    CLI::App ap{"t"}; auto *o=ap.add_option("--o",a); if(exp>0) o->expected(exp); if(cap) o->capture_default_str();
++    ap.parse(std::vector<std::string>{}); std::string co=ap.config_to_str(true,true);
++    std::array<float,N> a2{}; for(std::size_t i=0;i<N;++i) a2[i]=-9999.0f;
++    CLI::App ap2{"t"}; auto *o2=ap2.add_option("--o",a2); if(exp>0) o2->expected(exp);
++    std::stringstream ss(co); try{ap2.parse_from_stream(ss);}catch(const std::exception&e){wr(std::cout,cid,false,1,"fail",co,e.what(),"parse_error");return 1;}
++    bool ok=true; for(std::size_t i=0;i<N&&i<dv.size();++i) if(std::abs(a2[i]-static_cast<float>(dv[i]))>1e-6f){ok=false;break;}
++    if(!ok){wr(std::cout,cid,false,1,"fail",co,"values_mismatch","value_mismatch");return 1;}
++    wr(std::cout,cid,true,0,"pass",co); return 0;
++}
++
++template <std::size_t N>
++static int tai(const std::string &cid, const std::vector<double> &dv, int exp, bool cap) {
++    std::array<int,N> a{}; for (std::size_t i=0;i<N&&i<dv.size();++i) a[i]=static_cast<int>(dv[i]);
++    CLI::App ap{"t"}; auto *o=ap.add_option("--o",a); if(exp>0) o->expected(exp); if(cap) o->capture_default_str();
++    ap.parse(std::vector<std::string>{}); std::string co=ap.config_to_str(true,true);
++    std::array<int,N> a2{}; for(std::size_t i=0;i<N;++i) a2[i]=-9999;
++    CLI::App ap2{"t"}; auto *o2=ap2.add_option("--o",a2); if(exp>0) o2->expected(exp);
++    std::stringstream ss(co); try{ap2.parse_from_stream(ss);}catch(const std::exception&e){wr(std::cout,cid,false,1,"fail",co,e.what(),"parse_error");return 1;}
++    bool ok=true; for(std::size_t i=0;i<N&&i<dv.size();++i) if(a2[i]!=static_cast<int>(dv[i])){ok=false;break;}
++    if(!ok){wr(std::cout,cid,false,1,"fail",co,"values_mismatch","value_mismatch");return 1;}
++    wr(std::cout,cid,true,0,"pass",co); return 0;
++}
++
++template <std::size_t N>
++static int tad(const std::string &cid, const std::vector<double> &dv, int exp, bool cap) {
++    std::array<double,N> a{}; for (std::size_t i=0;i<N&&i<dv.size();++i) a[i]=dv[i];
++    CLI::App ap{"t"}; auto *o=ap.add_option("--o",a); if(exp>0) o->expected(exp); if(cap) o->capture_default_str();
++    ap.parse(std::vector<std::string>{}); std::string co=ap.config_to_str(true,true);
++    std::array<double,N> a2{}; for(std::size_t i=0;i<N;++i) a2[i]=-9999.0;
++    CLI::App ap2{"t"}; auto *o2=ap2.add_option("--o",a2); if(exp>0) o2->expected(exp);
++    std::stringstream ss(co); try{ap2.parse_from_stream(ss);}catch(const std::exception&e){wr(std::cout,cid,false,1,"fail",co,e.what(),"parse_error");return 1;}
++    bool ok=true; for(std::size_t i=0;i<N&&i<dv.size();++i) if(std::abs(a2[i]-dv[i])>1e-12){ok=false;break;}
++    if(!ok){wr(std::cout,cid,false,1,"fail",co,"values_mismatch","value_mismatch");return 1;}
++    wr(std::cout,cid,true,0,"pass",co); return 0;
++}
++
++static int tvi(const std::string &cid, const std::vector<double> &dv, int exp, bool cap) {
++    std::vector<int> v; for(auto x:dv) v.push_back(static_cast<int>(x));
++    CLI::App ap{"t"}; auto *o=ap.add_option("--o",v); if(exp>0) o->expected(exp); else if(exp<0) o->expected(0,3); if(cap) o->capture_default_str();
++    ap.parse(std::vector<std::string>{}); std::string co=ap.config_to_str(true,true);
++    std::vector<int> v2; CLI::App ap2{"t"}; auto *o2=ap2.add_option("--o",v2); if(exp>0) o2->expected(exp); else if(exp<0) o2->expected(0,3);
++    std::stringstream ss(co); try{ap2.parse_from_stream(ss);}catch(const std::exception&e){wr(std::cout,cid,false,1,"fail",co,e.what(),"parse_error");return 1;}
++    bool ok=(v2.size()==dv.size()); if(ok) for(std::size_t i=0;i<v2.size();++i) if(v2[i]!=static_cast<int>(dv[i])){ok=false;break;}
++    if(!ok){wr(std::cout,cid,false,1,"fail",co,"values_mismatch","value_mismatch");return 1;}
++    wr(std::cout,cid,true,0,"pass",co); return 0;
++}
++
++static int tvs(const std::string &cid, const std::vector<double> &dv, int exp, bool cap) {
++    std::vector<std::string> v; for(auto x:dv){std::ostringstream oss;oss<<"val"<<static_cast<int>(x);v.push_back(oss.str());}
++    CLI::App ap{"t"}; auto *o=ap.add_option("--o",v); if(exp>0) o->expected(exp); if(cap) o->capture_default_str();
++    ap.parse(std::vector<std::string>{}); std::string co=ap.config_to_str(true,true);
++    std::vector<std::string> v2; CLI::App ap2{"t"}; auto *o2=ap2.add_option("--o",v2); if(exp>0) o2->expected(exp);
++    std::stringstream ss(co); try{ap2.parse_from_stream(ss);}catch(const std::exception&e){wr(std::cout,cid,false,1,"fail",co,e.what(),"parse_error");return 1;}
++    bool ok=(v2.size()==dv.size()); if(ok) for(std::size_t i=0;i<v2.size();++i){std::ostringstream oss;oss<<"val"<<static_cast<int>(dv[i]);if(v2[i]!=oss.str()){ok=false;break;}}
++    if(!ok){wr(std::cout,cid,false,1,"fail",co,"values_mismatch","value_mismatch");return 1;}
++    wr(std::cout,cid,true,0,"pass",co); return 0;
++}
++
++static int tpi(const std::string &cid, const std::vector<double> &dv, int exp, bool cap) {
++    std::pair<int,int> p{0,0}; if(dv.size()>=1) p.first=static_cast<int>(dv[0]); if(dv.size()>=2) p.second=static_cast<int>(dv[1]);
++    CLI::App ap{"t"}; auto *o=ap.add_option("--o",p); if(exp>0) o->expected(exp); if(cap) o->capture_default_str();
++    ap.parse(std::vector<std::string>{}); std::string co=ap.config_to_str(true,true);
++    std::pair<int,int> p2{0,0}; CLI::App ap2{"t"}; auto *o2=ap2.add_option("--o",p2); if(exp>0) o2->expected(exp);
++    std::stringstream ss(co); try{ap2.parse_from_stream(ss);}catch(const std::exception&e){wr(std::cout,cid,false,1,"fail",co,e.what(),"parse_error");return 1;}
++    bool ok=true; if(dv.size()>=1&&p2.first!=static_cast<int>(dv[0])) ok=false; if(dv.size()>=2&&p2.second!=static_cast<int>(dv[1])) ok=false;
++    if(!ok){wr(std::cout,cid,false,1,"fail",co,"values_mismatch","value_mismatch");return 1;}
++    wr(std::cout,cid,true,0,"pass",co); return 0;
++}
++
++static int tpf(const std::string &cid, const std::vector<double> &dv, int exp, bool cap) {
++    std::pair<float,double> p{0,0}; if(dv.size()>=1) p.first=static_cast<float>(dv[0]); if(dv.size()>=2) p.second=dv[1];
++    CLI::App ap{"t"}; auto *o=ap.add_option("--o",p); if(exp>0) o->expected(exp); if(cap) o->capture_default_str();
++    ap.parse(std::vector<std::string>{}); std::string co=ap.config_to_str(true,true);
++    std::pair<float,double> p2{0,0}; CLI::App ap2{"t"}; auto *o2=ap2.add_option("--o",p2); if(exp>0) o2->expected(exp);
++    std::stringstream ss(co); try{ap2.parse_from_stream(ss);}catch(const std::exception&e){wr(std::cout,cid,false,1,"fail",co,e.what(),"parse_error");return 1;}
++    bool ok=true; if(dv.size()>=1&&std::abs(p2.first-static_cast<float>(dv[0]))>1e-6f) ok=false; if(dv.size()>=2&&std::abs(p2.second-dv[1])>1e-12) ok=false;
++    if(!ok){wr(std::cout,cid,false,1,"fail",co,"values_mismatch","value_mismatch");return 1;}
++    wr(std::cout,cid,true,0,"pass",co); return 0;
++}
++
++template <std::size_t N>
++static int tas(const std::string &cid, const std::vector<double> &dv, int exp, bool cap) {
++    std::array<std::string,N> a{}; const char *sv[]={"hello","world","foo","bar"};
++    for(std::size_t i=0;i<N&&i<4;++i) a[i]=sv[i];
++    CLI::App ap{"t"}; auto *o=ap.add_option("--o",a); if(exp>0) o->expected(exp); if(cap) o->capture_default_str();
++    ap.parse(std::vector<std::string>{}); std::string co=ap.config_to_str(true,true);
++    std::array<std::string,N> a2{}; for(std::size_t i=0;i<N;++i) a2[i]="";
++    CLI::App ap2{"t"}; auto *o2=ap2.add_option("--o",a2); if(exp>0) o2->expected(exp);
++    std::stringstream ss(co); try{ap2.parse_from_stream(ss);}catch(const std::exception&e){wr(std::cout,cid,false,1,"fail",co,e.what(),"parse_error");return 1;}
++    bool ok=true; for(std::size_t i=0;i<N&&i<4;++i) if(a2[i]!=sv[i]){ok=false;break;}
++    if(!ok){wr(std::cout,cid,false,1,"fail",co,"values_mismatch","value_mismatch");return 1;}
++    wr(std::cout,cid,true,0,"pass",co); return 0;
++}
++
++int main() {
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) { std::cerr<<"ERROR: could not open brata_corpus/corpus.jsonl"<<std::endl; return 1; }
++    system("mkdir -p brata_results");
++    std::ofstream results("brata_results/case_results.jsonl");
++    if (!results.is_open()) { std::cerr<<"ERROR: could not open brata_results/case_results.jsonl"<<std::endl; return 1; }
++    auto old_buf = std::cout.rdbuf(results.rdbuf());
++    std::string line; int total=0, passed=0, failed=0;
++    while (std::getline(corpus, line)) {
++        if (line.empty()) continue;
++        auto gs=[](const std::string&j,const std::string&k)->std::string{
++            auto p=j.find("\""+k+"\""); if(p==std::string::npos) return "";
++            p=j.find(":",p); if(p==std::string::npos) return "";
++            p=j.find_first_not_of(" \t",p+1); if(p==std::string::npos||j[p]!='"') return "";
++            ++p; std::string v; while(p<j.size()&&j[p]!='"'){if(j[p]=='\\'&&p+1<j.size()){v+=j[p+1];p+=2;}else{v+=j[p];++p;}} return v;
++        };
++        auto gb=[](const std::string&j,const std::string&k,bool d)->bool{
++            auto p=j.find("\""+k+"\""); if(p==std::string::npos) return d;
++            p=j.find(":",p); if(p==std::string::npos) return d;
++            p=j.find_first_not_of(" \t",p+1); if(p==std::string::npos) return d;
++            return j.substr(p,4)=="true";
++        };
++        auto gi=[](const std::string&j,const std::string&k,int d)->int{
++            auto p=j.find("\""+k+"\""); if(p==std::string::npos) return d;
++            p=j.find(":",p); if(p==std::string::npos) return d;
++            p=j.find_first_not_of(" \t",p+1); if(p==std::string::npos) return d;
++            if(j[p]=='-'||(j[p]>='0'&&j[p]<='9')){int s=1;if(j[p]=='-'){s=-1;++p;}int v=0;while(p<j.size()&&j[p]>='0'&&j[p]<='9'){v=v*10+(j[p]-'0');++p;}return s*v;}
++            return d;
++        };
++        auto gv=[](const std::string&j)->std::vector<double>{
++            std::vector<double> v; auto p=j.find("\"default_values\""); if(p==std::string::npos) return v;
++            p=j.find("[",p); if(p==std::string::npos) return v; ++p;
++            while(p<j.size()&&j[p]!=']'){while(p<j.size()&&(j[p]==' '||j[p]=='\t'||j[p]=='\n'))++p;if(p>=j.size()||j[p]==']')break;char*e=nullptr;double val=strtod(j.c_str()+p,&e);if(e!=j.c_str()+p){v.push_back(val);p=e-j.c_str();}else{if(j[p]=='"'){++p;while(p<j.size()&&j[p]!='"')++p;if(p<j.size())++p;}else ++p;}while(p<j.size()&&j[p]!=','&&j[p]!=']')++p;if(p<j.size()&&j[p]==',')++p;}
++            return v;
++        };
++        std::string cid=gs(line,"case_id"), otype=gs(line,"option_type");
++        bool cap=gb(line,"capture_default",true); int exp=gi(line,"expected",0); auto dv=gv(line);
++        if (cid.empty()) continue; ++total; int ret=0;
++        if (otype=="array_float_2") ret=taf<2>(cid,dv,exp,cap);
++        else if (otype=="array_int_2") ret=tai<2>(cid,dv,exp,cap);
++        else if (otype=="array_int_3") ret=tai<3>(cid,dv,exp,cap);
++        else if (otype=="array_double_3") ret=tad<3>(cid,dv,exp,cap);
++        else if (otype=="vector_int") ret=tvi(cid,dv,exp,cap);
++        else if (otype=="vector_string_2") ret=tvs(cid,dv,exp,cap);
++        else if (otype=="pair_int_int") ret=tpi(cid,dv,exp,cap);
++        else if (otype=="pair_float_double") ret=tpf(cid,dv,exp,cap);
++        else if (otype=="array_string_2") ret=tas<2>(cid,dv,exp,cap);
++        else { wr(std::cout,cid,false,1,"error","","unknown_type",""); ret=1; }
++        if (ret==0) ++passed; else ++failed;
++    }
++    std::cout.rdbuf(old_buf); results.close();
++    std::cerr<<"BRATA replay complete: "<<total<<" cases, "<<passed<<" passed, "<<failed<<" failed"<<std::endl;
++    return failed>0?1:0;
++}

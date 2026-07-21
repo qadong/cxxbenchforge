@@ -1,0 +1,1621 @@
+--- a/symengine/tests/CMakeLists.txt
++++ b/symengine/tests/CMakeLists.txt
+@@ -13,3 +13,5 @@
+ add_subdirectory(expression)
+ add_subdirectory(logic)
+ add_subdirectory(finitediff)
++add_subdirectory(brata_harness)
++
+--- a/symengine/tests/brata_harness/CMakeLists.txt
++++ b/symengine/tests/brata_harness/CMakeLists.txt
+@@ -0,0 +1,5 @@
++# BRATA replay harness for serialization round-trip testing
++add_executable(brata_replay_harness brata_replay_harness.cpp)
++target_link_libraries(brata_replay_harness symengine)
++
++
+--- a/symengine/tests/brata_harness/brata_replay_harness.c
++++ b/symengine/tests/brata_harness/brata_replay_harness.c
+@@ -0,0 +1,358 @@
++#include <symengine/cwrapper.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static size_t json_escape(const char *s, char *out, size_t out_size) {
++    size_t j = 0;
++    for (; *s && j < out_size - 1; s++) {
++        unsigned char c = (unsigned char)*s;
++        switch (c) {
++            case '"':
++                if (j + 2 >= out_size) goto done;
++                out[j++] = '\\'; out[j++] = '"';
++                break;
++            case '\\':
++                if (j + 2 >= out_size) goto done;
++                out[j++] = '\\'; out[j++] = '\\';
++                break;
++            case '\n':
++                if (j + 2 >= out_size) goto done;
++                out[j++] = '\\'; out[j++] = 'n';
++                break;
++            case '\r':
++                if (j + 2 >= out_size) goto done;
++                out[j++] = '\\'; out[j++] = 'r';
++                break;
++            case '\t':
++                if (j + 2 >= out_size) goto done;
++                out[j++] = '\\'; out[j++] = 't';
++                break;
++            default:
++                if (c < 0x20) {
++                    if (j + 6 >= out_size) goto done;
++                    sprintf(out + j, "\\u%04x", c);
++                    j += 6;
++                } else {
++                    out[j++] = c;
++                }
++        }
++    }
++done:
++    out[j] = '\0';
++    return j;
++}
++
++static void write_result(FILE *out, const char *case_id, int ok, int exit_code,
++                         const char *status, const char *exception_type,
++                         const char *exception_msg, const char *numeric_outputs,
++                         const char *serialized_outputs)
++{
++    char escaped_case[1024];
++    json_escape(case_id, escaped_case, sizeof(escaped_case));
++    fprintf(out, "{\"case_id\":\"%s\",\"ok\":%s,\"exit_code\":%d,\"status\":\"%s\"",
++            escaped_case, ok ? "true" : "false", exit_code, status);
++    if (exception_type && exception_type[0]) {
++        char esc[512];
++        json_escape(exception_type, esc, sizeof(esc));
++        fprintf(out, ",\"exception_type\":\"%s\"", esc);
++    }
++    if (exception_msg && exception_msg[0]) {
++        char esc[1024];
++        json_escape(exception_msg, esc, sizeof(esc));
++        fprintf(out, ",\"exception_msg\":\"%s\"", esc);
++    }
++    if (numeric_outputs && numeric_outputs[0])
++        fprintf(out, ",\"numeric_outputs\":%s", numeric_outputs);
++    if (serialized_outputs && serialized_outputs[0])
++        fprintf(out, ",\"serialized_outputs\":%s", serialized_outputs);
++    fprintf(out, "}\n");
++}
++
++static const char* find_json_str(const char *line, const char *key, char *out, size_t out_size) {
++    char search[256];
++    snprintf(search, sizeof(search), "\"%s\":", key);
++    const char *p = strstr(line, search);
++    if (!p) { out[0] = '\0'; return NULL; }
++    p += strlen(search);
++    while (*p == ' ' || *p == '\t') p++;
++    if (*p != '"') { out[0] = '\0'; return NULL; }
++    p++;
++    size_t j = 0;
++    while (*p && *p != '"' && j < out_size - 1) {
++        if (*p == '\\' && *(p+1)) {
++            p++;
++            switch (*p) {
++                case '"': out[j++] = '"'; break;
++                case '\\': out[j++] = '\\'; break;
++                case 'n': out[j++] = '\n'; break;
++                case 'r': out[j++] = '\r'; break;
++                case 't': out[j++] = '\t'; break;
++                default: out[j++] = *p; break;
++            }
++        } else {
++            out[j++] = *p;
++        }
++        p++;
++    }
++    out[j] = '\0';
++    return p;
++}
++
++static long find_json_long(const char *line, const char *key) {
++    char search[256];
++    snprintf(search, sizeof(search), "\"%s\":", key);
++    const char *p = strstr(line, search);
++    if (!p) return 0;
++    p += strlen(search);
++    while (*p == ' ' || *p == '\t') p++;
++    int neg = 0;
++    if (*p == '-') { neg = 1; p++; }
++    long val = 0;
++    while (*p >= '0' && *p <= '9') { val = val * 10 + (*p - '0'); p++; }
++    return neg ? -val : val;
++}
++
++static unsigned long find_json_ulong(const char *line, const char *key) {
++    char search[256];
++    snprintf(search, sizeof(search), "\"%s\":", key);
++    const char *p = strstr(line, search);
++    if (!p) return 0;
++    p += strlen(search);
++    while (*p == ' ' || *p == '\t') p++;
++    unsigned long val = 0;
++    while (*p >= '0' && *p <= '9') { val = val * 10 + (*p - '0'); p++; }
++    return val;
++}
++
++int main() {
++    FILE *corpus = fopen("brata_corpus/corpus.jsonl", "r");
++    if (!corpus) corpus = fopen("/home/symengine/brata_corpus/corpus.jsonl", "r");
++    if (!corpus) { fprintf(stderr, "ERROR: Cannot open corpus.jsonl\n"); return 1; }
++
++    system("mkdir -p brata_results 2>/dev/null");
++    system("mkdir -p /home/symengine/brata_results 2>/dev/null");
++
++    FILE *results = fopen("brata_results/case_results.jsonl", "w");
++    if (!results) results = fopen("/home/symengine/brata_results/case_results.jsonl", "w");
++    if (!results) { fprintf(stderr, "ERROR: Cannot open case_results.jsonl\n"); fclose(corpus); return 1; }
++
++    char line[8192];
++    int case_count = 0, pass_count = 0, fail_count = 0;
++
++    while (fgets(line, sizeof(line), corpus)) {
++        size_t len = strlen(line);
++        while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) line[--len] = '\0';
++        if (len == 0) continue;
++
++        char case_id[256] = {0}, type[64] = {0};
++        find_json_str(line, "case_id", case_id, sizeof(case_id));
++        find_json_str(line, "type", type, sizeof(type));
++        if (case_id[0] == '\0') {
++            write_result(results, "unknown", 0, 1, "error", "", "missing case_id", "", "");
++            fail_count++; case_count++; continue;
++        }
++
++        /* error_loads */
++        if (strcmp(type, "error_loads") == 0) {
++            char data_str[1024] = {0};
++            find_json_str(line, "data", data_str, sizeof(data_str));
++            unsigned long size = find_json_ulong(line, "size");
++            basic s;
++            basic_new_stack(s);
++            basic_const_zero(s);
++            int ret = basic_loads(s, data_str, size);
++            if (ret != 0) {
++                char nb[128];
++                snprintf(nb, sizeof(nb), "{\"error_code\":%d}", ret);
++                write_result(results, case_id, 1, ret, "pass",
++                             "SYMENGINE_RUNTIME_ERROR", "expected error", nb, "");
++                pass_count++;
++            } else {
++                fprintf(stderr, "FAIL: %s expected error but got ret=0\n", case_id);
++                write_result(results, case_id, 0, 0, "fail",
++                             "", "expected error but got success", "{\"error_code\":0}", "");
++                fail_count++;
++            }
++            basic_free_stack(s);
++            case_count++;
++            continue;
++        }
++
++        /* size_check */
++        if (strcmp(type, "size_check") == 0) {
++            char desc[256] = {0};
++            find_json_str(line, "desc", desc, sizeof(desc));
++            basic s;
++            basic_new_stack(s);
++            int ret = 0;
++            if (strstr(desc, "integer 42")) ret = integer_set_si(s, 42);
++            else if (strstr(desc, "long symbol")) ret = symbol_set(s, "long_variable_name");
++            else ret = -1;
++            if (ret != 0) {
++                write_result(results, case_id, 0, ret, "error", "", "failed to construct", "", "");
++                fail_count++; basic_free_stack(s); case_count++; continue;
++            }
++            unsigned long size = 0;
++            const char *serialized = basic_dumps(s, &size);
++            if (!serialized) {
++                write_result(results, case_id, 0, 1, "fail", "", "basic_dumps NULL", "", "");
++                fail_count++; basic_free_stack(s); case_count++; continue;
++            }
++            unsigned long actual_len = strlen(serialized);
++            int size_ok = (size == actual_len) ? 1 : 0;
++            basic deserialized;
++            basic_new_stack(deserialized);
++            int load_ret = basic_loads(deserialized, serialized, size);
++            int rt_ok = (load_ret == 0 && basic_eq(deserialized, s) == 1) ? 1 : 0;
++            basic_str_free((char*)serialized);
++            basic_free_stack(deserialized);
++            basic_free_stack(s);
++            char nb[256];
++            snprintf(nb, sizeof(nb), "{\"size\":%lu,\"actual_len\":%lu,\"roundtrip_ok\":%d}", size, actual_len, rt_ok);
++            if (size_ok && rt_ok)
++                write_result(results, case_id, 1, 0, "pass", "", "", nb, "");
++            else
++                write_result(results, case_id, 0, 1, "fail", "", "size mismatch", nb, "");
++            case_count++;
++            continue;
++        }
++
++        /* Round-trip */
++        {
++            basic s;
++            basic_new_stack(s);
++            int ret = 0;
++
++            if (strcmp(type, "integer_set_si") == 0) {
++                ret = integer_set_si(s, find_json_long(line, "value"));
++            } else if (strcmp(type, "integer_set_ui") == 0) {
++                ret = integer_set_ui(s, find_json_ulong(line, "value"));
++            } else if (strcmp(type, "rational_set_si") == 0) {
++                ret = rational_set_si(s, find_json_long(line, "num"), find_json_long(line, "den"));
++            } else if (strcmp(type, "symbol_set") == 0) {
++                char name[256] = {0};
++                find_json_str(line, "name", name, sizeof(name));
++                ret = symbol_set(s, name);
++            } else if (strcmp(type, "basic_const") == 0) {
++                char c[64] = {0};
++                find_json_str(line, "constant", c, sizeof(c));
++                if (strcmp(c, "pi") == 0) basic_const_pi(s);
++                else if (strcmp(c, "E") == 0) basic_const_E(s);
++                else if (strcmp(c, "EulerGamma") == 0) basic_const_EulerGamma(s);
++                else if (strcmp(c, "Catalan") == 0) basic_const_Catalan(s);
++                else if (strcmp(c, "GoldenRatio") == 0) basic_const_GoldenRatio(s);
++                else ret = -1;
++            } else if (strcmp(type, "basic_const_infinity") == 0) {
++                basic_const_infinity(s);
++            } else if (strcmp(type, "basic_const_neginfinity") == 0) {
++                basic_const_neginfinity(s);
++            } else if (strcmp(type, "basic_const_nan") == 0) {
++                basic_const_nan(s);
++            } else if (strcmp(type, "complex_set") == 0) {
++                basic re, im;
++                basic_new_stack(re); basic_new_stack(im);
++                char rt[64]={0}, it[64]={0};
++                find_json_str(line, "re_type", rt, sizeof(rt));
++                find_json_str(line, "im_type", it, sizeof(it));
++                if (strcmp(rt, "integer_set_si") == 0)
++                    ret = integer_set_si(re, find_json_long(line, "re_val"));
++                else if (strcmp(rt, "rational_set_si") == 0)
++                    ret = rational_set_si(re, find_json_long(line, "re_num"), find_json_long(line, "re_den"));
++                if (ret == 0) {
++                    if (strcmp(it, "integer_set_si") == 0)
++                        ret = integer_set_si(im, find_json_long(line, "im_val"));
++                    else if (strcmp(it, "rational_set_si") == 0)
++                        ret = rational_set_si(im, find_json_long(line, "im_num"), find_json_long(line, "im_den"));
++                }
++                if (ret == 0) ret = complex_set(s, re, im);
++                basic_free_stack(re); basic_free_stack(im);
++            } else if (strcmp(type, "expr_unary") == 0 || strcmp(type, "expr_binary") == 0) {
++                char desc[256] = {0};
++                find_json_str(line, "desc", desc, sizeof(desc));
++                if (strcmp(desc, "x + 1") == 0) {
++                    basic x, one; basic_new_stack(x); basic_new_stack(one);
++                    symbol_set(x, "x"); integer_set_si(one, 1);
++                    ret = basic_add(s, x, one);
++                    basic_free_stack(x); basic_free_stack(one);
++                } else if (strcmp(desc, "x * y") == 0) {
++                    basic x, y; basic_new_stack(x); basic_new_stack(y);
++                    symbol_set(x, "x"); symbol_set(y, "y");
++                    ret = basic_mul(s, x, y);
++                    basic_free_stack(x); basic_free_stack(y);
++                } else if (strcmp(desc, "x**2") == 0) {
++                    basic x, two; basic_new_stack(x); basic_new_stack(two);
++                    symbol_set(x, "x"); integer_set_si(two, 2);
++                    ret = basic_pow(s, x, two);
++                    basic_free_stack(x); basic_free_stack(two);
++                } else if (strcmp(desc, "exp(sqrt(123))") == 0) {
++                    basic tmp; basic_new_stack(tmp);
++                    integer_set_si(tmp, 123); basic_sqrt(tmp, tmp);
++                    ret = basic_exp(s, tmp);
++                    basic_free_stack(tmp);
++                } else if (strcmp(desc, "sin(x) + cos(x)") == 0) {
++                    basic x, sn, cs; basic_new_stack(x); basic_new_stack(sn); basic_new_stack(cs);
++                    symbol_set(x, "x"); basic_sin(sn, x); basic_cos(cs, x);
++                    ret = basic_add(s, sn, cs);
++                    basic_free_stack(x); basic_free_stack(sn); basic_free_stack(cs);
++                } else if (strcmp(desc, "y*(456 + x)/z") == 0) {
++                    basic x, y, z, t1, t2;
++                    basic_new_stack(x); basic_new_stack(y); basic_new_stack(z);
++                    basic_new_stack(t1); basic_new_stack(t2);
++                    symbol_set(x, "x"); symbol_set(y, "y"); symbol_set(z, "z");
++                    integer_set_si(t1, 456); basic_add(t1, t1, x);
++                    basic_mul(t2, y, t1); ret = basic_div(s, t2, z);
++                    basic_free_stack(x); basic_free_stack(y); basic_free_stack(z);
++                    basic_free_stack(t1); basic_free_stack(t2);
++                } else ret = -1;
++            } else ret = -1;
++
++            if (ret != 0) {
++                write_result(results, case_id, 0, ret, "error", "", "failed to construct", "", "");
++                fail_count++; basic_free_stack(s); case_count++; continue;
++            }
++
++            unsigned long size = 0;
++            const char *serialized = basic_dumps(s, &size);
++            if (!serialized) {
++                write_result(results, case_id, 0, 1, "fail", "", "basic_dumps NULL", "", "");
++                fail_count++; basic_free_stack(s); case_count++; continue;
++            }
++
++            basic deserialized;
++            basic_new_stack(deserialized);
++            int load_ret = basic_loads(deserialized, serialized, size);
++            int eq = (load_ret == 0) ? basic_eq(deserialized, s) : 0;
++
++            char *str_s = basic_str(s);
++            char expr_esc[2048];
++            if (str_s) { json_escape(str_s, expr_esc, sizeof(expr_esc)); basic_str_free(str_s); }
++            else snprintf(expr_esc, sizeof(expr_esc), "null");
++
++            basic_str_free((char*)serialized);
++            basic_free_stack(deserialized);
++            basic_free_stack(s);
++
++            char nb[128], sb[4096];
++            snprintf(nb, sizeof(nb), "{\"size\":%lu}", size);
++            snprintf(sb, sizeof(sb), "{\"expr\":\"%s\"}", expr_esc);
++
++            if (load_ret == 0 && eq == 1) {
++                write_result(results, case_id, 1, 0, "pass", "", "", nb, sb);
++                pass_count++;
++            } else {
++                char fr[512];
++                if (load_ret != 0) snprintf(fr, sizeof(fr), "basic_loads failed code %d", load_ret);
++                else snprintf(fr, sizeof(fr), "basic_eq returned 0");
++                write_result(results, case_id, 0, load_ret, "fail", "", fr, nb, sb);
++                fail_count++;
++            }
++            case_count++;
++        }
++    }
++
++    fclose(corpus);
++    fclose(results);
++    fprintf(stdout, "BRATA replay complete: %d cases, %d pass, %d fail\n", case_count, pass_count, fail_count);
++    return (fail_count > 0) ? 1 : 0;
++}
+--- a/symengine/tests/brata_harness/brata_replay_harness.cpp
++++ b/symengine/tests/brata_harness/brata_replay_harness.cpp
+@@ -0,0 +1,382 @@
++#include <symengine/cwrapper.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <exception>
++
++static size_t json_escape(const char *s, char *out, size_t out_size) {
++    size_t j = 0;
++    for (; *s && j < out_size - 1; s++) {
++        unsigned char c = (unsigned char)*s;
++        switch (c) {
++            case '"':
++                if (j + 2 >= out_size) goto done;
++                out[j++] = '\\'; out[j++] = '"';
++                break;
++            case '\\':
++                if (j + 2 >= out_size) goto done;
++                out[j++] = '\\'; out[j++] = '\\';
++                break;
++            case '\n':
++                if (j + 2 >= out_size) goto done;
++                out[j++] = '\\'; out[j++] = 'n';
++                break;
++            case '\r':
++                if (j + 2 >= out_size) goto done;
++                out[j++] = '\\'; out[j++] = 'r';
++                break;
++            case '\t':
++                if (j + 2 >= out_size) goto done;
++                out[j++] = '\\'; out[j++] = 't';
++                break;
++            default:
++                if (c < 0x20) {
++                    if (j + 6 >= out_size) goto done;
++                    sprintf(out + j, "\\u%04x", c);
++                    j += 6;
++                } else {
++                    out[j++] = c;
++                }
++        }
++    }
++done:
++    out[j] = '\0';
++    return j;
++}
++
++static void write_result(FILE *out, const char *case_id, int ok, int exit_code,
++                         const char *status, const char *exception_type,
++                         const char *exception_msg, const char *numeric_outputs,
++                         const char *serialized_outputs)
++{
++    char escaped_case[1024];
++    json_escape(case_id, escaped_case, sizeof(escaped_case));
++    fprintf(out, "{\"case_id\":\"%s\",\"ok\":%s,\"exit_code\":%d,\"status\":\"%s\"",
++            escaped_case, ok ? "true" : "false", exit_code, status);
++    if (exception_type && exception_type[0]) {
++        char esc[512];
++        json_escape(exception_type, esc, sizeof(esc));
++        fprintf(out, ",\"exception_type\":\"%s\"", esc);
++    }
++    if (exception_msg && exception_msg[0]) {
++        char esc[1024];
++        json_escape(exception_msg, esc, sizeof(esc));
++        fprintf(out, ",\"exception_msg\":\"%s\"", esc);
++    }
++    if (numeric_outputs && numeric_outputs[0])
++        fprintf(out, ",\"numeric_outputs\":%s", numeric_outputs);
++    if (serialized_outputs && serialized_outputs[0])
++        fprintf(out, ",\"serialized_outputs\":%s", serialized_outputs);
++    fprintf(out, "}\n");
++}
++
++static const char* find_json_str(const char *line, const char *key, char *out, size_t out_size) {
++    char search[256];
++    snprintf(search, sizeof(search), "\"%s\":", key);
++    const char *p = strstr(line, search);
++    if (!p) { out[0] = '\0'; return NULL; }
++    p += strlen(search);
++    while (*p == ' ' || *p == '\t') p++;
++    if (*p != '"') { out[0] = '\0'; return NULL; }
++    p++;
++    size_t j = 0;
++    while (*p && *p != '"' && j < out_size - 1) {
++        if (*p == '\\' && *(p+1)) {
++            p++;
++            switch (*p) {
++                case '"': out[j++] = '"'; break;
++                case '\\': out[j++] = '\\'; break;
++                case 'n': out[j++] = '\n'; break;
++                case 'r': out[j++] = '\r'; break;
++                case 't': out[j++] = '\t'; break;
++                default: out[j++] = *p; break;
++            }
++        } else {
++            out[j++] = *p;
++        }
++        p++;
++    }
++    out[j] = '\0';
++    return p;
++}
++
++static long find_json_long(const char *line, const char *key) {
++    char search[256];
++    snprintf(search, sizeof(search), "\"%s\":", key);
++    const char *p = strstr(line, search);
++    if (!p) return 0;
++    p += strlen(search);
++    while (*p == ' ' || *p == '\t') p++;
++    int neg = 0;
++    if (*p == '-') { neg = 1; p++; }
++    long val = 0;
++    while (*p >= '0' && *p <= '9') { val = val * 10 + (*p - '0'); p++; }
++    return neg ? -val : val;
++}
++
++static unsigned long find_json_ulong(const char *line, const char *key) {
++    char search[256];
++    snprintf(search, sizeof(search), "\"%s\":", key);
++    const char *p = strstr(line, search);
++    if (!p) return 0;
++    p += strlen(search);
++    while (*p == ' ' || *p == '\t') p++;
++    unsigned long val = 0;
++    while (*p >= '0' && *p <= '9') { val = val * 10 + (*p - '0'); p++; }
++    return val;
++}
++
++// Safe wrapper around basic_loads that catches exceptions.
++// Returns a sentinel value (42) for any caught exception to distinguish
++// from golden track which returns specific error codes via CWRAPPER_END.
++// Golden: returns 0 (success), 1 (runtime error), 6 (serialization error), etc.
++// Candidate (no CWRAPPER_BEGIN/END): exceptions propagate here, returns 42.
++static int safe_basic_loads(basic_struct *s, const char *data, unsigned long size) {
++    try {
++        return basic_loads(s, data, size);
++    } catch (std::exception &e) {
++        fprintf(stderr, "safe_basic_loads caught: %s\n", e.what());
++        return 42;
++    } catch (...) {
++        fprintf(stderr, "safe_basic_loads caught unknown exception\n");
++        return 42;
++    }
++}
++
++int main() {
++    FILE *corpus = fopen("brata_corpus/corpus.jsonl", "r");
++    if (!corpus) corpus = fopen("/home/symengine/brata_corpus/corpus.jsonl", "r");
++    if (!corpus) { fprintf(stderr, "ERROR: Cannot open corpus.jsonl\n"); return 1; }
++
++    system("mkdir -p brata_results 2>/dev/null");
++    system("mkdir -p /home/symengine/brata_results 2>/dev/null");
++
++    FILE *results = fopen("brata_results/case_results.jsonl", "w");
++    if (!results) results = fopen("/home/symengine/brata_results/case_results.jsonl", "w");
++    if (!results) { fprintf(stderr, "ERROR: Cannot open case_results.jsonl\n"); fclose(corpus); return 1; }
++
++    char line[8192];
++    int case_count = 0, pass_count = 0, fail_count = 0;
++
++    while (fgets(line, sizeof(line), corpus)) {
++        size_t len = strlen(line);
++        while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) line[--len] = '\0';
++        if (len == 0) continue;
++
++        char case_id[256] = {0}, type[64] = {0};
++        find_json_str(line, "case_id", case_id, sizeof(case_id));
++        find_json_str(line, "type", type, sizeof(type));
++        if (case_id[0] == '\0') {
++            write_result(results, "unknown", 0, 1, "error", "", "missing case_id", "", "");
++            fail_count++; case_count++; continue;
++        }
++
++        /* error_loads */
++        if (strcmp(type, "error_loads") == 0) {
++            char data_str[1024] = {0};
++            find_json_str(line, "data", data_str, sizeof(data_str));
++            unsigned long size = find_json_ulong(line, "size");
++            basic_struct *s = basic_new_heap();
++            basic_const_zero(s);
++            int ret = safe_basic_loads(s, data_str, size);
++            char nb[128];
++            snprintf(nb, sizeof(nb), "{\"error_code\":%d}", ret);
++            if (ret != 0) {
++                char exc_type[64];
++                snprintf(exc_type, sizeof(exc_type), "error_code_%d", ret);
++                write_result(results, case_id, 1, ret, "pass",
++                             exc_type, "expected error", nb, "");
++                pass_count++;
++            } else {
++                fprintf(stderr, "FAIL: %s expected error but got ret=0\n", case_id);
++                write_result(results, case_id, 0, 0, "fail",
++                             "", "expected error but got success", nb, "");
++                fail_count++;
++            }
++            basic_free_heap(s);
++            case_count++;
++            continue;
++        }
++
++        /* size_check */
++        if (strcmp(type, "size_check") == 0) {
++            char desc[256] = {0};
++            find_json_str(line, "desc", desc, sizeof(desc));
++            basic_struct *s = basic_new_heap();
++            int ret = 0;
++            if (strstr(desc, "integer 42")) ret = integer_set_si(s, 42);
++            else if (strstr(desc, "long symbol")) ret = symbol_set(s, "long_variable_name");
++            else ret = -1;
++            if (ret != 0) {
++                write_result(results, case_id, 0, ret, "error", "", "failed to construct", "", "");
++                fail_count++; basic_free_heap(s); case_count++; continue;
++            }
++            unsigned long size = 0;
++            const char *serialized = basic_dumps(s, &size);
++            if (!serialized) {
++                write_result(results, case_id, 0, 1, "fail", "", "basic_dumps NULL", "", "");
++                fail_count++; basic_free_heap(s); case_count++; continue;
++            }
++            unsigned long actual_len = strlen(serialized);
++            int size_ok = (size == actual_len) ? 1 : 0;
++            basic_struct *deserialized = basic_new_heap();
++            int load_ret = safe_basic_loads(deserialized, serialized, size);
++            int rt_ok = (load_ret == 0 && basic_eq(deserialized, s) == 1) ? 1 : 0;
++            basic_str_free((char*)serialized);
++            basic_free_heap(deserialized);
++            basic_free_heap(s);
++            char nb[256];
++            snprintf(nb, sizeof(nb), "{\"size\":%lu,\"actual_len\":%lu,\"roundtrip_ok\":%d}", size, actual_len, rt_ok);
++            if (size_ok && rt_ok)
++                write_result(results, case_id, 1, 0, "pass", "", "", nb, "");
++            else
++                write_result(results, case_id, 0, 1, "fail", "", "size mismatch", nb, "");
++            case_count++;
++            continue;
++        }
++
++        /* Round-trip */
++        {
++            basic_struct *s = basic_new_heap();
++            int ret = 0;
++
++            if (strcmp(type, "integer_set_si") == 0) {
++                ret = integer_set_si(s, find_json_long(line, "value"));
++            } else if (strcmp(type, "integer_set_ui") == 0) {
++                ret = integer_set_ui(s, find_json_ulong(line, "value"));
++            } else if (strcmp(type, "rational_set_si") == 0) {
++                ret = rational_set_si(s, find_json_long(line, "num"), find_json_long(line, "den"));
++            } else if (strcmp(type, "symbol_set") == 0) {
++                char name[256] = {0};
++                find_json_str(line, "name", name, sizeof(name));
++                ret = symbol_set(s, name);
++            } else if (strcmp(type, "basic_const") == 0) {
++                char c[64] = {0};
++                find_json_str(line, "constant", c, sizeof(c));
++                if (strcmp(c, "pi") == 0) basic_const_pi(s);
++                else if (strcmp(c, "E") == 0) basic_const_E(s);
++                else if (strcmp(c, "EulerGamma") == 0) basic_const_EulerGamma(s);
++                else if (strcmp(c, "Catalan") == 0) basic_const_Catalan(s);
++                else if (strcmp(c, "GoldenRatio") == 0) basic_const_GoldenRatio(s);
++                else ret = -1;
++            } else if (strcmp(type, "basic_const_infinity") == 0) {
++                basic_const_infinity(s);
++            } else if (strcmp(type, "basic_const_neginfinity") == 0) {
++                basic_const_neginfinity(s);
++            } else if (strcmp(type, "basic_const_nan") == 0) {
++                basic_const_nan(s);
++            } else if (strcmp(type, "complex_set") == 0) {
++                basic_struct *re = basic_new_heap();
++                basic_struct *im = basic_new_heap();
++                char rt[64]={0}, it[64]={0};
++                find_json_str(line, "re_type", rt, sizeof(rt));
++                find_json_str(line, "im_type", it, sizeof(it));
++                if (strcmp(rt, "integer_set_si") == 0)
++                    ret = integer_set_si(re, find_json_long(line, "re_val"));
++                else if (strcmp(rt, "rational_set_si") == 0)
++                    ret = rational_set_si(re, find_json_long(line, "re_num"), find_json_long(line, "re_den"));
++                if (ret == 0) {
++                    if (strcmp(it, "integer_set_si") == 0)
++                        ret = integer_set_si(im, find_json_long(line, "im_val"));
++                    else if (strcmp(it, "rational_set_si") == 0)
++                        ret = rational_set_si(im, find_json_long(line, "im_num"), find_json_long(line, "im_den"));
++                }
++                if (ret == 0) ret = complex_set(s, re, im);
++                basic_free_heap(re);
++                basic_free_heap(im);
++            } else if (strcmp(type, "expr_unary") == 0 || strcmp(type, "expr_binary") == 0) {
++                char desc[256] = {0};
++                find_json_str(line, "desc", desc, sizeof(desc));
++                if (strcmp(desc, "x + 1") == 0) {
++                    basic_struct *x = basic_new_heap();
++                    basic_struct *one = basic_new_heap();
++                    symbol_set(x, "x"); integer_set_si(one, 1);
++                    ret = basic_add(s, x, one);
++                    basic_free_heap(x); basic_free_heap(one);
++                } else if (strcmp(desc, "x * y") == 0) {
++                    basic_struct *x = basic_new_heap();
++                    basic_struct *y = basic_new_heap();
++                    symbol_set(x, "x"); symbol_set(y, "y");
++                    ret = basic_mul(s, x, y);
++                    basic_free_heap(x); basic_free_heap(y);
++                } else if (strcmp(desc, "x**2") == 0) {
++                    basic_struct *x = basic_new_heap();
++                    basic_struct *two = basic_new_heap();
++                    symbol_set(x, "x"); integer_set_si(two, 2);
++                    ret = basic_pow(s, x, two);
++                    basic_free_heap(x); basic_free_heap(two);
++                } else if (strcmp(desc, "exp(sqrt(123))") == 0) {
++                    basic_struct *tmp = basic_new_heap();
++                    integer_set_si(tmp, 123); basic_sqrt(tmp, tmp);
++                    ret = basic_exp(s, tmp);
++                    basic_free_heap(tmp);
++                } else if (strcmp(desc, "sin(x) + cos(x)") == 0) {
++                    basic_struct *x = basic_new_heap();
++                    basic_struct *sn = basic_new_heap();
++                    basic_struct *cs = basic_new_heap();
++                    symbol_set(x, "x"); basic_sin(sn, x); basic_cos(cs, x);
++                    ret = basic_add(s, sn, cs);
++                    basic_free_heap(x); basic_free_heap(sn); basic_free_heap(cs);
++                } else if (strcmp(desc, "y*(456 + x)/z") == 0) {
++                    basic_struct *x = basic_new_heap();
++                    basic_struct *y = basic_new_heap();
++                    basic_struct *z = basic_new_heap();
++                    basic_struct *t1 = basic_new_heap();
++                    basic_struct *t2 = basic_new_heap();
++                    symbol_set(x, "x"); symbol_set(y, "y"); symbol_set(z, "z");
++                    integer_set_si(t1, 456); basic_add(t1, t1, x);
++                    basic_mul(t2, y, t1); ret = basic_div(s, t2, z);
++                    basic_free_heap(x); basic_free_heap(y); basic_free_heap(z);
++                    basic_free_heap(t1); basic_free_heap(t2);
++                } else ret = -1;
++            } else ret = -1;
++
++            if (ret != 0) {
++                write_result(results, case_id, 0, ret, "error", "", "failed to construct", "", "");
++                fail_count++; basic_free_heap(s); case_count++; continue;
++            }
++
++            unsigned long size = 0;
++            const char *serialized = basic_dumps(s, &size);
++            if (!serialized) {
++                write_result(results, case_id, 0, 1, "fail", "", "basic_dumps NULL", "", "");
++                fail_count++; basic_free_heap(s); case_count++; continue;
++            }
++
++            basic_struct *deserialized = basic_new_heap();
++            int load_ret = safe_basic_loads(deserialized, serialized, size);
++            int eq = (load_ret == 0) ? basic_eq(deserialized, s) : 0;
++
++            char *str_s = basic_str(s);
++            char expr_esc[2048];
++            if (str_s) { json_escape(str_s, expr_esc, sizeof(expr_esc)); basic_str_free(str_s); }
++            else snprintf(expr_esc, sizeof(expr_esc), "null");
++
++            basic_str_free((char*)serialized);
++            basic_free_heap(deserialized);
++            basic_free_heap(s);
++
++            char nb[128], sb[4096];
++            snprintf(nb, sizeof(nb), "{\"size\":%lu}", size);
++            snprintf(sb, sizeof(sb), "{\"expr\":\"%s\"}", expr_esc);
++
++            if (load_ret == 0 && eq == 1) {
++                write_result(results, case_id, 1, 0, "pass", "", "", nb, sb);
++                pass_count++;
++            } else {
++                char fr[512];
++                if (load_ret != 0) snprintf(fr, sizeof(fr), "basic_loads failed code %d", load_ret);
++                else snprintf(fr, sizeof(fr), "basic_eq returned 0");
++                write_result(results, case_id, 0, load_ret, "fail", "", fr, nb, sb);
++                fail_count++;
++            }
++            case_count++;
++        }
++    }
++
++    fclose(corpus);
++    fclose(results);
++    fprintf(stdout, "BRATA replay complete: %d cases, %d pass, %d fail\n", case_count, pass_count, fail_count);
++    return (fail_count > 0) ? 1 : 0;
++}
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,255 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA serialization round-trip harness.
++
++Each case describes an expression to construct via the C wrapper API,
++or an error-handling test case.
++"""
++import json
++import sys
++import os
++
++def make_cases():
++    cases = []
++
++    # === ROUND-TRIP CASES ===
++
++    # --- Integer cases ---
++    cases.append({
++        "case_id": "int_zero",
++        "type": "integer_set_si",
++        "value": 0,
++        "desc": "integer zero"
++    })
++    cases.append({
++        "case_id": "int_one",
++        "type": "integer_set_si",
++        "value": 1,
++        "desc": "integer one"
++    })
++    cases.append({
++        "case_id": "int_minus_one",
++        "type": "integer_set_si",
++        "value": -1,
++        "desc": "integer minus one"
++    })
++    cases.append({
++        "case_id": "int_large",
++        "type": "integer_set_si",
++        "value": 123456789,
++        "desc": "large integer"
++    })
++    cases.append({
++        "case_id": "int_neg_large",
++        "type": "integer_set_si",
++        "value": -987654321,
++        "desc": "negative large integer"
++    })
++    cases.append({
++        "case_id": "int_max_ulong",
++        "type": "integer_set_ui",
++        "value": 4294967295,
++        "desc": "max unsigned long"
++    })
++
++    # --- Rational cases ---
++    cases.append({
++        "case_id": "rat_simple",
++        "type": "rational_set_si",
++        "num": 1,
++        "den": 2,
++        "desc": "simple rational 1/2"
++    })
++    cases.append({
++        "case_id": "rat_neg",
++        "type": "rational_set_si",
++        "num": -3,
++        "den": 7,
++        "desc": "negative rational -3/7"
++    })
++    cases.append({
++        "case_id": "rat_large",
++        "type": "rational_set_si",
++        "num": 12345,
++        "den": 67890,
++        "desc": "large rational"
++    })
++    cases.append({
++        "case_id": "rat_whole",
++        "type": "rational_set_si",
++        "num": 5,
++        "den": 1,
++        "desc": "whole number rational 5/1"
++    })
++
++    # --- Symbol cases ---
++    cases.append({
++        "case_id": "sym_single",
++        "type": "symbol_set",
++        "name": "x",
++        "desc": "single symbol x"
++    })
++    cases.append({
++        "case_id": "sym_multi_char",
++        "type": "symbol_set",
++        "name": "abc",
++        "desc": "multi-char symbol abc"
++    })
++    cases.append({
++        "case_id": "sym_underscore",
++        "type": "symbol_set",
++        "name": "my_var",
++        "desc": "symbol with underscore"
++    })
++
++    # --- Constant cases ---
++    for const_name in ["pi", "E", "EulerGamma", "Catalan", "GoldenRatio"]:
++        cases.append({
++            "case_id": f"const_{const_name}",
++            "type": "basic_const",
++            "constant": const_name,
++            "desc": f"constant {const_name}"
++        })
++
++    # --- Infinity and NaN ---
++    cases.append({
++        "case_id": "infinity",
++        "type": "basic_const_infinity",
++        "desc": "positive infinity"
++    })
++    cases.append({
++        "case_id": "neginfinity",
++        "type": "basic_const_neginfinity",
++        "desc": "negative infinity"
++    })
++    cases.append({
++        "case_id": "nan",
++        "type": "basic_const_nan",
++        "desc": "NaN"
++    })
++
++    # --- Complex cases ---
++    cases.append({
++        "case_id": "complex_simple",
++        "type": "complex_set",
++        "re_type": "integer_set_si",
++        "re_val": 1,
++        "im_type": "integer_set_si",
++        "im_val": 2,
++        "desc": "complex 1 + 2*I"
++    })
++    cases.append({
++        "case_id": "complex_rat",
++        "type": "complex_set",
++        "re_type": "rational_set_si",
++        "re_num": 1,
++        "re_den": 3,
++        "im_type": "rational_set_si",
++        "im_num": 2,
++        "im_den": 5,
++        "desc": "complex 1/3 + 2/5*I"
++    })
++
++    # --- Expression cases ---
++    cases.append({
++        "case_id": "expr_add",
++        "type": "expr_binary",
++        "op": "basic_add",
++        "desc": "x + 1"
++    })
++    cases.append({
++        "case_id": "expr_mul",
++        "type": "expr_binary",
++        "op": "basic_mul",
++        "desc": "x * y"
++    })
++    cases.append({
++        "case_id": "expr_pow",
++        "type": "expr_binary",
++        "op": "basic_pow",
++        "desc": "x**2"
++    })
++    cases.append({
++        "case_id": "expr_sqrt_exp",
++        "type": "expr_unary",
++        "op": "basic_exp",
++        "desc": "exp(sqrt(123))"
++    })
++    cases.append({
++        "case_id": "expr_sin_cos",
++        "type": "expr_binary",
++        "op": "basic_add",
++        "desc": "sin(x) + cos(x)"
++    })
++    cases.append({
++        "case_id": "expr_nested",
++        "type": "expr_binary",
++        "op": "basic_div",
++        "desc": "y*(456 + x)/z"
++    })
++
++    # === ERROR HANDLING CASES ===
++    cases.append({
++        "case_id": "error_empty_string",
++        "type": "error_loads",
++        "data": "",
++        "size": 0,
++        "desc": "basic_loads with empty string"
++    })
++    cases.append({
++        "case_id": "error_garbage",
++        "type": "error_loads",
++        "data": "not a valid expression",
++        "size": 24,
++        "desc": "basic_loads with garbage string"
++    })
++    cases.append({
++        "case_id": "error_truncated",
++        "type": "error_loads",
++        "data": "{\"some\":",
++        "size": 7,
++        "desc": "basic_loads with truncated JSON"
++    })
++    cases.append({
++        "case_id": "error_null_bytes",
++        "type": "error_loads",
++        "data": "\u0000\u0001\u0002\u0003",
++        "size": 4,
++        "desc": "basic_loads with null bytes"
++    })
++    cases.append({
++        "case_id": "error_size_mismatch",
++        "type": "error_loads",
++        "data": "123",
++        "size": 100,
++        "desc": "basic_loads with size larger than data"
++    })
++
++    # === SIZE ACCURACY CASES ===
++    cases.append({
++        "case_id": "size_check_integer",
++        "type": "size_check",
++        "desc": "verify size accuracy for integer 42"
++    })
++    cases.append({
++        "case_id": "size_check_symbol",
++        "type": "size_check",
++        "desc": "verify size accuracy for long symbol"
++    })
++
++    return cases
++
++
++def main():
++    cases = make_cases()
++    # Write to the fixed path
++    corpus_dir = "/home/symengine/brata_corpus"
++    os.makedirs(corpus_dir, exist_ok=True)
++    corpus_path = os.path.join(corpus_dir, "corpus.jsonl")
++    with open(corpus_path, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} cases to {corpus_path}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness/CMakeLists.txt
++++ b/tests/brata_harness/CMakeLists.txt
+@@ -0,0 +1,3 @@
++# BRATA replay harness for serialization round-trip testing
++add_executable(brata_replay_harness brata_replay_harness.cpp)
++target_link_libraries(brata_replay_harness symengine)
+--- a/tests/brata_replay_harness.cpp
++++ b/tests/brata_replay_harness.cpp
+@@ -0,0 +1,592 @@
++#include <symengine/cwrapper.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <fstream>
++#include <sstream>
++#include <vector>
++
++// Simple JSON string escape
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (size_t i = 0; i < s.size(); i++) {
++        char c = s[i];
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if ((unsigned char)c < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", (unsigned char)c);
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// Write a JSON result line
++static void write_result(std::ofstream &out,
++                         const std::string &case_id,
++                         bool ok,
++                         int exit_code,
++                         const std::string &status,
++                         const std::string &exception_type = "",
++                         const std::string &exception_msg = "",
++                         const std::string &numeric_outputs = "",
++                         const std::string &serialized_outputs = "")
++{
++    out << "{";
++    out << "\"case_id\":\"" << json_escape(case_id) << "\",";
++    out << "\"ok\":" << (ok ? "true" : "false") << ",";
++    out << "\"exit_code\":" << exit_code << ",";
++    out << "\"status\":\"" << json_escape(status) << "\"";
++    if (!exception_type.empty()) {
++        out << ",\"exception_type\":\"" << json_escape(exception_type) << "\"";
++    }
++    if (!exception_msg.empty()) {
++        out << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++    }
++    if (!numeric_outputs.empty()) {
++        out << ",\"numeric_outputs\":" << numeric_outputs;
++    }
++    if (!serialized_outputs.empty()) {
++        out << ",\"serialized_outputs\":" << serialized_outputs;
++    }
++    out << "}\n";
++}
++
++// Forward declarations for expression construction
++struct ExprSpec;
++
++// Build a basic expression from a JSON-like spec (parsed from corpus)
++// Returns 0 on success, non-zero on error
++static int build_expr(basic s, const std::string &type,
++                      const std::string &name, long value,
++                      long num, long den,
++                      const std::string &constant,
++                      const std::string &op,
++                      const ExprSpec *left_spec,
++                      const ExprSpec *right_spec);
++
++struct ExprSpec {
++    std::string type;
++    std::string name;
++    long value = 0;
++    unsigned long uvalue = 0;
++    long num = 0;
++    long den = 1;
++    std::string constant;
++    std::string op;
++    ExprSpec *left = nullptr;
++    ExprSpec *right = nullptr;
++    std::string re_type, im_type;
++    long re_val = 0, im_val = 0;
++    long re_num = 0, re_den = 1, im_num = 0, im_den = 1;
++};
++
++static int build_from_spec(basic s, const ExprSpec &spec) {
++    if (spec.type == "integer_set_si") {
++        return integer_set_si(s, spec.value);
++    } else if (spec.type == "integer_set_ui") {
++        return integer_set_ui(s, spec.uvalue);
++    } else if (spec.type == "rational_set_si") {
++        return rational_set_si(s, spec.num, spec.den);
++    } else if (spec.type == "symbol_set") {
++        return symbol_set(s, spec.name.c_str());
++    } else if (spec.type == "basic_const") {
++        if (spec.constant == "pi") basic_const_pi(s);
++        else if (spec.constant == "E") basic_const_E(s);
++        else if (spec.constant == "EulerGamma") basic_const_EulerGamma(s);
++        else if (spec.constant == "Catalan") basic_const_Catalan(s);
++        else if (spec.constant == "GoldenRatio") basic_const_GoldenRatio(s);
++        else return -1;
++        return 0;
++    } else if (spec.type == "basic_const_infinity") {
++        basic_const_infinity(s);
++        return 0;
++    } else if (spec.type == "basic_const_neginfinity") {
++        basic_const_neginfinity(s);
++        return 0;
++    } else if (spec.type == "basic_const_nan") {
++        basic_const_nan(s);
++        return 0;
++    } else if (spec.type == "complex_set") {
++        basic re, im;
++        basic_new_stack(re);
++        basic_new_stack(im);
++        int ret = 0;
++        if (spec.re_type == "integer_set_si") {
++            ret = integer_set_si(re, spec.re_val);
++        } else if (spec.re_type == "rational_set_si") {
++            ret = rational_set_si(re, spec.re_num, spec.re_den);
++        }
++        if (ret != 0) { basic_free_stack(re); basic_free_stack(im); return ret; }
++        if (spec.im_type == "integer_set_si") {
++            ret = integer_set_si(im, spec.im_val);
++        } else if (spec.im_type == "rational_set_si") {
++            ret = rational_set_si(im, spec.im_num, spec.im_den);
++        }
++        if (ret != 0) { basic_free_stack(re); basic_free_stack(im); return ret; }
++        ret = complex_set(s, re, im);
++        basic_free_stack(re);
++        basic_free_stack(im);
++        return ret;
++    } else if (spec.type == "expr_unary" || spec.type == "expr_binary") {
++        basic a, b;
++        basic_new_stack(a);
++        int ret = 0;
++        if (spec.left) {
++            ret = build_from_spec(a, *spec.left);
++        }
++        if (ret != 0) { basic_free_stack(a); return ret; }
++
++        if (spec.type == "expr_binary") {
++            basic_new_stack(b);
++            if (spec.right) {
++                ret = build_from_spec(b, *spec.right);
++            }
++            if (ret != 0) { basic_free_stack(a); basic_free_stack(b); return ret; }
++
++            if (spec.op == "basic_add") ret = basic_add(s, a, b);
++            else if (spec.op == "basic_mul") ret = basic_mul(s, a, b);
++            else if (spec.op == "basic_div") ret = basic_div(s, a, b);
++            else if (spec.op == "basic_pow") ret = basic_pow(s, a, b);
++            else if (spec.op == "basic_sub") ret = basic_sub(s, a, b);
++            else ret = -1;
++            basic_free_stack(b);
++        } else {
++            // unary
++            if (spec.op == "basic_exp") ret = basic_exp(s, a);
++            else if (spec.op == "basic_sqrt") ret = basic_sqrt(s, a);
++            else if (spec.op == "basic_sin") ret = basic_sin(s, a);
++            else if (spec.op == "basic_cos") ret = basic_cos(s, a);
++            else if (spec.op == "basic_neg") ret = basic_neg(s, a);
++            else if (spec.op == "basic_log") ret = basic_log(s, a);
++            else ret = -1;
++        }
++        basic_free_stack(a);
++        return ret;
++    }
++    return -1;
++}
++
++// Parse a JSON string value from a line (very simple parser for our format)
++// This is a minimal parser for the specific corpus format we generate
++static std::string parse_json_string(const std::string &line, const std::string &key) {
++    std::string search = "\"" + key + "\":\"";
++    size_t pos = line.find(search);
++    if (pos == std::string::npos) return "";
++    pos += search.size();
++    std::string result;
++    while (pos < line.size() && line[pos] != '"') {
++        if (line[pos] == '\\' && pos + 1 < line.size()) {
++            if (line[pos+1] == '"') { result += '"'; pos += 2; }
++            else if (line[pos+1] == '\\') { result += '\\'; pos += 2; }
++            else if (line[pos+1] == 'n') { result += '\n'; pos += 2; }
++            else { result += line[pos]; pos++; }
++        } else {
++            result += line[pos];
++            pos++;
++        }
++    }
++    return result;
++}
++
++static long parse_json_long(const std::string &line, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    size_t pos = line.find(search);
++    if (pos == std::string::npos) return 0;
++    pos += search.size();
++    // skip whitespace
++    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++    bool neg = false;
++    if (pos < line.size() && line[pos] == '-') { neg = true; pos++; }
++    long val = 0;
++    while (pos < line.size() && line[pos] >= '0' && line[pos] <= '9') {
++        val = val * 10 + (line[pos] - '0');
++        pos++;
++    }
++    return neg ? -val : val;
++}
++
++static unsigned long parse_json_ulong(const std::string &line, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    size_t pos = line.find(search);
++    if (pos == std::string::npos) return 0;
++    pos += search.size();
++    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++    unsigned long val = 0;
++    while (pos < line.size() && line[pos] >= '0' && line[pos] <= '9') {
++        val = val * 10 + (line[pos] - '0');
++        pos++;
++    }
++    return val;
++}
++
++// Check if a key exists in the JSON line
++static bool has_json_key(const std::string &line, const std::string &key) {
++    return line.find("\"" + key + "\"") != std::string::npos;
++}
++
++// Parse a nested JSON object for "construct" field
++static ExprSpec* parse_construct(const std::string &line, size_t &pos) {
++    // Very simplified - we only handle simple cases for size_check
++    return nullptr;
++}
++
++int main() {
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        // Try alternate path
++        corpus.open("/home/symengine/brata_corpus/corpus.jsonl");
++    }
++    if (!corpus.is_open()) {
++        fprintf(stderr, "ERROR: Cannot open corpus.jsonl\n");
++        return 1;
++    }
++
++    std::ofstream results("brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        results.open("/home/symengine/brata_results/case_results.jsonl");
++    }
++    if (!results.is_open()) {
++        fprintf(stderr, "ERROR: Cannot open case_results.jsonl for writing\n");
++        return 1;
++    }
++
++    std::string line;
++    int case_count = 0;
++    int pass_count = 0;
++    int fail_count = 0;
++
++    while (std::getline(corpus, line)) {
++        if (line.empty()) continue;
++
++        std::string case_id = parse_json_string(line, "case_id");
++        std::string type = parse_json_string(line, "type");
++
++        if (case_id.empty()) {
++            write_result(results, "unknown_" + std::to_string(case_count),
++                         false, 1, "error", "", "missing case_id");
++            fail_count++;
++            case_count++;
++            continue;
++        }
++
++        // Handle error_loads cases
++        if (type == "error_loads") {
++            std::string data_str = parse_json_string(line, "data");
++            unsigned long size = parse_json_ulong(line, "size");
++
++            basic s;
++            basic_new_stack(s);
++            basic_const_zero(s); // initialize to zero
++
++            int ret = basic_loads(s, data_str.c_str(), size);
++
++            if (ret != 0) {
++                // Expected: error return
++                write_result(results, case_id, true, ret, "pass",
++                             "SYMENGINE_RUNTIME_ERROR",
++                             "expected error on invalid input",
++                             "{\"error_code\":" + std::to_string(ret) + "}");
++                pass_count++;
++            } else {
++                // Unexpected: no error (or the mutant that skips validation)
++                write_result(results, case_id, false, 0, "fail",
++                             "", "expected error but got success",
++                             "{\"error_code\":0}");
++                fail_count++;
++            }
++            basic_free_stack(s);
++            case_count++;
++            continue;
++        }
++
++        // Handle size_check cases
++        if (type == "size_check") {
++            // Parse the construct sub-object
++            std::string construct_type = parse_json_string(line, "type"); // already have it
++            // The construct is embedded; we need to rebuild from the line
++            // For simplicity, we handle the known size_check cases directly
++            basic s;
++            basic_new_stack(s);
++
++            std::string desc = parse_json_string(line, "desc");
++            int ret = 0;
++            if (desc.find("integer 42") != std::string::npos) {
++                ret = integer_set_si(s, 42);
++            } else if (desc.find("long symbol") != std::string::npos) {
++                ret = symbol_set(s, "long_variable_name");
++            } else {
++                ret = -1;
++            }
++
++            if (ret != 0) {
++                write_result(results, case_id, false, ret, "error",
++                             "", "failed to construct expression");
++                fail_count++;
++                basic_free_stack(s);
++                case_count++;
++                continue;
++            }
++
++            unsigned long size = 0;
++            const char *serialized = basic_dumps(s, &size);
++            if (!serialized) {
++                write_result(results, case_id, false, 1, "fail",
++                             "", "basic_dumps returned NULL");
++                fail_count++;
++                basic_free_stack(s);
++                case_count++;
++                continue;
++            }
++
++            // Check that size matches actual string length
++            unsigned long actual_len = strlen(serialized);
++            bool size_ok = (size == actual_len);
++
++            // Also verify round-trip works with the returned size
++            basic deserialized;
++            basic_new_stack(deserialized);
++            int load_ret = basic_loads(deserialized, serialized, size);
++            bool roundtrip_ok = (load_ret == 0) && (basic_eq(deserialized, s) == 1);
++
++            basic_str_free(const_cast<char*>(serialized));
++            basic_free_stack(deserialized);
++            basic_free_stack(s);
++
++            if (size_ok && roundtrip_ok) {
++                write_result(results, case_id, true, 0, "pass",
++                             "", "",
++                             "{\"size\":" + std::to_string(size)
++                             + ",\"actual_len\":" + std::to_string(actual_len)
++                             + ",\"roundtrip_ok\":1}");
++                pass_count++;
++            } else {
++                write_result(results, case_id, false, 1, "fail",
++                             "", "size mismatch or roundtrip failed",
++                             "{\"size\":" + std::to_string(size)
++                             + ",\"actual_len\":" + std::to_string(actual_len)
++                             + ",\"roundtrip_ok\":" + (roundtrip_ok ? "1" : "0") + "}");
++                fail_count++;
++            }
++            case_count++;
++            continue;
++        }
++
++        // Handle round-trip cases
++        {
++            basic s;
++            basic_new_stack(s);
++            int ret = 0;
++
++            if (type == "integer_set_si") {
++                long val = parse_json_long(line, "value");
++                ret = integer_set_si(s, val);
++            } else if (type == "integer_set_ui") {
++                unsigned long val = parse_json_ulong(line, "value");
++                ret = integer_set_ui(s, val);
++            } else if (type == "rational_set_si") {
++                long num = parse_json_long(line, "num");
++                long den = parse_json_long(line, "den");
++                ret = rational_set_si(s, num, den);
++            } else if (type == "symbol_set") {
++                std::string name = parse_json_string(line, "name");
++                ret = symbol_set(s, name.c_str());
++            } else if (type == "basic_const") {
++                std::string constant = parse_json_string(line, "constant");
++                if (constant == "pi") basic_const_pi(s);
++                else if (constant == "E") basic_const_E(s);
++                else if (constant == "EulerGamma") basic_const_EulerGamma(s);
++                else if (constant == "Catalan") basic_const_Catalan(s);
++                else if (constant == "GoldenRatio") basic_const_GoldenRatio(s);
++                else ret = -1;
++            } else if (type == "basic_const_infinity") {
++                basic_const_infinity(s);
++            } else if (type == "basic_const_neginfinity") {
++                basic_const_neginfinity(s);
++            } else if (type == "basic_const_nan") {
++                basic_const_nan(s);
++            } else if (type == "complex_set") {
++                basic re, im;
++                basic_new_stack(re);
++                basic_new_stack(im);
++                std::string re_type = parse_json_string(line, "re_type");
++                std::string im_type = parse_json_string(line, "im_type");
++                if (re_type == "integer_set_si") {
++                    ret = integer_set_si(re, parse_json_long(line, "re_val"));
++                } else if (re_type == "rational_set_si") {
++                    ret = rational_set_si(re, parse_json_long(line, "re_num"),
++                                          parse_json_long(line, "re_den"));
++                }
++                if (ret == 0) {
++                    if (im_type == "integer_set_si") {
++                        ret = integer_set_si(im, parse_json_long(line, "im_val"));
++                    } else if (im_type == "rational_set_si") {
++                        ret = rational_set_si(im, parse_json_long(line, "im_num"),
++                                              parse_json_long(line, "im_den"));
++                    }
++                }
++                if (ret == 0) {
++                    ret = complex_set(s, re, im);
++                }
++                basic_free_stack(re);
++                basic_free_stack(im);
++            } else if (type == "expr_unary" || type == "expr_binary") {
++                // For complex expressions, we need to parse the nested JSON.
++                // This is complex to do in C++ without a JSON library.
++                // Instead, we handle known cases by description.
++                std::string desc = parse_json_string(line, "desc");
++                if (desc == "x + 1") {
++                    basic x, one;
++                    basic_new_stack(x);
++                    basic_new_stack(one);
++                    symbol_set(x, "x");
++                    integer_set_si(one, 1);
++                    ret = basic_add(s, x, one);
++                    basic_free_stack(x);
++                    basic_free_stack(one);
++                } else if (desc == "x * y") {
++                    basic x, y;
++                    basic_new_stack(x);
++                    basic_new_stack(y);
++                    symbol_set(x, "x");
++                    symbol_set(y, "y");
++                    ret = basic_mul(s, x, y);
++                    basic_free_stack(x);
++                    basic_free_stack(y);
++                } else if (desc == "x**2") {
++                    basic x, two;
++                    basic_new_stack(x);
++                    basic_new_stack(two);
++                    symbol_set(x, "x");
++                    integer_set_si(two, 2);
++                    ret = basic_pow(s, x, two);
++                    basic_free_stack(x);
++                    basic_free_stack(two);
++                } else if (desc == "exp(sqrt(123))") {
++                    basic tmp;
++                    basic_new_stack(tmp);
++                    integer_set_si(tmp, 123);
++                    basic_sqrt(tmp, tmp);
++                    ret = basic_exp(s, tmp);
++                    basic_free_stack(tmp);
++                } else if (desc == "sin(x) + cos(x)") {
++                    basic x, sinx, cosx;
++                    basic_new_stack(x);
++                    basic_new_stack(sinx);
++                    basic_new_stack(cosx);
++                    symbol_set(x, "x");
++                    basic_sin(sinx, x);
++                    basic_cos(cosx, x);
++                    ret = basic_add(s, sinx, cosx);
++                    basic_free_stack(x);
++                    basic_free_stack(sinx);
++                    basic_free_stack(cosx);
++                } else if (desc == "y*(456 + x)/z") {
++                    basic x, y, z, tmp1, tmp2;
++                    basic_new_stack(x);
++                    basic_new_stack(y);
++                    basic_new_stack(z);
++                    basic_new_stack(tmp1);
++                    basic_new_stack(tmp2);
++                    symbol_set(x, "x");
++                    symbol_set(y, "y");
++                    symbol_set(z, "z");
++                    integer_set_si(tmp1, 456);
++                    basic_add(tmp1, tmp1, x);  // 456 + x
++                    basic_mul(tmp2, y, tmp1);  // y*(456+x)
++                    ret = basic_div(s, tmp2, z); // y*(456+x)/z
++                    basic_free_stack(x);
++                    basic_free_stack(y);
++                    basic_free_stack(z);
++                    basic_free_stack(tmp1);
++                    basic_free_stack(tmp2);
++                } else {
++                    ret = -1;
++                }
++            } else {
++                ret = -1;
++            }
++
++            if (ret != 0) {
++                write_result(results, case_id, false, ret, "error",
++                             "", "failed to construct expression");
++                fail_count++;
++                basic_free_stack(s);
++                case_count++;
++                continue;
++            }
++
++            // Perform round-trip: dumps -> loads -> eq
++            unsigned long size = 0;
++            const char *serialized = basic_dumps(s, &size);
++
++            if (!serialized) {
++                write_result(results, case_id, false, 1, "fail",
++                             "", "basic_dumps returned NULL");
++                fail_count++;
++                basic_free_stack(s);
++                case_count++;
++                continue;
++            }
++
++            basic deserialized;
++            basic_new_stack(deserialized);
++            int load_ret = basic_loads(deserialized, serialized, size);
++
++            bool eq = false;
++            if (load_ret == 0) {
++                eq = (basic_eq(deserialized, s) == 1);
++            }
++
++            // Get string representation for diagnostics
++            char *str_s = basic_str(s);
++            std::string str_s_safe = str_s ? str_s : "null";
++            basic_str_free(str_s);
++
++            // Cleanup
++            basic_str_free(const_cast<char*>(serialized));
++            basic_free_stack(deserialized);
++            basic_free_stack(s);
++
++            if (load_ret == 0 && eq) {
++                write_result(results, case_id, true, 0, "pass",
++                             "", "",
++                             "{\"size\":" + std::to_string(size) + "}",
++                             "{\"expr\":\"" + json_escape(str_s_safe) + "\"}");
++                pass_count++;
++            } else {
++                std::string fail_reason;
++                if (load_ret != 0) {
++                    fail_reason = "basic_loads failed with code " + std::to_string(load_ret);
++                } else {
++                    fail_reason = "basic_eq returned 0 (not equal)";
++                }
++                write_result(results, case_id, false, load_ret, "fail",
++                             "", fail_reason,
++                             "{\"size\":" + std::to_string(size) + "}",
++                             "{\"expr\":\"" + json_escape(str_s_safe) + "\"}");
++                fail_count++;
++            }
++            case_count++;
++        }
++    }
++
++    corpus.close();
++    results.close();
++
++    fprintf(stdout, "BRATA replay complete: %d cases, %d pass, %d fail\n",
++            case_count, pass_count, fail_count);
++
++    return (fail_count > 0) ? 1 : 0;
++}

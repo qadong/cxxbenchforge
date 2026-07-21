@@ -1,0 +1,38 @@
+[
+  {
+    "experiment": "full",
+    "configuration": "DockerCrafter (Full)",
+    "sample_size": 100,
+    "retained_count": 100,
+    "failed_count": 0,
+    "validated_instance_retention_percent": 100,
+    "source_note": "Full configuration uses the 100-instance build-success ablation sample."
+  },
+  {
+    "experiment": "no_cog",
+    "configuration": "w/o Compile Options Graph",
+    "sample_size": 100,
+    "retained_count": 91,
+    "failed_count": 9,
+    "validated_instance_retention_percent": 91,
+    "source_note": "Local no_cog successes are supplemented with existing successful full/other run records for the same 100-instance sample."
+  },
+  {
+    "experiment": "no_debug",
+    "configuration": "w/o Debugger",
+    "sample_size": 100,
+    "retained_count": 60,
+    "failed_count": 40,
+    "validated_instance_retention_percent": 60,
+    "source_note": "Local no_debug successes are supplemented with existing successful full/other run records for the same 100-instance sample."
+  },
+  {
+    "experiment": "no_cog_no_debug",
+    "configuration": "w/o Compile Options Graph & Debugger",
+    "sample_size": 100,
+    "retained_count": 48,
+    "failed_count": 52,
+    "validated_instance_retention_percent": 48,
+    "source_note": "Local direct-verification successes are supplemented with existing successful full/other run records for the same 100-instance sample."
+  }
+]

@@ -1,0 +1,347 @@
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for mcf_graph::add_edge boundary testing.
++
++Generation mode: seed_mutation / input_family_expansion
++We generate test cases across the input dimensions:
++  - cap: negative, zero, positive (boundary values)
++  - cost: negative, zero, positive (boundary values)
++  - from/to: valid indices, self-loop, out-of-range
++  - graph size: small (2), larger (5)
++
++Boundary families:
++  - cap = -1, 0, 1, 5  (negative, zero boundary, small positive)
++  - cost = -1, 0, 1, 5 (negative, zero boundary, small positive)
++  - from = 0, to = 0 (self-loop)
++  - from = 0, to = 1 (normal edge)
++  - graph sizes: 2, 5
++
++Failure modes targeted:
++  - Negative cap should cause assertion failure (SIGABRT)
++  - Negative cost should cause assertion failure (SIGABRT)
++  - cap = 0 should be accepted (golden) but rejected by mutant (cap >= 1)
++  - cost = 0 should be accepted
++  - Positive cap/cost should be accepted
++"""
++
++import json
++import sys
++import os
++
++def generate_cases():
++    cases = []
++    case_id = 0
++
++    # Graph sizes
++    for n in [2, 5]:
++        # from/to pairs
++        pairs = [(0, 1), (0, 0)]  # normal edge, self-loop
++        if n > 2:
++            pairs.append((1, 2))
++
++        for from_node, to_node in pairs:
++            if from_node >= n or to_node >= n:
++                continue
++
++            # cap values: negative, zero boundary, positive
++            for cap in [-1, 0, 1, 5]:
++                # cost values: negative, zero boundary, positive
++                for cost in [-1, 0, 1, 5]:
++                    case = {
++                        "case_id": f"case_{case_id}",
++                        "n": n,
++                        "from": from_node,
++                        "to": to_node,
++                        "cap": cap,
++                        "cost": cost,
++                        "expected_accept": (cap >= 0 and cost >= 0),
++                        "expected_death": (cap < 0 or cost < 0),
++                        "boundary_family": (
++                            "negative_cap" if cap < 0 else
++                            "zero_cap" if cap == 0 else
++                            "positive_cap"
++                        ) + "_" + (
++                            "negative_cost" if cost < 0 else
++                            "zero_cost" if cost == 0 else
++                            "positive_cost"
++                        )
++                    }
++                    cases.append(case)
++                    case_id += 1
++
++    return cases
++
++
++def main():
++    cases = generate_cases()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} test cases to brata_corpus/corpus.jsonl")
++
++
++if __name__ == "__main__":
++    main()
+--- a/test/brata_replay.cpp
++++ b/test/brata_replay.cpp
+@@ -0,0 +1,245 @@
++#include <algorithm>
++#include <cassert>
++#include <csignal>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <vector>
++
++#include <atcoder/mincostflow>
++
++// JSON escape helper for writing safe JSON strings
++static std::string json_escape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b";  break;
++            case '\f': out += "\\f";  break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", c);
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct TestCase {
++    std::string case_id;
++    int n;
++    int from;
++    int to;
++    int cap;
++    int cost;
++    bool expected_accept;
++    bool expected_death;
++    std::string boundary_family;
++};
++
++static TestCase parse_case(const std::string& line) {
++    // Minimal JSON parsing - just extract fields we need
++    TestCase tc;
++    tc.case_id = "";
++    tc.n = 0;
++    tc.from = 0;
++    tc.to = 0;
++    tc.cap = 0;
++    tc.cost = 0;
++    tc.expected_accept = false;
++    tc.expected_death = false;
++
++    auto find_str = [&](const std::string& key) -> std::string {
++        auto pos = line.find("\"" + key + "\"");
++        if (pos == std::string::npos) return "";
++        pos = line.find(':', pos);
++        if (pos == std::string::npos) return "";
++        pos = line.find('"', pos);
++        if (pos == std::string::npos) return "";
++        auto start = pos + 1;
++        auto end = line.find('"', start);
++        if (end == std::string::npos) return "";
++        return line.substr(start, end - start);
++    };
++
++    auto find_int = [&](const std::string& key) -> int {
++        auto pos = line.find("\"" + key + "\"");
++        if (pos == std::string::npos) return 0;
++        pos = line.find(':', pos);
++        if (pos == std::string::npos) return 0;
++        pos = line.find_first_not_of(": ", pos);
++        if (pos == std::string::npos) return 0;
++        // Read until comma or closing brace
++        auto end = line.find_first_of(",}", pos);
++        if (end == std::string::npos) end = line.size();
++        std::string val = line.substr(pos, end - pos);
++        // Trim whitespace
++        while (!val.empty() && (val[0] == ' ' || val[0] == '\t')) val.erase(val.begin());
++        while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
++        return std::stoi(val);
++    };
++
++    auto find_bool = [&](const std::string& key) -> bool {
++        auto pos = line.find("\"" + key + "\"");
++        if (pos == std::string::npos) return false;
++        pos = line.find(':', pos);
++        if (pos == std::string::npos) return false;
++        auto val_pos = line.find_first_not_of(": ", pos);
++        if (val_pos == std::string::npos) return false;
++        return line.substr(val_pos, 4) == "true";
++    };
++
++    tc.case_id = find_str("case_id");
++    tc.n = find_int("n");
++    tc.from = find_int("from");
++    tc.to = find_int("to");
++    tc.cap = find_int("cap");
++    tc.cost = find_int("cost");
++    tc.expected_accept = find_bool("expected_accept");
++    tc.expected_death = find_bool("expected_death");
++    tc.boundary_family = find_str("boundary_family");
++
++    return tc;
++}
++
++// Run a single test case in a forked child to catch SIGABRT from assert
++static int run_test_case(const TestCase& tc) {
++    pid_t pid = fork();
++    if (pid == -1) {
++        return -1; // fork failed
++    }
++    if (pid == 0) {
++        atcoder::mcf_graph<int, int> g(tc.n);
++        // Call add_edge - if assertion fails, we get SIGABRT
++        (void)g.add_edge(tc.from, tc.to, tc.cap, tc.cost);
++        // Return the edge index as exit code (0-255 range, so use 0 for success)
++        _exit(0); // success - no death
++    }
++    // Parent: wait for child
++    int status;
++    waitpid(pid, &status, 0);
++    if (WIFSIGNALED(status)) {
++        int sig = WTERMSIG(status);
++        if (sig == SIGABRT) {
++            return 1; // died from assertion
++        }
++        return 2; // died from other signal
++    }
++    if (WIFEXITED(status)) {
++        return 0; // normal exit - no death
++    }
++    return 3; // unexpected
++}
++
++int main() {
++    std::ifstream infile("brata_corpus/corpus.jsonl");
++    if (!infile.is_open()) {
++        std::cerr << "ERROR: cannot open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream outfile("brata_results/case_results.jsonl");
++    if (!outfile.is_open()) {
++        std::cerr << "ERROR: cannot open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    while (std::getline(infile, line)) {
++        if (line.empty()) continue;
++        line_num++;
++
++        TestCase tc = parse_case(line);
++        if (tc.case_id.empty()) {
++            tc.case_id = "line_" + std::to_string(line_num);
++        }
++
++        int death_code = run_test_case(tc);
++
++        // Determine status
++        bool ok = false;
++        std::string status;
++        std::string exception_type;
++        std::string exception_msg;
++        int exit_code = death_code;
++
++        if (death_code == 0) {
++            // No death (normal exit)
++            if (tc.expected_accept) {
++                ok = true;
++                status = "pass";
++            } else {
++                ok = false;
++                status = "fail";
++                exception_type = "missing_assertion";
++                exception_msg = "Expected assertion failure for cap=" + std::to_string(tc.cap) + " cost=" + std::to_string(tc.cost) + " but add_edge returned normally";
++            }
++        } else if (death_code == 1) {
++            // Died from SIGABRT (assertion)
++            if (tc.expected_death) {
++                ok = true;
++                status = "pass";
++                exception_type = "assertion_failure";
++                exception_msg = "add_edge assertion failed (SIGABRT)";
++            } else {
++                ok = false;
++                status = "fail";
++                exception_type = "unexpected_assertion";
++                exception_msg = "Unexpected assertion failure for cap=" + std::to_string(tc.cap) + " cost=" + std::to_string(tc.cost);
++            }
++        } else {
++            // Other signal or error
++            ok = false;
++            status = "error";
++            exception_type = "signal_" + std::to_string(death_code);
++            exception_msg = "Unexpected signal/error";
++        }
++
++        // Build JSON output
++        std::ostringstream json;
++        json << "{";
++        json << "\"case_id\":\"" << json_escape(tc.case_id) << "\",";
++        json << "\"ok\":" << (ok ? "true" : "false") << ",";
++        json << "\"exit_code\":" << exit_code << ",";
++        json << "\"status\":\"" << json_escape(status) << "\",";
++        json << "\"exception_type\":\"" << json_escape(exception_type) << "\",";
++        json << "\"exception_msg\":\"" << json_escape(exception_msg) << "\",";
++        json << "\"numeric_outputs\":{";
++        json << "\"n\":" << tc.n << ",";
++        json << "\"from\":" << tc.from << ",";
++        json << "\"to\":" << tc.to << ",";
++        json << "\"cap\":" << tc.cap << ",";
++        json << "\"cost\":" << tc.cost;
++        json << "},";
++        json << "\"serialized_outputs\":{";
++        json << "\"boundary_family\":\"" << json_escape(tc.boundary_family) << "\",";
++        json << "\"expected_accept\":" << (tc.expected_accept ? "true" : "false") << ",";
++        json << "\"expected_death\":" << (tc.expected_death ? "true" : "false");
++        json << "}";
++        json << "}";
++
++        outfile << json.str() << "\n";
++    }
++
++    infile.close();
++    outfile.close();
++
++    std::cout << "Processed " << line_num << " test cases." << std::endl;
++    return 0;
++}
+--- a/test/unittest/CMakeLists.txt
++++ b/test/unittest/CMakeLists.txt
+@@ -101,4 +101,9 @@
+ # utils
+ add_executable(UtilsMathTest utils/math_test.cpp)
+ target_link_libraries(UtilsMathTest gtest gtest_main)
++
++# brata harness for mcf_graph add_edge boundary testing
++add_executable(brata_replay ../brata_replay.cpp)
++target_include_directories(brata_replay PRIVATE ../../)
++
+ gtest_discover_tests(UtilsMathTest)

@@ -1,0 +1,496 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -48,3 +48,22 @@
+         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+     )
+ endif()
++
++# BRATA harness for monitored item ID uniqueness
++add_executable(
++    brata_harness
++    brata_harness.cpp
++)
++target_link_libraries(
++    brata_harness
++    PRIVATE
++        open62541pp::open62541pp
++        open62541pp_project_options
++)
++target_include_directories(brata_harness PRIVATE ../src)
++set_target_properties(
++    brata_harness
++    PROPERTIES
++        CXX_CLANG_TIDY ""
++)
++
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,107 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness: monitored item ID uniqueness tests."""
++
++import json
++import os
++
++CORPUS_PATH = os.path.join(os.path.dirname(__file__), "..", "brata_corpus", "corpus.jsonl")
++
++
++def make_case(case_id, num_items, same_node, use_event=False, node_id_str=None):
++    """Create a corpus case entry.
++
++    Args:
++        case_id: Unique case identifier.
++        num_items: Number of monitored items to create (>= 2).
++        same_node: Whether all items monitor the same node.
++        use_event: Whether to use subscribeEvent (vs subscribeDataChange).
++        node_id_str: Optional explicit node ID string.
++    """
++    return {
++        "case_id": case_id,
++        "num_items": num_items,
++        "same_node": same_node,
++        "use_event": use_event,
++        "node_id": node_id_str or "i=2258",  # Server_ServerStatus_CurrentTime
++    }
++
++
++def main():
++    cases = []
++
++    # --- Boundary family 1: Two monitored items, same node (the core bug scenario) ---
++    cases.append(make_case(
++        "two_items_same_node_data_change",
++        num_items=2, same_node=True, use_event=False
++    ))
++
++    # --- Boundary family 2: Two monitored items, different nodes ---
++    cases.append(make_case(
++        "two_items_diff_nodes_data_change",
++        num_items=2, same_node=False, use_event=False
++    ))
++
++    # --- Boundary family 3: Three monitored items, same node ---
++    cases.append(make_case(
++        "three_items_same_node_data_change",
++        num_items=3, same_node=True, use_event=False
++    ))
++
++    # --- Boundary family 4: Three monitored items, different nodes ---
++    cases.append(make_case(
++        "three_items_diff_nodes_data_change",
++        num_items=3, same_node=False, use_event=False
++    ))
++
++    # --- Boundary family 5: Two event monitors, same node ---
++    # Targets the over-narrow fix candidate (llm_004) which only fixes
++    # subscribeDataChange but not subscribeEvent
++    cases.append(make_case(
++        "two_items_same_node_event",
++        num_items=2, same_node=True, use_event=True,
++        node_id_str="i=2253"  # Server node (has EventNotifier)
++    ))
++
++    # --- Boundary family 6: Three event monitors, same node ---
++    # More aggressive test for event path static bug
++    cases.append(make_case(
++        "three_items_same_node_event",
++        num_items=3, same_node=True, use_event=True,
++        node_id_str="i=2253"
++    ))
++
++    # --- Boundary family 7: Mix of data change and event monitors ---
++    cases.append(make_case(
++        "mix_data_change_and_event",
++        num_items=2, same_node=False, use_event=False,
++        node_id_str="mixed"
++    ))
++
++    # --- Boundary family 8: Five monitored items, same node (stress test) ---
++    cases.append(make_case(
++        "five_items_same_node_data_change",
++        num_items=5, same_node=True, use_event=False
++    ))
++
++    # --- Boundary family 9: Two items, same node, same attribute (maximal collision risk) ---
++    cases.append(make_case(
++        "two_items_same_node_same_attr_data_change",
++        num_items=2, same_node=True, use_event=False
++    ))
++
++    os.makedirs(os.path.dirname(CORPUS_PATH), exist_ok=True)
++    with open(CORPUS_PATH, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} cases -> {CORPUS_PATH}")
++    os.makedirs(os.path.dirname(CORPUS_PATH), exist_ok=True)
++    with open(CORPUS_PATH, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} cases -> {CORPUS_PATH}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,358 @@
++/**
++ * BRATA replay harness for monitored item ID uniqueness.
++ */
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "open62541pp/Client.h"
++#include "open62541pp/MonitoredItem.h"
++#include "open62541pp/Server.h"
++#include "open62541pp/Subscription.h"
++#include "open62541pp/types/Variant.h"
++
++// For UA_Server_createEvent, UA_Server_triggerEvent
++#include <open62541/server.h>
++
++using namespace opcua;
++
++static std::string jsonEscape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++class ServerRunner {
++public:
++    ServerRunner(Server& server) : server_(server) {
++        server.setLogger({});
++        server.runIterate();
++        thread_ = std::thread([&] {
++            while (!stopFlag_) {
++                server.runIterate();
++            }
++        });
++    }
++    ~ServerRunner() {
++        stopFlag_ = true;
++        thread_.join();
++    }
++    Server& server_;
++private:
++    std::atomic<bool> stopFlag_{false};
++    std::thread thread_;
++};
++
++struct CaseResult {
++    std::string caseId;
++    bool ok = false;
++    int exitCode = 0;
++    std::string status = "error";
++    std::string exceptionType;
++    std::string exceptionMsg;
++    std::vector<uint32_t> monitoredItemIds;
++    std::vector<uint32_t> callbackMonitoredItemIds;
++    int numItemsCreated = 0;
++    int numCallbacksFired = 0;
++
++    std::string toJson() const {
++        std::ostringstream os;
++        os << "{";
++        os << "\"case_id\":\"" << jsonEscape(caseId) << "\",";
++        os << "\"ok\":" << (ok ? "true" : "false") << ",";
++        os << "\"exit_code\":" << exitCode << ",";
++        os << "\"status\":\"" << jsonEscape(status) << "\",";
++        os << "\"exception_type\":\"" << jsonEscape(exceptionType) << "\",";
++        os << "\"exception_msg\":\"" << jsonEscape(exceptionMsg) << "\",";
++        os << "\"num_items_created\":" << numItemsCreated << ",";
++        os << "\"num_callbacks_fired\":" << numCallbacksFired << ",";
++        os << "\"monitored_item_ids\":[";
++        for (size_t i = 0; i < monitoredItemIds.size(); ++i) {
++            if (i > 0) os << ",";
++            os << monitoredItemIds[i];
++        }
++        os << "],";
++        os << "\"callback_monitored_item_ids\":[";
++        for (size_t i = 0; i < callbackMonitoredItemIds.size(); ++i) {
++            if (i > 0) os << ",";
++            os << callbackMonitoredItemIds[i];
++        }
++        os << "]";
++        os << "}";
++        return os.str();
++    }
++};
++
++struct CorpusCase {
++    std::string caseId;
++    int numItems = 2;
++    bool sameNode = true;
++    bool useEvent = false;
++    std::string nodeId;
++    bool mixed = false;
++};
++
++static CorpusCase parseCorpusCase(const std::string& line) {
++    CorpusCase c;
++    auto pos = line.find("\"case_id\":\"");
++    if (pos != std::string::npos) {
++        pos += 11;
++        auto end = line.find("\"", pos);
++        if (end != std::string::npos) {
++            c.caseId = line.substr(pos, end - pos);
++        }
++    }
++    pos = line.find("\"num_items\":");
++    if (pos != std::string::npos) {
++        pos += 12;
++        c.numItems = std::stoi(line.substr(pos));
++    }
++    pos = line.find("\"same_node\":");
++    if (pos != std::string::npos) {
++        pos += 12;
++        c.sameNode = (line.substr(pos, 4) == "true");
++    }
++    pos = line.find("\"use_event\":");
++    if (pos != std::string::npos) {
++        pos += 11;
++        c.useEvent = (line.substr(pos, 4) == "true");
++    }
++    pos = line.find("\"node_id\":\"");
++    if (pos != std::string::npos) {
++        pos += 10;
++        auto end = line.find("\"", pos);
++        if (end != std::string::npos) {
++            c.nodeId = line.substr(pos, end - pos);
++        }
++    }
++    if (c.nodeId == "mixed") {
++        c.mixed = true;
++    }
++    return c;
++}
++
++// Helper to trigger an event on the server using the raw C API
++static void triggerServerEvent(UA_Server* uaServer) {
++    UA_NodeId eventNodeId = UA_NODEID_NULL;
++    UA_StatusCode ret = UA_Server_createEvent(
++        uaServer,
++        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEEVENTTYPE),
++        &eventNodeId
++    );
++    if (ret != UA_STATUSCODE_GOOD) return;
++
++    // Trigger the event on the Server object node (i=2253)
++    UA_NodeId serverNodeId = UA_NODEID_NUMERIC(0, 2253);
++    UA_Server_triggerEvent(uaServer, eventNodeId, serverNodeId, nullptr, UA_TRUE);
++}
++
++static CaseResult runCase(const CorpusCase& corpusCase) {
++    CaseResult result;
++    result.caseId = corpusCase.caseId;
++
++    try {
++        Server server;
++        ServerRunner runner(server);
++        Client client;
++        client.connect("opc.tcp://localhost:4840");
++
++        auto sub = client.createSubscription();
++        sub.setPublishingMode(false);
++
++        std::vector<uint32_t> createdMonIds;
++        std::vector<uint32_t> callbackMonIds;
++        std::atomic<int> callbacksFired{0};
++
++        NodeId nodeId1(VariableId::Server_ServerStatus_CurrentTime);
++        NodeId nodeId2(VariableId::Server_ServerStatus_StartTime);
++
++        for (int i = 0; i < corpusCase.numItems; ++i) {
++            NodeId targetNode = (corpusCase.sameNode || corpusCase.mixed)
++                                    ? nodeId1
++                                    : ((i % 2 == 0) ? nodeId1 : nodeId2);
++
++            if (corpusCase.useEvent) {
++                MonitoringParameters mp{};
++                auto mon = sub.subscribeEvent(
++                    ObjectId::Server,
++                    MonitoringMode::Reporting,
++                    mp,
++                    [&](const auto& item, const auto&) {
++                        callbackMonIds.push_back(item.getMonitoredItemId());
++                        callbacksFired++;
++                    }
++                );
++                createdMonIds.push_back(mon.getMonitoredItemId());
++            } else if (corpusCase.mixed && i == 0) {
++                MonitoringParameters mp{};
++                auto mon = sub.subscribeEvent(
++                    ObjectId::Server,
++                    MonitoringMode::Reporting,
++                    mp,
++                    [&](const auto& item, const auto&) {
++                        callbackMonIds.push_back(item.getMonitoredItemId());
++                        callbacksFired++;
++                    }
++                );
++                createdMonIds.push_back(mon.getMonitoredItemId());
++            } else {
++                MonitoringParameters mp{};
++                auto mon = sub.subscribeDataChange(
++                    targetNode,
++                    AttributeId::Value,
++                    MonitoringMode::Reporting,
++                    mp,
++                    [&](const auto& item, const DataValue&) {
++                        callbackMonIds.push_back(item.getMonitoredItemId());
++                        callbacksFired++;
++                    }
++                );
++                createdMonIds.push_back(mon.getMonitoredItemId());
++            }
++        }
++
++        sub.setPublishingMode(true);
++
++        // Trigger events manually for event-based cases
++        if (corpusCase.useEvent || corpusCase.mixed) {
++            client.runIterate(200);
++            std::this_thread::sleep_for(std::chrono::milliseconds(100));
++
++            UA_Server* uaServer = server.handle();
++            for (int i = 0; i < 3; ++i) {
++                triggerServerEvent(uaServer);
++                client.runIterate(500);
++                std::this_thread::sleep_for(std::chrono::milliseconds(200));
++            }
++        }
++
++        for (int iter = 0; iter < 10; ++iter) {
++            client.runIterate(200);
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++        }
++
++        result.numItemsCreated = static_cast<int>(createdMonIds.size());
++        result.numCallbacksFired = callbacksFired.load();
++        result.monitoredItemIds = createdMonIds;
++        result.callbackMonitoredItemIds = callbackMonIds;
++
++        bool allUnique = true;
++        for (size_t i = 0; i < createdMonIds.size(); ++i) {
++            if (createdMonIds[i] == 0) { allUnique = false; break; }
++            for (size_t j = i + 1; j < createdMonIds.size(); ++j) {
++                if (createdMonIds[i] == createdMonIds[j]) { allUnique = false; break; }
++            }
++            if (!allUnique) break;
++        }
++
++        bool callbackIdsMatch = true;
++        if (!callbackMonIds.empty()) {
++            for (size_t i = 0; i < callbackMonIds.size(); ++i) {
++                bool found = false;
++                for (size_t j = 0; j < createdMonIds.size(); ++j) {
++                    if (callbackMonIds[i] == createdMonIds[j]) { found = true; break; }
++                }
++                if (!found) { callbackIdsMatch = false; break; }
++            }
++        }
++
++        if (allUnique && callbackIdsMatch && result.numCallbacksFired > 0) {
++            result.ok = true;
++            result.status = "pass";
++        } else if (!allUnique) {
++            result.ok = false;
++            result.status = "fail";
++            result.exceptionType = "MonitoredItemIdCollision";
++            result.exceptionMsg = "Duplicate or zero monitored item IDs detected";
++        } else if (!callbackIdsMatch) {
++            result.ok = false;
++            result.status = "fail";
++            result.exceptionType = "CallbackIdMismatch";
++            result.exceptionMsg = "Callback monitored item IDs don't match created IDs";
++        } else {
++            result.ok = false;
++            result.status = "error";
++            result.exceptionType = "NoCallbacksFired";
++            result.exceptionMsg = "No data change callbacks were triggered";
++        }
++
++        client.disconnect();
++
++    } catch (const std::exception& e) {
++        result.ok = false;
++        result.status = "error";
++        result.exceptionType = "std::exception";
++        result.exceptionMsg = e.what();
++    } catch (...) {
++        result.ok = false;
++        result.status = "error";
++        result.exceptionType = "unknown";
++        result.exceptionMsg = "Unknown exception";
++    }
++
++    return result;
++}
++
++int main() {
++    const std::string corpusPath = "brata_corpus/corpus.jsonl";
++    const std::string resultsPath = "brata_results/case_results.jsonl";
++
++    std::ifstream corpusFile(corpusPath);
++    if (!corpusFile.is_open()) {
++        std::cerr << "ERROR: Cannot open corpus file: " << corpusPath << std::endl;
++        return 1;
++    }
++
++    system("mkdir -p brata_results");
++
++    std::ofstream resultsFile(resultsPath);
++    if (!resultsFile.is_open()) {
++        std::cerr << "ERROR: Cannot open results file: " << resultsPath << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int caseIndex = 0;
++    int passed = 0;
++    int failed = 0;
++
++    while (std::getline(corpusFile, line)) {
++        if (line.empty()) continue;
++        CorpusCase corpusCase = parseCorpusCase(line);
++        if (corpusCase.caseId.empty()) {
++            corpusCase.caseId = "case_" + std::to_string(caseIndex);
++        }
++        std::cout << "Running case: " << corpusCase.caseId << " ..." << std::endl;
++        CaseResult result = runCase(corpusCase);
++        resultsFile << result.toJson() << "\n";
++        resultsFile.flush();
++        if (result.ok) { passed++; } else { failed++; }
++        caseIndex++;
++    }
++
++    std::cout << "\n=== Summary ===" << std::endl;
++    std::cout << "Total: " << caseIndex << " cases" << std::endl;
++    std::cout << "Passed: " << passed << std::endl;
++    std::cout << "Failed: " << failed << std::endl;
++
++    resultsFile.close();
++    return (failed > 0) ? 1 : 0;
++}

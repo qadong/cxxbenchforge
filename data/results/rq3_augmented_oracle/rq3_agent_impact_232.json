@@ -1,0 +1,175 @@
+[
+  {
+    "run": "openhands_gpt5",
+    "framework": "OpenHands",
+    "model": "GPT-5",
+    "orig": 63,
+    "str": 58,
+    "exposed_num": 5,
+    "exposed_rate": 7.94,
+    "exposed_ids": [
+      "CLIUtils__CLI11-1106",
+      "CLIUtils__CLI11-904",
+      "jarulraj__sqlcheck-40",
+      "open62541pp__open62541pp-91",
+      "zyantific__zasm-125"
+    ]
+  },
+  {
+    "run": "openhands_ds_v4",
+    "framework": "OpenHands",
+    "model": "DeepSeek-V4-Flash",
+    "orig": 58,
+    "str": 54,
+    "exposed_num": 4,
+    "exposed_rate": 6.9,
+    "exposed_ids": [
+      "CLIUtils__CLI11-1140",
+      "atcoder__ac-library-52",
+      "boostorg__gil-621",
+      "jarulraj__sqlcheck-40"
+    ]
+  },
+  {
+    "run": "openhands_ds_v32",
+    "framework": "OpenHands",
+    "model": "DeepSeek-V3.2",
+    "orig": 55,
+    "str": 51,
+    "exposed_num": 4,
+    "exposed_rate": 7.27,
+    "exposed_ids": [
+      "CLIUtils__CLI11-1106",
+      "CLIUtils__CLI11-1196",
+      "atcoder__ac-library-52",
+      "open62541pp__open62541pp-53"
+    ]
+  },
+  {
+    "run": "openhands_qwen3",
+    "framework": "OpenHands",
+    "model": "Qwen3-Coder",
+    "orig": 37,
+    "str": 35,
+    "exposed_num": 2,
+    "exposed_rate": 5.41,
+    "exposed_ids": [
+      "atcoder__ac-library-52",
+      "open62541pp__open62541pp-53"
+    ]
+  },
+  {
+    "run": "mswe_gpt5",
+    "framework": "SWE-Agent",
+    "model": "GPT-5",
+    "orig": 45,
+    "str": 39,
+    "exposed_num": 6,
+    "exposed_rate": 13.33,
+    "exposed_ids": [
+      "CLIUtils__CLI11-1106",
+      "CLIUtils__CLI11-1140",
+      "CLIUtils__CLI11-1161",
+      "atcoder__ac-library-52",
+      "boostorg__gil-486",
+      "open62541pp__open62541pp-53"
+    ]
+  },
+  {
+    "run": "mswe_ds_v4",
+    "framework": "SWE-Agent",
+    "model": "DeepSeek-V4-Flash",
+    "orig": 37,
+    "str": 35,
+    "exposed_num": 2,
+    "exposed_rate": 5.41,
+    "exposed_ids": [
+      "jarulraj__sqlcheck-40",
+      "libgeos__geos-1025"
+    ]
+  },
+  {
+    "run": "mswe_ds_v32",
+    "framework": "SWE-Agent",
+    "model": "DeepSeek-V3.2",
+    "orig": 33,
+    "str": 31,
+    "exposed_num": 2,
+    "exposed_rate": 6.06,
+    "exposed_ids": [
+      "open62541pp__open62541pp-53",
+      "symengine__symengine-1871"
+    ]
+  },
+  {
+    "run": "mswe_qwen3",
+    "framework": "SWE-Agent",
+    "model": "Qwen3-Coder",
+    "orig": 21,
+    "str": 20,
+    "exposed_num": 1,
+    "exposed_rate": 4.76,
+    "exposed_ids": [
+      "jarulraj__sqlcheck-40"
+    ]
+  },
+  {
+    "run": "agentless_gpt5",
+    "framework": "Agentless",
+    "model": "GPT-5",
+    "orig": 38,
+    "str": 34,
+    "exposed_num": 4,
+    "exposed_rate": 10.53,
+    "exposed_ids": [
+      "CLIUtils__CLI11-1106",
+      "CLIUtils__CLI11-1155",
+      "CLIUtils__CLI11-904",
+      "open62541pp__open62541pp-53"
+    ]
+  },
+  {
+    "run": "agentless_ds_v4",
+    "framework": "Agentless",
+    "model": "DeepSeek-V4-Flash",
+    "orig": 33,
+    "str": 28,
+    "exposed_num": 5,
+    "exposed_rate": 15.15,
+    "exposed_ids": [
+      "CLIUtils__CLI11-1108",
+      "CLIUtils__CLI11-1196",
+      "atcoder__ac-library-52",
+      "open62541pp__open62541pp-53",
+      "qicosmos__iguana-339"
+    ]
+  },
+  {
+    "run": "agentless_ds_v32",
+    "framework": "Agentless",
+    "model": "DeepSeek-V3.2",
+    "orig": 28,
+    "str": 25,
+    "exposed_num": 3,
+    "exposed_rate": 10.71,
+    "exposed_ids": [
+      "CLIUtils__CLI11-1140",
+      "CLIUtils__CLI11-904",
+      "open62541pp__open62541pp-53"
+    ]
+  },
+  {
+    "run": "agentless_qwen3",
+    "framework": "Agentless",
+    "model": "Qwen3-Coder",
+    "orig": 30,
+    "str": 27,
+    "exposed_num": 3,
+    "exposed_rate": 10.0,
+    "exposed_ids": [
+      "ia-toki__tcframe-157",
+      "open62541pp__open62541pp-53",
+      "zyantific__zasm-125"
+    ]
+  }
+]

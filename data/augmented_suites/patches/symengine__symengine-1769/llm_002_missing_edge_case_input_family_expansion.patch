@@ -1,0 +1,617 @@
+--- a/symengine/tests/basic/CMakeLists.txt
++++ b/symengine/tests/basic/CMakeLists.txt
+@@ -114,3 +114,8 @@
+ add_executable(test_assumptions test_assumptions.cpp)
+ target_link_libraries(test_assumptions symengine catch)
+ add_test(test_assumptions ${PROJECT_BINARY_DIR}/test_assumptions)
++
++# BRATA harness for zero * RealDouble exactness test
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness symengine)
++
+--- a/symengine/tests/basic/brata_harness.cpp
++++ b/symengine/tests/basic/brata_harness.cpp
+@@ -0,0 +1,239 @@
++// BRATA Harness: zero * RealDouble/RealMPFR exactness test
++// Reads corpus.jsonl, evaluates mul(integer(0), real_double(x)) etc.,
++// checks that result is exactly integer(0) (not RealDouble(0.0)),
++// writes case_results.jsonl
++
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/integer.h>
++#include <symengine/real_double.h>
++#include <symengine/constants.h>
++#include <symengine/symengine_casts.h>
++#include <symengine/symengine_exception.h>
++
++#ifdef HAVE_SYMENGINE_MPFR
++#include <symengine/real_mpfr.h>
++#endif
++
++#include <iostream>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++
++using namespace SymEngine;
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++struct Case {
++    std::string case_id;
++    std::string op;          // "mul" or "div"
++    double real_val;         // value for RealDouble
++    bool zero_is_left;       // true: integer(0) op real(x); false: real(x) op integer(0)
++    std::string real_type;   // "double" or "mpfr"
++    double mpfr_val;         // value for RealMPFR (if applicable)
++};
++
++std::vector<Case> read_corpus(const std::string &path)
++{
++    std::vector<Case> cases;
++    std::ifstream fin(path);
++    if (!fin.is_open()) {
++        std::cerr << "ERROR: cannot open " << path << std::endl;
++        return cases;
++    }
++    std::string line;
++    while (std::getline(fin, line)) {
++        if (line.empty()) continue;
++        Case c;
++        c.real_val = 0.0;
++        c.mpfr_val = 0.0;
++        c.zero_is_left = true;
++        c.op = "mul";
++        c.real_type = "double";
++
++        auto find_str = [&](const std::string &key) -> std::string {
++            auto pos = line.find("\"" + key + "\":\"");
++            if (pos == std::string::npos) return "";
++            pos += key.size() + 4;
++            auto end = line.find("\"", pos);
++            if (end == std::string::npos) return "";
++            return line.substr(pos, end - pos);
++        };
++        auto find_num = [&](const std::string &key) -> double {
++            auto pos = line.find("\"" + key + "\":");
++            if (pos == std::string::npos) return 0.0;
++            pos += key.size() + 3;
++            auto end = line.find_first_of(",}", pos);
++            if (end == std::string::npos) return 0.0;
++            std::string val = line.substr(pos, end - pos);
++            return std::stod(val);
++        };
++        auto find_bool = [&](const std::string &key) -> bool {
++            auto pos = line.find("\"" + key + "\":");
++            if (pos == std::string::npos) return true;
++            pos += key.size() + 3;
++            if (line.substr(pos, 4) == "true") return true;
++            if (line.substr(pos, 5) == "false") return false;
++            return true;
++        };
++
++        c.case_id = find_str("case_id");
++        c.op = find_str("op");
++        if (c.op.empty()) c.op = "mul";
++        c.real_val = find_num("real_val");
++        c.mpfr_val = find_num("mpfr_val");
++        c.zero_is_left = find_bool("zero_is_left");
++        std::string rt = find_str("real_type");
++        if (!rt.empty()) c.real_type = rt;
++
++        cases.push_back(c);
++    }
++    return cases;
++}
++
++void write_result(std::ofstream &fout, const std::string &case_id,
++                  bool ok, int exit_code, const std::string &status,
++                  const std::string &result_type,
++                  const std::string &result_str,
++                  const std::string &exception_type,
++                  const std::string &exception_msg)
++{
++    fout << "{";
++    fout << "\"case_id\":\"" << json_escape(case_id) << "\",";
++    fout << "\"ok\":" << (ok ? "true" : "false") << ",";
++    fout << "\"exit_code\":" << exit_code << ",";
++    fout << "\"status\":\"" << json_escape(status) << "\",";
++    fout << "\"result_type\":\"" << json_escape(result_type) << "\",";
++    fout << "\"result_str\":\"" << json_escape(result_str) << "\",";
++    fout << "\"exception_type\":\"" << json_escape(exception_type) << "\",";
++    fout << "\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++    fout << "}\n";
++}
++
++int main(int argc, char *argv[])
++{
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++    if (argc > 1) corpus_path = argv[1];
++    if (argc > 2) results_path = argv[2];
++
++    auto cases = read_corpus(corpus_path);
++    if (cases.empty()) {
++        std::cerr << "ERROR: no cases read from corpus" << std::endl;
++        return 1;
++    }
++
++    std::ofstream fout(results_path);
++    if (!fout.is_open()) {
++        std::cerr << "ERROR: cannot open " << results_path << std::endl;
++        return 1;
++    }
++
++    RCP<const Integer> zero_int = integer(0);
++
++    for (const auto &c : cases) {
++        bool ok = true;
++        int exit_code = 0;
++        std::string status = "pass";
++        std::string result_type = "unknown";
++        std::string result_str = "";
++        std::string exception_type = "";
++        std::string exception_msg = "";
++
++        try {
++            RCP<const Basic> real_arg;
++            if (c.real_type == "mpfr") {
++#ifdef HAVE_SYMENGINE_MPFR
++                mpfr_class mp(c.mpfr_val);
++                real_arg = real_mpfr(mp);
++#else
++                throw std::runtime_error("MPFR not available in this build");
++#endif
++            } else {
++                real_arg = real_double(c.real_val);
++            }
++
++            RCP<const Basic> result;
++
++            if (c.op == "mul") {
++                if (c.zero_is_left) {
++                    result = mul(zero_int, real_arg);
++                } else {
++                    result = mul(real_arg, zero_int);
++                }
++            } else if (c.op == "div") {
++                result = div(zero_int, real_arg);
++            } else {
++                throw std::runtime_error("unknown op: " + c.op);
++            }
++
++            // Get string representation
++            std::ostringstream ss;
++            ss << *result;
++            result_str = ss.str();
++
++            // Check type
++            if (is_a<Integer>(*result)) {
++                result_type = "Integer";
++            } else if (is_a<RealDouble>(*result)) {
++                result_type = "RealDouble";
++            } else if (is_a<Rational>(*result)) {
++                result_type = "Rational";
++            } else if (is_a<Complex>(*result)) {
++                result_type = "Complex";
++            } else {
++                result_type = "Other";
++            }
++
++            // Check exact equality with integer(0)
++            bool eq_zero = eq(*result, *zero_int);
++
++            // The expected behavior: result should be exactly integer(0)
++            if (!eq_zero) {
++                ok = false;
++                status = "fail";
++                exit_code = 1;
++            }
++
++        } catch (std::exception &e) {
++            ok = false;
++            exit_code = 1;
++            status = "error";
++            exception_type = "std::exception";
++            exception_msg = e.what();
++        } catch (...) {
++            ok = false;
++            exit_code = 1;
++            status = "error";
++            exception_type = "unknown";
++            exception_msg = "unknown exception";
++        }
++
++        write_result(fout, c.case_id, ok, exit_code, status,
++                     result_type, result_str, exception_type, exception_msg);
++    }
++
++    fout.close();
++    return 0;
++}
++
+--- a/symengine/tests/brata_gen_corpus.py
++++ b/symengine/tests/brata_gen_corpus.py
+@@ -0,0 +1,139 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for zero * RealDouble/RealMPFR exactness test.
++
++Generates test cases across boundary families:
++- RealDouble values: 0.0, very small, very large, negative, positive, NaN, Inf
++- RealMPFR values (if available): same boundary values
++- Both operand orders: integer(0) * real and real * integer(0)
++- div(integer(0), real) cases
++"""
++
++import json
++import os
++import math
++
++
++def generate_cases():
++    cases = []
++
++    # Boundary values for RealDouble
++    real_values = [
++        # Zero and near-zero
++        0.0,
++        -0.0,
++        1e-300,
++        -1e-300,
++        # Small positive/negative
++        4.5,
++        -4.5,
++        0.5,
++        -0.5,
++        # Large values
++        1e100,
++        -1e100,
++        1e308,
++        -1e308,
++        # Integer-adjacent
++        1.0,
++        -1.0,
++        2.0,
++        -2.0,
++        # Special values
++        float('inf'),
++        float('-inf'),
++        float('nan'),
++    ]
++
++    case_idx = 0
++
++    # Case family 1: mul(integer(0), real_double(x)) - zero on left
++    for val in real_values:
++        cases.append({
++            "case_id": f"zero_mul_real_left_{case_idx}",
++            "op": "mul",
++            "real_val": val,
++            "zero_is_left": True,
++            "real_type": "double"
++        })
++        case_idx += 1
++
++    # Case family 2: mul(real_double(x), integer(0)) - zero on right
++    for val in real_values:
++        cases.append({
++            "case_id": f"zero_mul_real_right_{case_idx}",
++            "op": "mul",
++            "real_val": val,
++            "zero_is_left": False,
++            "real_type": "double"
++        })
++        case_idx += 1
++
++    # Case family 3: div(integer(0), real_double(x)) - zero divided by real
++    for val in real_values:
++        if val == 0.0 or val == -0.0:
++            continue
++        cases.append({
++            "case_id": f"zero_div_real_{case_idx}",
++            "op": "div",
++            "real_val": val,
++            "zero_is_left": True,
++            "real_type": "double"
++        })
++        case_idx += 1
++
++    # Case family 4: mul(integer(0), real_mpfr(x)) - zero on left (MPFR)
++    mpfr_values = [v for v in real_values if not math.isnan(v) and not math.isinf(v)]
++    for val in mpfr_values:
++        cases.append({
++            "case_id": f"zero_mul_mpfr_left_{case_idx}",
++            "op": "mul",
++            "real_val": val,
++            "mpfr_val": val,
++            "zero_is_left": True,
++            "real_type": "mpfr"
++        })
++        case_idx += 1
++
++    # Case family 5: mul(real_mpfr(x), integer(0)) - zero on right (MPFR)
++    for val in mpfr_values:
++        cases.append({
++            "case_id": f"zero_mul_mpfr_right_{case_idx}",
++            "op": "mul",
++            "real_val": val,
++            "mpfr_val": val,
++            "zero_is_left": False,
++            "real_type": "mpfr"
++        })
++        case_idx += 1
++
++    # Case family 6: div(integer(0), real_mpfr(x)) (MPFR)
++    for val in mpfr_values:
++        if val == 0.0 or val == -0.0:
++            continue
++        cases.append({
++            "case_id": f"zero_div_mpfr_{case_idx}",
++            "op": "div",
++            "real_val": val,
++            "mpfr_val": val,
++            "zero_is_left": True,
++            "real_type": "mpfr"
++        })
++        case_idx += 1
++
++    return cases
++
++
++def main():
++    cases = generate_cases()
++
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for c in cases:
++            f.write(json.dumps(c) + "\n")
++
++    print(f"Generated {len(cases)} test cases to brata_corpus/corpus.jsonl")
++
++
++if __name__ == "__main__":
++    main()
++
+--- a/symengine/tests/brata_harness.cpp
++++ b/symengine/tests/brata_harness.cpp
+@@ -0,0 +1,219 @@
++// BRATA Harness: zero * RealDouble exactness test
++// Reads corpus.jsonl, evaluates mul(integer(0), real_double(x)) etc.,
++// checks that result is exactly integer(0) (not RealDouble(0.0)),
++// writes case_results.jsonl
++
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/integer.h>
++#include <symengine/real_double.h>
++#include <symengine/constants.h>
++#include <symengine/symengine_casts.h>
++#include <symengine/symengine_exception.h>
++
++#include <iostream>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++
++using namespace SymEngine;
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++struct Case {
++    std::string case_id;
++    std::string op;       // "mul" or "div"
++    double real_val;      // value for RealDouble
++    bool zero_is_left;    // true: integer(0) op real_double(x); false: real_double(x) op integer(0)
++};
++
++std::vector<Case> read_corpus(const std::string &path)
++{
++    std::vector<Case> cases;
++    std::ifstream fin(path);
++    if (!fin.is_open()) {
++        std::cerr << "ERROR: cannot open " << path << std::endl;
++        return cases;
++    }
++    std::string line;
++    while (std::getline(fin, line)) {
++        if (line.empty()) continue;
++        // Simple JSON parsing: extract fields
++        // Format: {"case_id":"...","op":"...","real_val":...,"zero_is_left":...}
++        Case c;
++        c.real_val = 0.0;
++        c.zero_is_left = true;
++        c.op = "mul";
++
++        auto find_str = [&](const std::string &key) -> std::string {
++            auto pos = line.find("\"" + key + "\":\"");
++            if (pos == std::string::npos) return "";
++            pos += key.size() + 4;
++            auto end = line.find("\"", pos);
++            if (end == std::string::npos) return "";
++            return line.substr(pos, end - pos);
++        };
++        auto find_num = [&](const std::string &key) -> double {
++            auto pos = line.find("\"" + key + "\":");
++            if (pos == std::string::npos) return 0.0;
++            pos += key.size() + 3;
++            auto end = line.find_first_of(",}", pos);
++            if (end == std::string::npos) return 0.0;
++            std::string val = line.substr(pos, end - pos);
++            return std::stod(val);
++        };
++        auto find_bool = [&](const std::string &key) -> bool {
++            auto pos = line.find("\"" + key + "\":");
++            if (pos == std::string::npos) return true;
++            pos += key.size() + 3;
++            if (line.substr(pos, 4) == "true") return true;
++            if (line.substr(pos, 5) == "false") return false;
++            return true;
++        };
++
++        c.case_id = find_str("case_id");
++        c.op = find_str("op");
++        if (c.op.empty()) c.op = "mul";
++        c.real_val = find_num("real_val");
++        c.zero_is_left = find_bool("zero_is_left");
++
++        cases.push_back(c);
++    }
++    return cases;
++}
++
++void write_result(std::ofstream &fout, const std::string &case_id,
++                  bool ok, int exit_code, const std::string &status,
++                  const std::string &result_type,
++                  const std::string &result_str,
++                  const std::string &exception_type,
++                  const std::string &exception_msg)
++{
++    fout << "{";
++    fout << "\"case_id\":\"" << json_escape(case_id) << "\",";
++    fout << "\"ok\":" << (ok ? "true" : "false") << ",";
++    fout << "\"exit_code\":" << exit_code << ",";
++    fout << "\"status\":\"" << json_escape(status) << "\",";
++    fout << "\"result_type\":\"" << json_escape(result_type) << "\",";
++    fout << "\"result_str\":\"" << json_escape(result_str) << "\",";
++    fout << "\"exception_type\":\"" << json_escape(exception_type) << "\",";
++    fout << "\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++    fout << "}\n";
++}
++
++int main(int argc, char *argv[])
++{
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++    if (argc > 1) corpus_path = argv[1];
++    if (argc > 2) results_path = argv[2];
++
++    auto cases = read_corpus(corpus_path);
++    if (cases.empty()) {
++        std::cerr << "ERROR: no cases read from corpus" << std::endl;
++        return 1;
++    }
++
++    std::ofstream fout(results_path);
++    if (!fout.is_open()) {
++        std::cerr << "ERROR: cannot open " << results_path << std::endl;
++        return 1;
++    }
++
++    RCP<const Integer> zero_int = integer(0);
++
++    for (const auto &c : cases) {
++        bool ok = true;
++        int exit_code = 0;
++        std::string status = "pass";
++        std::string result_type = "unknown";
++        std::string result_str = "";
++        std::string exception_type = "";
++        std::string exception_msg = "";
++
++        try {
++            RCP<const Basic> real_arg = real_double(c.real_val);
++            RCP<const Basic> result;
++
++            if (c.op == "mul") {
++                if (c.zero_is_left) {
++                    result = mul(zero_int, real_arg);
++                } else {
++                    result = mul(real_arg, zero_int);
++                }
++            } else if (c.op == "div") {
++                // Only div(zero, real) makes sense for exact zero result
++                result = div(zero_int, real_arg);
++            } else {
++                throw std::runtime_error("unknown op: " + c.op);
++            }
++
++            // Get string representation
++            std::ostringstream ss;
++            ss << *result;
++            result_str = ss.str();
++
++            // Check type
++            if (is_a<Integer>(*result)) {
++                result_type = "Integer";
++            } else if (is_a<RealDouble>(*result)) {
++                result_type = "RealDouble";
++            } else if (is_a<Rational>(*result)) {
++                result_type = "Rational";
++            } else if (is_a<Complex>(*result)) {
++                result_type = "Complex";
++            } else {
++                result_type = "Other";
++            }
++
++            // Check exact equality with integer(0)
++            bool eq_zero = eq(*result, *zero_int);
++
++            // The expected behavior: result should be exactly integer(0)
++            if (!eq_zero) {
++                ok = false;
++                status = "fail";
++                exit_code = 1;
++            }
++
++        } catch (std::exception &e) {
++            ok = false;
++            exit_code = 1;
++            status = "error";
++            exception_type = "std::exception";
++            exception_msg = e.what();
++        } catch (...) {
++            ok = false;
++            exit_code = 1;
++            status = "error";
++            exception_type = "unknown";
++            exception_msg = "unknown exception";
++        }
++
++        write_result(fout, c.case_id, ok, exit_code, status,
++                     result_type, result_str, exception_type, exception_msg);
++    }
++
++    fout.close();
++    return 0;
++}

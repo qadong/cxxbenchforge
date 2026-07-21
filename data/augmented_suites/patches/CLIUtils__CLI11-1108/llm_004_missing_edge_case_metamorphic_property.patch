@@ -1,0 +1,583 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -372,3 +372,9 @@
+     set_property(TEST package-config-tests PROPERTY LABELS Packaging)
+   endif()
+ endif()
++
++# BRATA harness for positional argument consumption boundary testing
++add_executable(brata_harness brata_harness.cpp)
++target_include_directories(brata_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++target_link_libraries(brata_harness PRIVATE CLI11)
++
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,254 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing positional argument consumption.
++
++Each case defines:
++  - case_id: unique identifier
++  - expected_min: minimum expected arguments
++  - expected_max: maximum expected arguments
++  - args: list of argument strings to parse
++  - allow_extra_args: whether to enable allow_extra_args on the option
++  - expected_behavior: "success", "ArgumentMismatch", or "ExtrasError"
++  - expected_count: expected number of arguments consumed by the option (for success cases)
++  - positionals_at_end: whether to enable positionals_at_end on the app
++  - second_opt_expected: if present, a second positional option with this expected count (for multi-option tests)
++"""
++import json
++import os
++
++cases = []
++
++# ============================================================
++# Part 1: Single positional option with expected(min, max)
++# ============================================================
++
++# Test multiple expected ranges
++for expected_min, expected_max in [(2, 4), (1, 3), (1, 1), (2, 2), (3, 5), (0, 2), (1, 5), (4, 4)]:
++    # Below min
++    if expected_min > 0:
++        cases.append({
++            "case_id": f"below_min_{expected_min}_{expected_max}",
++            "expected_min": expected_min,
++            "expected_max": expected_max,
++            "args": ["x"] * (expected_min - 1),
++            "allow_extra_args": False,
++            "expected_behavior": "ArgumentMismatch",
++            "expected_count": 0
++        })
++
++    # At min
++    cases.append({
++        "case_id": f"at_min_{expected_min}_{expected_max}",
++        "expected_min": expected_min,
++        "expected_max": expected_max,
++        "args": ["x"] * expected_min,
++        "allow_extra_args": False,
++        "expected_behavior": "success",
++        "expected_count": expected_min
++    })
++
++    # Between min and max (if range > 1)
++    if expected_max > expected_min:
++        mid = (expected_min + expected_max) // 2
++        cases.append({
++            "case_id": f"between_{expected_min}_{expected_max}",
++            "expected_min": expected_min,
++            "expected_max": expected_max,
++            "args": ["x"] * mid,
++            "allow_extra_args": False,
++            "expected_behavior": "success",
++            "expected_count": mid
++        })
++
++    # At max
++    cases.append({
++        "case_id": f"at_max_{expected_min}_{expected_max}",
++        "expected_min": expected_min,
++        "expected_max": expected_max,
++        "args": ["x"] * expected_max,
++        "allow_extra_args": False,
++        "expected_behavior": "success",
++        "expected_count": expected_max
++    })
++
++    # Above max
++    cases.append({
++        "case_id": f"above_max_{expected_min}_{expected_max}",
++        "expected_min": expected_min,
++        "expected_max": expected_max,
++        "args": ["x"] * (expected_max + 1),
++        "allow_extra_args": False,
++        "expected_behavior": "ExtrasError",
++        "expected_count": 0
++    })
++
++# ============================================================
++# Part 2: Edge cases
++# ============================================================
++
++# Zero min with empty args
++cases.append({
++    "case_id": "zero_min_empty",
++    "expected_min": 0,
++    "expected_max": 2,
++    "args": [],
++    "allow_extra_args": False,
++    "expected_behavior": "success",
++    "expected_count": 0
++})
++
++# allow_extra_args with expected range
++cases.append({
++    "case_id": "allow_extra_at_max",
++    "expected_min": 2,
++    "expected_max": 4,
++    "args": ["x"] * 4,
++    "allow_extra_args": True,
++    "expected_behavior": "success",
++    "expected_count": 4
++})
++
++cases.append({
++    "case_id": "allow_extra_above_max",
++    "expected_min": 2,
++    "expected_max": 4,
++    "args": ["x"] * 6,
++    "allow_extra_args": True,
++    "expected_behavior": "success",
++    "expected_count": 6
++})
++
++# ============================================================
++# Part 3: positionals_at_end mode
++# ============================================================
++# With positionals_at_end, positional args are parsed differently
++cases.append({
++    "case_id": "pos_at_end_at_max",
++    "expected_min": 2,
++    "expected_max": 4,
++    "args": ["x"] * 4,
++    "allow_extra_args": False,
++    "expected_behavior": "success",
++    "expected_count": 4,
++    "positionals_at_end": True
++})
++
++cases.append({
++    "case_id": "pos_at_end_above_max",
++    "expected_min": 2,
++    "expected_max": 4,
++    "args": ["x"] * 5,
++    "allow_extra_args": False,
++    "expected_behavior": "ExtrasError",
++    "expected_count": 0,
++    "positionals_at_end": True
++})
++
++cases.append({
++    "case_id": "pos_at_end_below_min",
++    "expected_min": 2,
++    "expected_max": 4,
++    "args": ["x"],
++    "allow_extra_args": False,
++    "expected_behavior": "ArgumentMismatch",
++    "expected_count": 0,
++    "positionals_at_end": True
++})
++
++# ============================================================
++# Part 4: Two positional options (tests argument distribution)
++# ============================================================
++# First opt expected(1,2), second opt expected(1,1), provide 3 args
++# Golden: first takes 2, second takes 1 -> success
++cases.append({
++    "case_id": "two_opts_first_takes_max",
++    "expected_min": 1,
++    "expected_max": 2,
++    "args": ["a", "b", "c"],
++    "allow_extra_args": False,
++    "expected_behavior": "success",
++    "expected_count": 2,
++    "second_opt_expected": 1
++})
++
++# First opt expected(2,4), second opt expected(1,1), provide 5 args
++# Golden: first takes 4, second takes 1 -> success
++cases.append({
++    "case_id": "two_opts_large_range",
++    "expected_min": 2,
++    "expected_max": 4,
++    "args": ["a", "b", "c", "d", "e"],
++    "allow_extra_args": False,
++    "expected_behavior": "success",
++    "expected_count": 4,
++    "second_opt_expected": 1
++})
++
++# First opt expected(2,4), second opt expected(1,1), provide 3 args
++# Golden: first takes 2 (at min), second takes 1 -> success
++cases.append({
++    "case_id": "two_opts_first_at_min",
++    "expected_min": 2,
++    "expected_max": 4,
++    "args": ["a", "b", "c"],
++    "allow_extra_args": False,
++    "expected_behavior": "success",
++    "expected_count": 2,
++    "second_opt_expected": 1
++})
++
++# ============================================================
++# Part 5: Large expected ranges
++# ============================================================
++cases.append({
++    "case_id": "large_range_at_max",
++    "expected_min": 1,
++    "expected_max": 10,
++    "args": ["x"] * 10,
++    "allow_extra_args": False,
++    "expected_behavior": "success",
++    "expected_count": 10
++})
++
++cases.append({
++    "case_id": "large_range_above_max",
++    "expected_min": 1,
++    "expected_max": 10,
++    "args": ["x"] * 11,
++    "allow_extra_args": False,
++    "expected_behavior": "ExtrasError",
++    "expected_count": 0
++})
++
++# ============================================================
++# Part 6: Named option with expected range (not positional)
++# ============================================================
++cases.append({
++    "case_id": "named_opt_at_max",
++    "expected_min": 2,
++    "expected_max": 4,
++    "args": ["--opt", "a", "b", "c", "d"],
++    "allow_extra_args": False,
++    "expected_behavior": "success",
++    "expected_count": 4,
++    "use_named_opt": True
++})
++
++cases.append({
++    "case_id": "named_opt_above_max",
++    "expected_min": 2,
++    "expected_max": 4,
++    "args": ["--opt", "a", "b", "c", "d", "e"],
++    "allow_extra_args": False,
++    "expected_behavior": "ExtrasError",
++    "expected_count": 0,
++    "use_named_opt": True
++})
++
++# Write corpus
++os.makedirs("/home/CLI11/brata_corpus", exist_ok=True)
++with open("/home/CLI11/brata_corpus/corpus.jsonl", "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} test cases")
++
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,311 @@
++// BRATA replay harness for positional argument consumption boundary testing.
++// Reads corpus.jsonl, parses each case with CLI11, and writes case_results.jsonl.
++#include "CLI/CLI.hpp"
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstring>
++
++// Simple JSON string escape helper
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++        case '"': out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b"; break;
++        case '\f': out += "\\f"; break;
++        case '\n': out += "\\n"; break;
++        case '\r': out += "\\r"; break;
++        case '\t': out += "\\t"; break;
++        default:
++            if(static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++// Simple JSON value writer (avoids external dependencies)
++struct JsonWriter {
++    std::ostringstream os;
++    bool first_field = true;
++
++    void start_object() { os << "{"; first_field = true; }
++    void end_object() { os << "}"; }
++
++    void field(const std::string &key, const std::string &value) {
++        if(!first_field) os << ",";
++        os << "\"" << json_escape(key) << "\":\"" << json_escape(value) << "\"";
++        first_field = false;
++    }
++
++    void field_int(const std::string &key, int value) {
++        if(!first_field) os << ",";
++        os << "\"" << json_escape(key) << "\":" << value;
++        first_field = false;
++    }
++
++    void field_bool(const std::string &key, bool value) {
++        if(!first_field) os << ",";
++        os << "\"" << json_escape(key) << "\":" << (value ? "true" : "false");
++        first_field = false;
++    }
++
++    std::string str() { return os.str(); }
++};
++
++// Parse a JSON string value from a line (simple parser for our known format)
++static std::string parse_json_string(const std::string &line, const std::string &key) {
++    std::string search = "\"" + key + "\":\"";
++    auto pos = line.find(search);
++    if(pos == std::string::npos) return "";
++    pos += search.size();
++    std::string result;
++    while(pos < line.size() && line[pos] != '"') {
++        if(line[pos] == '\\' && pos + 1 < line.size()) {
++            if(line[pos+1] == '"') { result += '"'; pos += 2; }
++            else if(line[pos+1] == '\\') { result += '\\'; pos += 2; }
++            else { result += line[pos]; pos++; }
++        } else {
++            result += line[pos];
++            pos++;
++        }
++    }
++    return result;
++}
++
++static int parse_json_int(const std::string &line, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    auto pos = line.find(search);
++    if(pos == std::string::npos) return 0;
++    pos += search.size();
++    while(pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++    int sign = 1;
++    if(pos < line.size() && line[pos] == '-') { sign = -1; pos++; }
++    int val = 0;
++    while(pos < line.size() && line[pos] >= '0' && line[pos] <= '9') {
++        val = val * 10 + (line[pos] - '0');
++        pos++;
++    }
++    return sign * val;
++}
++
++static bool parse_json_bool(const std::string &line, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    auto pos = line.find(search);
++    if(pos == std::string::npos) return false;
++    pos += search.size();
++    while(pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++    return line.substr(pos, 4) == "true";
++}
++
++// Parse a JSON array of strings like ["a","b","c"]
++static std::vector<std::string> parse_json_string_array(const std::string &line, const std::string &key) {
++    std::vector<std::string> result;
++    std::string search = "\"" + key + "\":[";
++    auto pos = line.find(search);
++    if(pos == std::string::npos) return result;
++    pos += search.size();
++    while(pos < line.size() && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\n')) pos++;
++    if(pos < line.size() && line[pos] == ']') return result;
++    
++    while(pos < line.size()) {
++        while(pos < line.size() && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\n')) pos++;
++        if(pos >= line.size() || line[pos] == ']') break;
++        if(line[pos] == ',') { pos++; continue; }
++        if(line[pos] == '"') {
++            pos++;
++            std::string val;
++            while(pos < line.size() && line[pos] != '"') {
++                if(line[pos] == '\\' && pos + 1 < line.size()) {
++                    if(line[pos+1] == '"') { val += '"'; pos += 2; }
++                    else if(line[pos+1] == '\\') { val += '\\'; pos += 2; }
++                    else { val += line[pos]; pos++; }
++                } else {
++                    val += line[pos];
++                    pos++;
++                }
++            }
++            if(pos < line.size()) pos++;
++            result.push_back(val);
++        } else {
++            pos++;
++        }
++    }
++    return result;
++}
++
++int main() {
++    std::ifstream corpus("/home/CLI11/brata_corpus/corpus.jsonl");
++    if(!corpus.is_open()) {
++        std::cerr << "ERROR: could not open corpus file" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results("/home/CLI11/brata_results/case_results.jsonl");
++    if(!results.is_open()) {
++        std::cerr << "ERROR: could not open results file" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_num = 0;
++    while(std::getline(corpus, line)) {
++        if(line.empty()) continue;
++        case_num++;
++
++        // Parse case parameters
++        std::string case_id = parse_json_string(line, "case_id");
++        if(case_id.empty()) case_id = "case_" + std::to_string(case_num);
++        
++        int expected_min = parse_json_int(line, "expected_min");
++        int expected_max = parse_json_int(line, "expected_max");
++        bool allow_extra_args = parse_json_bool(line, "allow_extra_args");
++        std::string expected_behavior = parse_json_string(line, "expected_behavior");
++        int expected_count = parse_json_int(line, "expected_count");
++        std::vector<std::string> args = parse_json_string_array(line, "args");
++        bool positionals_at_end = parse_json_bool(line, "positionals_at_end");
++        int second_opt_expected = parse_json_int(line, "second_opt_expected");
++        bool use_named_opt = parse_json_bool(line, "use_named_opt");
++
++        // Build the CLI app
++        CLI::App app("test");
++        
++        CLI::Option *opt = nullptr;
++        CLI::Option *opt2 = nullptr;
++        
++        if(use_named_opt) {
++            // Named option (not positional)
++            opt = app.add_option("--opt")->required()->expected(expected_min, expected_max);
++            if(allow_extra_args) {
++                opt->allow_extra_args();
++            }
++        } else {
++            // Positional option(s)
++            opt = app.add_option("args")->required()->expected(expected_min, expected_max);
++            if(allow_extra_args) {
++                opt->allow_extra_args();
++            }
++            
++            if(second_opt_expected > 0) {
++                opt2 = app.add_option("args2")->expected(second_opt_expected);
++            }
++        }
++        
++        if(positionals_at_end) {
++            app.positionals_at_end(true);
++        }
++
++        // Prepare argv
++        std::vector<const char *> argv;
++        argv.push_back("program");
++        for(const auto &a : args) {
++            argv.push_back(a.c_str());
++        }
++
++        // Run parse
++        JsonWriter jw;
++        jw.start_object();
++        jw.field("case_id", case_id);
++
++        try {
++            app.parse(static_cast<int>(argv.size()), argv.data());
++            
++            // Parse succeeded
++            std::size_t consumed = opt->count();
++            jw.field_bool("ok", true);
++            jw.field_int("exit_code", 0);
++            jw.field("status", "pass");
++            jw.field_int("consumed_count", static_cast<int>(consumed));
++            
++            if(opt2 != nullptr) {
++                jw.field_int("consumed_count_opt2", static_cast<int>(opt2->count()));
++            }
++
++            // Check against expected behavior
++            if(expected_behavior == "success") {
++                bool count_ok = (static_cast<int>(consumed) == expected_count);
++                bool opt2_ok = (opt2 == nullptr) || (static_cast<int>(opt2->count()) == second_opt_expected);
++                
++                if(count_ok && opt2_ok) {
++                    jw.field("check", "pass");
++                } else {
++                    std::string msg = "Expected consumed_count=" + std::to_string(expected_count) + " but got " + std::to_string(consumed);
++                    if(opt2 != nullptr) {
++                        msg += "; expected opt2_count=" + std::to_string(second_opt_expected) + " but got " + std::to_string(opt2->count());
++                    }
++                    jw.field("check", "fail");
++                    jw.field("check_msg", msg);
++                }
++            } else {
++                // Expected an error but got success
++                jw.field("check", "fail");
++                jw.field("check_msg", "Expected " + expected_behavior + " but parse succeeded");
++            }
++        } catch(const CLI::ArgumentMismatch &e) {
++            jw.field_bool("ok", false);
++            jw.field_int("exit_code", 1);
++            jw.field("status", "fail");
++            jw.field("exception_type", "CLI::ArgumentMismatch");
++            jw.field("exception_msg", std::string(e.what()));
++            jw.field_int("consumed_count", 0);
++            
++            if(expected_behavior == "ArgumentMismatch") {
++                jw.field("check", "pass");
++            } else {
++                jw.field("check", "fail");
++                jw.field("check_msg", "Expected " + expected_behavior + " but got CLI::ArgumentMismatch");
++            }
++        } catch(const CLI::ExtrasError &e) {
++            jw.field_bool("ok", false);
++            jw.field_int("exit_code", 1);
++            jw.field("status", "fail");
++            jw.field("exception_type", "CLI::ExtrasError");
++            jw.field("exception_msg", std::string(e.what()));
++            jw.field_int("consumed_count", 0);
++            
++            if(expected_behavior == "ExtrasError") {
++                jw.field("check", "pass");
++            } else {
++                jw.field("check", "fail");
++                jw.field("check_msg", "Expected " + expected_behavior + " but got CLI::ExtrasError");
++            }
++        } catch(const CLI::Error &e) {
++            jw.field_bool("ok", false);
++            jw.field_int("exit_code", 1);
++            jw.field("status", "error");
++            jw.field("exception_type", std::string(e.get_name()));
++            jw.field("exception_msg", std::string(e.what()));
++            jw.field_int("consumed_count", 0);
++            jw.field("check", "fail");
++            jw.field("check_msg", "Unexpected CLI::Error: " + std::string(e.what()));
++        } catch(const std::exception &e) {
++            jw.field_bool("ok", false);
++            jw.field_int("exit_code", 1);
++            jw.field("status", "error");
++            jw.field("exception_type", "std::exception");
++            jw.field("exception_msg", std::string(e.what()));
++            jw.field_int("consumed_count", 0);
++            jw.field("check", "fail");
++            jw.field("check_msg", "Unexpected exception: " + std::string(e.what()));
++        }
++
++        jw.end_object();
++        results << jw.str() << "\n";
++    }
++
++    corpus.close();
++    results.close();
++    std::cout << "Processed " << case_num << " cases" << std::endl;
++    return 0;
++}

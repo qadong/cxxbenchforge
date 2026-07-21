@@ -1,0 +1,675 @@
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,86 @@
++#!/usr/bin/env python3
++"""
++BRATA corpus generator for for_each_pixel stateful functor carryover test.
++
++Generates a corpus.jsonl with test cases targeting non-1D-traversable views
++and stateful functors. Each line specifies a case_id and optionally a test_id
++to run in the C++ harness.
++"""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++
++def make_case(case_id, test_id="all", description=""):
++    return {
++        "case_id": case_id,
++        "test_id": test_id,
++        "description": description,
++    }
++
++
++def main():
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++
++    cases = [
++        # Baseline: 1D-traversable (should always work)
++        make_case("baseline_1d", "1d_traversable",
++                  "1D-traversable view baseline"),
++
++        # Subimage views with various offsets and sizes
++        make_case("subimage_offset_1_1_2x2", "subimage_offset",
++                  "subimage_view with offset (1,1) size 2x2"),
++        make_case("subimage_origin_3x3", "subimage_origin",
++                  "subimage_view at origin size 3x3"),
++
++        # Flipped views
++        make_case("flipped_up_down_3x3", "flipped_up_down",
++                  "flipped_up_down_view 3x3"),
++        make_case("flipped_left_right_3x3", "flipped_left_right",
++                  "flipped_left_right_view 3x3"),
++
++        # Transposed and rotated views
++        make_case("transposed_3x4", "transposed",
++                  "transposed_view 3x4"),
++        make_case("rotated90cw_3x4", "rotated90cw",
++                  "rotated90cw_view 3x4"),
++        make_case("rotated90ccw_3x4", "rotated90ccw",
++                  "rotated90ccw_view 3x4"),
++        make_case("rotated180_3x3", "rotated180",
++                  "rotated180_view 3x3"),
++
++        # Subsampled view
++        make_case("subsampled_6x6_step2", "subsampled",
++                  "subsampled_view 6x6 step 2"),
++
++        # Boundary cases: single row/column
++        make_case("single_row_subimage", "single_row_subimage",
++                  "subimage_view single row height 1"),
++        make_case("single_column_subimage", "single_column_subimage",
++                  "subimage_view single column width 1"),
++
++        # Different functor types
++        make_case("counter_subimage", "counter_subimage",
++                  "counter functor on subimage_view"),
++        make_case("rgb8_subimage", "rgb8_subimage",
++                  "rgb8 image with subimage_view"),
++
++        # Minimal and corner cases
++        make_case("1x1_subimage", "1x1_subimage",
++                  "1x1 subimage_view at offset"),
++        make_case("subimage_bottom_right", "subimage_bottom_right",
++                  "subimage_view at bottom-right corner"),
++    ]
++
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} cases in {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,583 @@
++//
++// BRATA harness: for_each_pixel stateful functor carryover test
++//
++// Tests that for_each_pixel correctly carries functor state across rows
++// when the view is not 1D-traversable (e.g., subimage_view, flipped views,
++// transposed views, rotated views, subsampled views).
++//
++// This is patch-agnostic: it only uses public API from the base image.
++//
++
++#include <boost/gil/algorithm.hpp>
++#include <boost/gil/image.hpp>
++#include <boost/gil/image_view_factory.hpp>
++
++#include <boost/core/lightweight_test.hpp>
++
++#include <cstddef>
++#include <cstdio>
++#include <string>
++#include <fstream>
++#include <sstream>
++#include <vector>
++#include <typeinfo>
++
++namespace gil = boost::gil;
++
++// ---------------------------------------------------------------------------
++// Stateful functors
++// ---------------------------------------------------------------------------
++
++struct accumulator
++{
++    void operator()(gil::gray8_pixel_t const& p)
++    {
++        sum += gil::at_c<0>(p);
++    }
++    int sum = 0;
++};
++
++struct accumulator_rgb8
++{
++    void operator()(gil::rgb8_pixel_t const& p)
++    {
++        sum_r += gil::at_c<0>(p);
++        sum_g += gil::at_c<1>(p);
++        sum_b += gil::at_c<2>(p);
++    }
++    int sum_r = 0;
++    int sum_g = 0;
++    int sum_b = 0;
++};
++
++struct counter
++{
++    void operator()(gil::gray8_pixel_t const&)
++    {
++        ++count;
++    }
++    std::ptrdiff_t count = 0;
++};
++
++// ---------------------------------------------------------------------------
++// JSON escape helper
++// ---------------------------------------------------------------------------
++static std::string json_escape(std::string const& s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (auto ch : s)
++    {
++        switch (ch)
++        {
++        case '"':  out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b";  break;
++        case '\f': out += "\\f";  break;
++        case '\n': out += "\\n";  break;
++        case '\r': out += "\\r";  break;
++        case '\t': out += "\\t";  break;
++        default:
++            if (static_cast<unsigned char>(ch) < 0x20)
++            {
++                char buf[8];
++                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
++                out += buf;
++            }
++            else
++            {
++                out += ch;
++            }
++        }
++    }
++    return out;
++}
++
++// ---------------------------------------------------------------------------
++// Case result writer
++// ---------------------------------------------------------------------------
++static void write_result(
++    std::ofstream& out,
++    std::string const& case_id,
++    bool ok,
++    int exit_code,
++    std::string const& status,
++    std::string const& serialized_outputs = "",
++    std::string const& exception_type = "",
++    std::string const& exception_msg = "")
++{
++    out << "{"
++        << "\"case_id\":\"" << json_escape(case_id) << "\","
++        << "\"ok\":" << (ok ? "true" : "false") << ","
++        << "\"exit_code\":" << exit_code << ","
++        << "\"status\":\"" << json_escape(status) << "\"";
++    if (!serialized_outputs.empty())
++        out << ",\"serialized_outputs\":" << serialized_outputs;
++    if (!exception_type.empty())
++        out << ",\"exception_type\":\"" << json_escape(exception_type) << "\"";
++    if (!exception_msg.empty())
++        out << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++    out << "}\n";
++}
++
++// ---------------------------------------------------------------------------
++// Test case result structure
++// ---------------------------------------------------------------------------
++struct TestResult
++{
++    bool ok;
++    std::string serialized_outputs;
++    std::string exception_type;
++    std::string exception_msg;
++};
++
++// ---------------------------------------------------------------------------
++// Test cases - each returns TestResult with actual accumulated values
++// ---------------------------------------------------------------------------
++
++// Case 1: 1D-traversable (baseline - should always work)
++static TestResult test_1d_traversable()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(2, 2, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(gil::const_view(image), acc);
++    int expected = 2 * 2 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 2: subimage_view with offset (non-1D-traversable)
++static TestResult test_subimage_offset()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(4, 4, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::subimage_view(gil::const_view(image), gil::point_t{1, 1}, gil::point_t{2, 2}),
++        acc);
++    int expected = 2 * 2 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 3: subimage_view at origin
++static TestResult test_subimage_origin()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(3, 3, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::subimage_view(gil::const_view(image), gil::point_t{0, 0}, gil::point_t{3, 3}),
++        acc);
++    int expected = 3 * 3 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 4: flipped_up_down_view (non-1D-traversable)
++static TestResult test_flipped_up_down()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(3, 3, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::flipped_up_down_view(gil::const_view(image)),
++        acc);
++    int expected = 3 * 3 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 5: flipped_left_right_view (non-1D-traversable)
++static TestResult test_flipped_left_right()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(3, 3, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::flipped_left_right_view(gil::const_view(image)),
++        acc);
++    int expected = 3 * 3 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 6: transposed_view (non-1D-traversable)
++static TestResult test_transposed()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(3, 4, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::transposed_view(gil::const_view(image)),
++        acc);
++    int expected = 3 * 4 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 7: rotated90cw_view (non-1D-traversable)
++static TestResult test_rotated90cw()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(3, 4, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::rotated90cw_view(gil::const_view(image)),
++        acc);
++    int expected = 3 * 4 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 8: rotated90ccw_view (non-1D-traversable)
++static TestResult test_rotated90ccw()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(3, 4, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::rotated90ccw_view(gil::const_view(image)),
++        acc);
++    int expected = 3 * 4 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 9: rotated180_view (non-1D-traversable)
++static TestResult test_rotated180()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(3, 3, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::rotated180_view(gil::const_view(image)),
++        acc);
++    int expected = 3 * 3 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 10: subsampled_view (non-1D-traversable)
++static TestResult test_subsampled()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(6, 6, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::subsampled_view(gil::const_view(image), 2, 2),
++        acc);
++    // 6/2 = 3, 6/2 = 3 => 9 pixels
++    int expected = 3 * 3 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 11: single-row subimage (boundary: minimal non-1D-traversable height)
++static TestResult test_single_row_subimage()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(1, 5, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::subimage_view(gil::const_view(image), gil::point_t{0, 2}, gil::point_t{1, 1}),
++        acc);
++    int expected = 1 * 1 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 12: single-column subimage (boundary: minimal non-1D-traversable width)
++static TestResult test_single_column_subimage()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(5, 1, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::subimage_view(gil::const_view(image), gil::point_t{2, 0}, gil::point_t{1, 1}),
++        acc);
++    int expected = 1 * 1 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 13: counter functor on subimage (different stateful functor type)
++static TestResult test_counter_subimage()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(4, 4, gray128);
++
++    counter cnt;
++    cnt = gil::for_each_pixel(
++        gil::subimage_view(gil::const_view(image), gil::point_t{1, 1}, gil::point_t{2, 3}),
++        cnt);
++    int expected = 2 * 3;
++    bool ok = (cnt.count == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"count\":%td,\"expected\":%d}", cnt.count, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 14: rgb8 image with subimage (different pixel type)
++static TestResult test_rgb8_subimage()
++{
++    gil::rgb8_pixel_t const gray128(128, 128, 128);
++    gil::rgb8_image_t image(3, 3, gray128);
++
++    accumulator_rgb8 acc;
++    acc = gil::for_each_pixel(
++        gil::subimage_view(gil::const_view(image), gil::point_t{0, 0}, gil::point_t{3, 3}),
++        acc);
++    int expected = 3 * 3 * 128;
++    bool ok = (acc.sum_r == expected && acc.sum_g == expected && acc.sum_b == expected);
++    char buf[256];
++    std::snprintf(buf, sizeof(buf), "{\"sum_r\":%d,\"sum_g\":%d,\"sum_b\":%d,\"expected\":%d}",
++                 acc.sum_r, acc.sum_g, acc.sum_b, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 15: 1x1 subimage (minimal non-trivial case)
++static TestResult test_1x1_subimage()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(2, 2, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::subimage_view(gil::const_view(image), gil::point_t{1, 1}, gil::point_t{1, 1}),
++        acc);
++    int expected = 1 * 1 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// Case 16: subimage with offset at bottom-right corner
++static TestResult test_subimage_bottom_right()
++{
++    gil::gray8_pixel_t const gray128(128);
++    gil::gray8_image_t image(5, 5, gray128);
++
++    accumulator acc;
++    acc = gil::for_each_pixel(
++        gil::subimage_view(gil::const_view(image), gil::point_t{3, 3}, gil::point_t{2, 2}),
++        acc);
++    int expected = 2 * 2 * 128;
++    bool ok = (acc.sum == expected);
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "{\"sum\":%d,\"expected\":%d}", acc.sum, expected);
++    return {ok, buf, "", ""};
++}
++
++// ---------------------------------------------------------------------------
++// Main: read corpus, run tests, write results
++// ---------------------------------------------------------------------------
++int main()
++{
++    // Read corpus file to determine which cases to run
++    std::ifstream corpus_in("brata_corpus/corpus.jsonl");
++    std::ofstream results_out("brata_results/case_results.jsonl");
++
++    if (!corpus_in.is_open())
++    {
++        results_out << "{"
++                    << "\"case_id\":\"no_corpus\","
++                    << "\"ok\":false,"
++                    << "\"exit_code\":1,"
++                    << "\"status\":\"error\","
++                    << "\"exception_msg\":\"Cannot open brata_corpus/corpus.jsonl\""
++                    << "}\n";
++        return 1;
++    }
++
++    // Define all test cases
++    struct TestCase {
++        std::string id;
++        TestResult (*func)();
++    };
++
++    TestCase all_cases[] = {
++        {"1d_traversable", test_1d_traversable},
++        {"subimage_offset", test_subimage_offset},
++        {"subimage_origin", test_subimage_origin},
++        {"flipped_up_down", test_flipped_up_down},
++        {"flipped_left_right", test_flipped_left_right},
++        {"transposed", test_transposed},
++        {"rotated90cw", test_rotated90cw},
++        {"rotated90ccw", test_rotated90ccw},
++        {"rotated180", test_rotated180},
++        {"subsampled", test_subsampled},
++        {"single_row_subimage", test_single_row_subimage},
++        {"single_column_subimage", test_single_column_subimage},
++        {"counter_subimage", test_counter_subimage},
++        {"rgb8_subimage", test_rgb8_subimage},
++        {"1x1_subimage", test_1x1_subimage},
++        {"subimage_bottom_right", test_subimage_bottom_right},
++    };
++
++    // Parse corpus lines to select cases
++    std::string line;
++    int total_cases = 0;
++    int passed_cases = 0;
++
++    while (std::getline(corpus_in, line))
++    {
++        if (line.empty())
++            continue;
++
++        // Simple corpus format: each line is a JSON object with "case_id" and optionally "test_id"
++        std::string case_id;
++        std::string test_id;
++
++        // Find "case_id" field
++        auto pos = line.find("\"case_id\"");
++        if (pos != std::string::npos)
++        {
++            auto start = line.find('"', pos + 9);
++            if (start != std::string::npos)
++            {
++                auto end = line.find('"', start + 1);
++                if (end != std::string::npos)
++                {
++                    case_id = line.substr(start + 1, end - start - 1);
++                }
++            }
++        }
++
++        // Find "test_id" field (optional)
++        pos = line.find("\"test_id\"");
++        if (pos != std::string::npos)
++        {
++            auto start = line.find('"', pos + 9);
++            if (start != std::string::npos)
++            {
++                auto end = line.find('"', start + 1);
++                if (end != std::string::npos)
++                {
++                    test_id = line.substr(start + 1, end - start - 1);
++                }
++            }
++        }
++
++        if (case_id.empty())
++            continue;
++
++        // Run all tests
++        for (auto const& tc : all_cases)
++        {
++            if (!test_id.empty() && test_id != "all" && test_id != tc.id)
++                continue;
++
++            total_cases++;
++            TestResult result;
++            result.ok = false;
++
++            try
++            {
++                result = tc.func();
++            }
++            catch (std::exception const& e)
++            {
++                result.ok = false;
++                result.exception_type = typeid(e).name();
++                result.exception_msg = e.what();
++            }
++            catch (...)
++            {
++                result.ok = false;
++                result.exception_type = "unknown_exception";
++                result.exception_msg = "non-standard exception";
++            }
++
++            std::string status = result.ok ? "pass" : "fail";
++            if (result.ok) passed_cases++;
++
++            write_result(results_out, case_id + "_" + tc.id,
++                         result.ok, result.ok ? 0 : 1, status,
++                         result.serialized_outputs,
++                         result.exception_type,
++                         result.exception_msg);
++        }
++    }
++
++    if (total_cases == 0)
++    {
++        // No cases matched - run all as default
++        for (auto const& tc : all_cases)
++        {
++            total_cases++;
++            TestResult result;
++            result.ok = false;
++
++            try
++            {
++                result = tc.func();
++            }
++            catch (std::exception const& e)
++            {
++                result.ok = false;
++                result.exception_type = typeid(e).name();
++                result.exception_msg = e.what();
++            }
++            catch (...)
++            {
++                result.ok = false;
++                result.exception_type = "unknown_exception";
++                result.exception_msg = "non-standard exception";
++            }
++
++            std::string status = result.ok ? "pass" : "fail";
++            if (result.ok) passed_cases++;
++
++            write_result(results_out, "default_" + tc.id,
++                         result.ok, result.ok ? 0 : 1, status,
++                         result.serialized_outputs,
++                         result.exception_type,
++                         result.exception_msg);
++        }
++    }
++
++    results_out.close();
++
++    // Return 0 if all passed, 1 otherwise
++    return (passed_cases == total_cases) ? 0 : 1;
++}
++

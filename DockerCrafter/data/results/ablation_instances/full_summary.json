@@ -1,0 +1,9 @@
+{
+  "experiment": "full",
+  "configuration": "DockerCrafter (Full)",
+  "sample_size": 100,
+  "retained_count": 100,
+  "failed_count": 0,
+  "validated_instance_retention_percent": 100,
+  "source_note": "Full configuration uses the 100-instance build-success ablation sample."
+}

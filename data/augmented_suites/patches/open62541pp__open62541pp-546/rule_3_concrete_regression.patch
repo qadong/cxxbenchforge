@@ -1,0 +1,502 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,135 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for NodeId::parse and ExpandedNodeId::parse testing."""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++cases = []
++
++# Valid NodeId parse cases - numeric identifiers
++valid_numeric = [
++    ("nodeid_numeric_default_ns", "i=13", 0, "Numeric", "13"),
++    ("nodeid_numeric_ns0", "ns=0;i=13", 0, "Numeric", "13"),
++    ("nodeid_numeric_ns1", "ns=1;i=42", 1, "Numeric", "42"),
++    ("nodeid_numeric_ns10", "ns=10;i=1", 10, "Numeric", "1"),
++    ("nodeid_numeric_zero", "i=0", 0, "Numeric", "0"),
++    ("nodeid_numeric_one", "i=1", 0, "Numeric", "1"),
++    ("nodeid_numeric_max", "i=4294967295", 0, "Numeric", "4294967295"),
++    ("nodeid_numeric_ns65535", "ns=65535;i=100", 65535, "Numeric", "100"),
++]
++
++for case in valid_numeric:
++    cases.append({
++        "case_id": case[0],
++        "input": case[1],
++        "expected_valid": True,
++        "expected_ns": case[2],
++        "expected_type": case[3],
++        "expected_value": case[4],
++        "type": "NodeId",
++    })
++
++# Valid NodeId parse cases - string identifiers
++valid_string = [
++    ("nodeid_string_simple", "s=Hello", 0, "String", "Hello"),
++    ("nodeid_string_ns2", "ns=2;s=Test", 2, "String", "Test"),
++    ("nodeid_string_with_spaces", "s=Hello World", 0, "String", "Hello World"),
++    ("nodeid_string_single_char", "s=a", 0, "String", "a"),
++    ("nodeid_string_empty", "s=", 0, "String", ""),
++    ("nodeid_string_special", "s=Hello:World", 0, "String", "Hello:World"),
++    ("nodeid_string_underscore", "s=hello_world", 0, "String", "hello_world"),
++    ("nodeid_string_numbers", "s=test123", 0, "String", "test123"),
++    ("nodeid_string_ns3", "ns=3;s=SomeNode", 3, "String", "SomeNode"),
++]
++
++for case in valid_string:
++    cases.append({
++        "case_id": case[0],
++        "input": case[1],
++        "expected_valid": True,
++        "expected_ns": case[2],
++        "expected_type": case[3],
++        "expected_value": case[4],
++        "type": "NodeId",
++    })
++
++# Valid NodeId parse cases - guid identifiers
++valid_guid = [
++    ("nodeid_guid_all_zeros", "g=00000000-0000-0000-0000-000000000000", 0, "Guid", "00000000-0000-0000-0000-000000000000"),
++    ("nodeid_guid_random", "g=12345678-1234-1234-1234-123456789abc", 0, "Guid", "12345678-1234-1234-1234-123456789abc"),
++    ("nodeid_guid_ns5", "ns=5;g=00000000-0000-0000-0000-000000000000", 5, "Guid", "00000000-0000-0000-0000-000000000000"),
++]
++
++for case in valid_guid:
++    cases.append({
++        "case_id": case[0],
++        "input": case[1],
++        "expected_valid": True,
++        "expected_ns": case[2],
++        "expected_type": case[3],
++        "expected_value": case[4],
++        "type": "NodeId",
++    })
++
++# Valid NodeId parse cases - byte string identifiers
++valid_bytestring = [
++    ("nodeid_bytestring_test", "b=dGVzdA==", 0, "ByteString", "dGVzdA=="),
++    ("nodeid_bytestring_empty", "b=", 0, "ByteString", ""),
++    ("nodeid_bytestring_ns1", "ns=1;b=dGVzdDEyMw==", 1, "ByteString", "dGVzdDEyMw=="),
++]
++
++for case in valid_bytestring:
++    cases.append({
++        "case_id": case[0],
++        "input": case[1],
++        "expected_valid": True,
++        "expected_ns": case[2],
++        "expected_type": case[3],
++        "expected_value": case[4],
++        "type": "NodeId",
++    })
++
++# Valid ExpandedNodeId parse cases
++# Note: The parser does NOT support ns= after nsu= (only b/g/i/s directly after nsu=...;)
++# Also does NOT support nsu= after svr= with ns= in between
++valid_expanded = [
++    ("expanded_simple", "ns=2;i=10157", 2, "Numeric", "10157", 0, ""),
++    # nsu=...;i=... works (no ns= between nsu and body)
++    ("expanded_with_nsu", "nsu=http://test.org/UA/Data/;i=10157", 0, "Numeric", "10157", 0, "http://test.org/UA/Data/"),
++    # svr=...;nsu=...;i=... works
++    ("expanded_with_svr", "svr=1;nsu=http://test.org/UA/Data/;i=10157", 0, "Numeric", "10157", 1, "http://test.org/UA/Data/"),
++    # svr=0;ns=...;i=... works
++    ("expanded_svr0", "svr=0;ns=2;i=10157", 2, "Numeric", "10157", 0, ""),
++    # nsu=;i=... (empty nsu)
++    ("expanded_nsu_empty", "nsu=;i=13", 0, "Numeric", "13", 0, ""),
++    # svr=...;nsu=...;s=... works
++    ("expanded_string_id", "svr=1;nsu=http://test.org/;s=TestNode", 0, "String", "TestNode", 1, "http://test.org/"),
++    # Simple forms without prefix
++    ("expanded_numeric_default_ns", "i=13", 0, "Numeric", "13", 0, ""),
++    ("expanded_string_simple", "s=Hello", 0, "String", "Hello", 0, ""),
++]
++
++for case in valid_expanded:
++    cases.append({
++        "case_id": case[0],
++        "input": case[1],
++        "expected_valid": True,
++        "expected_ns": case[2],
++        "expected_type": case[3],
++        "expected_value": case[4],
++        "expected_server_index": case[5],
++        "expected_namespace_uri": case[6],
++        "type": "ExpandedNodeId",
++    })
++
++# Write corpus
++with open(CORPUS_FILE, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} test cases to {CORPUS_FILE}")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,361 @@
++/**
++ * BRATA harness for NodeId::parse and ExpandedNodeId::parse.
++ *
++ * Reads corpus.jsonl, runs each test case, writes case_results.jsonl.
++ * Tests both valid parsing (with round-trip toString check) and invalid
++ * inputs (expecting BadStatus exception).
++ */
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <iomanip>
++
++#include "open62541pp/config.hpp"
++#include "open62541pp/types.hpp"
++
++using namespace opcua;
++
++// Simple JSON string escape
++static std::string jsonEscape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++        case '"':
++            out += "\\\"";
++            break;
++        case '\\':
++            out += "\\\\";
++            break;
++        case '\n':
++            out += "\\n";
++            break;
++        case '\r':
++            out += "\\r";
++            break;
++        case '\t':
++            out += "\\t";
++            break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++struct JsonWriter {
++    std::ostringstream ss;
++
++    void startObject() { ss << "{"; }
++    void endObject() { ss << "}"; }
++    void key(const std::string& k) {
++        ss << "\"" << jsonEscape(k) << "\":";
++    }
++    void stringVal(const std::string& v) {
++        ss << "\"" << jsonEscape(v) << "\"";
++    }
++    void boolVal(bool v) {
++        ss << (v ? "true" : "false");
++    }
++    void intVal(long long v) {
++        ss << v;
++    }
++    void comma() { ss << ","; }
++
++    std::string str() const { return ss.str(); }
++};
++
++struct TestCase {
++    std::string case_id;
++    std::string input;
++    bool expected_valid;
++    std::string type;  // "NodeId" or "ExpandedNodeId"
++    int expected_ns = 0;
++    std::string expected_type_str;
++    std::string expected_value;
++    int expected_server_index = 0;
++    std::string expected_namespace_uri;
++    std::string expected_exception;
++};
++
++static std::string trim(const std::string& s) {
++    size_t start = 0;
++    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n'))
++        start++;
++    size_t end = s.size();
++    while (end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\r' || s[end-1] == '\n'))
++        end--;
++    return s.substr(start, end - start);
++}
++
++static std::vector<TestCase> readCorpus(const std::string& path) {
++    std::vector<TestCase> cases;
++    std::ifstream file(path);
++    if (!file.is_open()) {
++        std::cerr << "ERROR: Cannot open " << path << std::endl;
++        return cases;
++    }
++    std::string line;
++    while (std::getline(file, line)) {
++        line = trim(line);
++        if (line.empty()) continue;
++
++        TestCase tc;
++
++        auto extractStr = [&](const std::string& key) -> std::string {
++            auto pos = line.find("\"" + key + "\"");
++            if (pos == std::string::npos) return "";
++            pos = line.find(":", pos);
++            if (pos == std::string::npos) return "";
++            pos = line.find("\"", pos);
++            if (pos == std::string::npos) return "";
++            auto start = pos + 1;
++            auto end = line.find("\"", start);
++            if (end == std::string::npos) return "";
++            std::string val = line.substr(start, end - start);
++            std::string unescaped;
++            for (size_t i = 0; i < val.size(); i++) {
++                if (val[i] == '\\' && i + 1 < val.size()) {
++                    switch (val[i+1]) {
++                    case '"': unescaped += '"'; i++; break;
++                    case '\\': unescaped += '\\'; i++; break;
++                    case 'n': unescaped += '\n'; i++; break;
++                    case 'r': unescaped += '\r'; i++; break;
++                    case 't': unescaped += '\t'; i++; break;
++                    default: unescaped += val[i];
++                    }
++                } else {
++                    unescaped += val[i];
++                }
++            }
++            return unescaped;
++        };
++
++        auto extractBool = [&](const std::string& key) -> bool {
++            auto pos = line.find("\"" + key + "\"");
++            if (pos == std::string::npos) return false;
++            pos = line.find(":", pos);
++            if (pos == std::string::npos) return false;
++            auto val = line.substr(pos + 1);
++            return val.find("true") != std::string::npos;
++        };
++
++        auto extractInt = [&](const std::string& key) -> int {
++            auto pos = line.find("\"" + key + "\"");
++            if (pos == std::string::npos) return 0;
++            pos = line.find(":", pos);
++            if (pos == std::string::npos) return 0;
++            pos++;
++            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++            bool neg = false;
++            if (pos < line.size() && line[pos] == '-') { neg = true; pos++; }
++            int val = 0;
++            while (pos < line.size() && line[pos] >= '0' && line[pos] <= '9') {
++                val = val * 10 + (line[pos] - '0');
++                pos++;
++            }
++            return neg ? -val : val;
++        };
++
++        tc.case_id = extractStr("case_id");
++        tc.input = extractStr("input");
++        tc.expected_valid = extractBool("expected_valid");
++        tc.type = extractStr("type");
++        tc.expected_ns = extractInt("expected_ns");
++        tc.expected_type_str = extractStr("expected_type");
++        tc.expected_value = extractStr("expected_value");
++        tc.expected_server_index = extractInt("expected_server_index");
++        tc.expected_namespace_uri = extractStr("expected_namespace_uri");
++        tc.expected_exception = extractStr("expected_exception");
++
++        if (!tc.case_id.empty()) {
++            cases.push_back(tc);
++        }
++    }
++    return cases;
++}
++
++static std::string nodeIdTypeToString(NodeIdType t) {
++    switch (t) {
++    case NodeIdType::Numeric: return "Numeric";
++    case NodeIdType::String: return "String";
++    case NodeIdType::Guid: return "Guid";
++    case NodeIdType::ByteString: return "ByteString";
++    default: return "Unknown";
++    }
++}
++
++static void runTestCase(const TestCase& tc, JsonWriter& jw) {
++    jw.startObject();
++    jw.key("case_id"); jw.stringVal(tc.case_id); jw.comma();
++    jw.key("input"); jw.stringVal(tc.input); jw.comma();
++
++    if (tc.expected_valid) {
++        // Valid case: parse should succeed
++        try {
++            if (tc.type == "NodeId") {
++                NodeId id = NodeId::parse(tc.input);
++
++                int ns = static_cast<int>(id.namespaceIndex());
++                std::string typeStr = nodeIdTypeToString(id.identifierType());
++
++                jw.key("ok"); jw.boolVal(true); jw.comma();
++                jw.key("exit_code"); jw.intVal(0); jw.comma();
++                jw.key("status"); jw.stringVal("pass"); jw.comma();
++
++                jw.key("serialized_outputs"); jw.startObject();
++                jw.key("namespace_index"); jw.intVal(ns); jw.comma();
++                jw.key("identifier_type"); jw.stringVal(typeStr); jw.comma();
++
++                // Get identifier value using toString for round-trip
++                std::string roundtrip = id.toString();
++                jw.key("roundtrip"); jw.stringVal(roundtrip); jw.comma();
++
++                // Verify round-trip consistency
++                bool roundtripOk = true;
++                try {
++                    NodeId rtId = NodeId::parse(roundtrip);
++                    roundtripOk = (rtId == id);
++                } catch (...) {
++                    roundtripOk = false;
++                }
++                jw.key("roundtrip_ok"); jw.boolVal(roundtripOk);
++
++                // Also check identifier via toString comparison
++                // For numeric: toString gives "i=NNN" or "ns=X;i=NNN"
++                // For string: toString gives "s=..." or "ns=X;s=..."
++                // We verify the parsed NodeId matches expected properties
++                bool nsMatch = (tc.expected_ns == -1) || (ns == tc.expected_ns);
++                jw.key("ns_match"); jw.boolVal(nsMatch);
++
++                jw.endObject(); // serialized_outputs
++
++            } else { // ExpandedNodeId
++                ExpandedNodeId id = ExpandedNodeId::parse(tc.input);
++
++                jw.key("ok"); jw.boolVal(true); jw.comma();
++                jw.key("exit_code"); jw.intVal(0); jw.comma();
++                jw.key("status"); jw.stringVal("pass"); jw.comma();
++
++                jw.key("serialized_outputs"); jw.startObject();
++                jw.key("namespace_index"); jw.intVal(static_cast<int>(id.nodeId().namespaceIndex())); jw.comma();
++                jw.key("identifier_type"); jw.stringVal(nodeIdTypeToString(id.nodeId().identifierType())); jw.comma();
++                jw.key("server_index"); jw.intVal(static_cast<long long>(id.serverIndex())); jw.comma();
++                jw.key("namespace_uri"); jw.stringVal(std::string(id.namespaceUri())); jw.comma();
++
++                std::string roundtrip = id.toString();
++                jw.key("roundtrip"); jw.stringVal(roundtrip); jw.comma();
++                bool roundtripOk = true;
++                try {
++                    ExpandedNodeId rtId = ExpandedNodeId::parse(roundtrip);
++                    roundtripOk = (rtId == id);
++                } catch (...) {
++                    roundtripOk = false;
++                }
++                jw.key("roundtrip_ok"); jw.boolVal(roundtripOk);
++                jw.endObject();
++            }
++        } catch (const BadStatus& e) {
++            jw.key("ok"); jw.boolVal(false); jw.comma();
++            jw.key("exit_code"); jw.intVal(1); jw.comma();
++            jw.key("status"); jw.stringVal("fail"); jw.comma();
++            jw.key("exception_type"); jw.stringVal("BadStatus"); jw.comma();
++            jw.key("exception_msg"); jw.stringVal(e.what());
++        } catch (const std::exception& e) {
++            jw.key("ok"); jw.boolVal(false); jw.comma();
++            jw.key("exit_code"); jw.intVal(1); jw.comma();
++            jw.key("status"); jw.stringVal("error"); jw.comma();
++            jw.key("exception_type"); jw.stringVal("std::exception"); jw.comma();
++            jw.key("exception_msg"); jw.stringVal(e.what());
++        }
++    } else {
++        // Invalid case: parse should throw BadStatus
++        try {
++            if (tc.type == "NodeId") {
++                NodeId id = NodeId::parse(tc.input);
++                jw.key("ok"); jw.boolVal(false); jw.comma();
++                jw.key("exit_code"); jw.intVal(1); jw.comma();
++                jw.key("status"); jw.stringVal("fail"); jw.comma();
++                jw.key("exception_type"); jw.stringVal("None"); jw.comma();
++                jw.key("exception_msg"); jw.stringVal("Expected BadStatus exception but parse succeeded");
++            } else {
++                ExpandedNodeId id = ExpandedNodeId::parse(tc.input);
++                jw.key("ok"); jw.boolVal(false); jw.comma();
++                jw.key("exit_code"); jw.intVal(1); jw.comma();
++                jw.key("status"); jw.stringVal("fail"); jw.comma();
++                jw.key("exception_type"); jw.stringVal("None"); jw.comma();
++                jw.key("exception_msg"); jw.stringVal("Expected BadStatus exception but parse succeeded");
++            }
++        } catch (const BadStatus& e) {
++            // Expected - test passes
++            jw.key("ok"); jw.boolVal(true); jw.comma();
++            jw.key("exit_code"); jw.intVal(0); jw.comma();
++            jw.key("status"); jw.stringVal("pass"); jw.comma();
++            jw.key("exception_type"); jw.stringVal("BadStatus"); jw.comma();
++            jw.key("exception_msg"); jw.stringVal(e.what());
++        } catch (const std::exception& e) {
++            jw.key("ok"); jw.boolVal(false); jw.comma();
++            jw.key("exit_code"); jw.intVal(1); jw.comma();
++            jw.key("status"); jw.stringVal("error"); jw.comma();
++            jw.key("exception_type"); jw.stringVal("std::exception"); jw.comma();
++            jw.key("exception_msg"); jw.stringVal(e.what());
++        }
++    }
++
++    jw.endObject();
++}
++
++int main() {
++    // Ensure output directory exists
++    system("mkdir -p brata_results");
++
++    auto cases = readCorpus("brata_corpus/corpus.jsonl");
++    if (cases.empty()) {
++        std::cerr << "ERROR: No test cases loaded from corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream out("brata_results/case_results.jsonl");
++    if (!out.is_open()) {
++        std::cerr << "ERROR: Cannot open brata_results/case_results.jsonl for writing" << std::endl;
++        return 1;
++    }
++
++    int passCount = 0;
++    int failCount = 0;
++    int errorCount = 0;
++
++    for (const auto& tc : cases) {
++        JsonWriter jw;
++        runTestCase(tc, jw);
++        std::string result = jw.str();
++        out << result << "\n";
++
++        if (result.find("\"status\":\"pass\"") != std::string::npos) {
++            passCount++;
++        } else if (result.find("\"status\":\"fail\"") != std::string::npos) {
++            std::cerr << "FAIL: " << tc.case_id << " -> " << result << std::endl;
++            failCount++;
++        } else {
++            std::cerr << "ERROR: " << tc.case_id << " -> " << result << std::endl;
++            errorCount++;
++        }
++    }
++
++    out.close();
++
++    std::cout << "Results: " << passCount << " pass, " << failCount << " fail, "
++              << errorCount << " error (total " << cases.size() << ")" << std::endl;
++
++    return (failCount > 0 || errorCount > 0) ? 1 : 0;
++}
++

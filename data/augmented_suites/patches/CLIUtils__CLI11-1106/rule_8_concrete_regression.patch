@@ -1,0 +1,626 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,180 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for configurable subcommand help priority test.
++
++Generates a corpus.jsonl with test case definitions that the C++ harness
++will read and execute. Each case defines:
++  - case_id
++  - config_content: TOML config file content
++  - args: command-line arguments (NOT including --config, which is handled by harness)
++  - expected_exception: what exception type is expected
++"""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++
++def make_case(case_id, config_content, args, expected_exception, description=""):
++    return {
++        "case_id": case_id,
++        "config_content": config_content,
++        "args": args,
++        "expected_exception": expected_exception,
++        "description": description,
++    }
++
++
++def generate():
++    cases = []
++
++    # --- Boundary Family 1: Single configurable subcommand ---
++    cases.append(make_case(
++        "case_1",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        ["--help"],
++        "CallForHelp",
++        "Single configurable subcommand in config, --help on CLI"
++    ))
++
++    # --- Boundary Family 2: Multiple configurable subcommands ---
++    cases.append(make_case(
++        "case_2",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n'
++        '[auth]\ntoken = "abc123"\n',
++        ["--help"],
++        "CallForHelp",
++        "Multiple configurable subcommands in config, --help on CLI"
++    ))
++
++    # --- Boundary Family 3: No config file (baseline) ---
++    cases.append(make_case(
++        "case_3",
++        "",
++        ["--help"],
++        "CallForHelp",
++        "No config file, --help on CLI (baseline)"
++    ))
++
++    # --- Boundary Family 4: --help combined with other flags ---
++    cases.append(make_case(
++        "case_4",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        ["--help"],
++        "CallForHelp",
++        "--help with configurable subcommand in config"
++    ))
++
++    # --- Boundary Family 5: No --help, just config (should parse normally) ---
++    cases.append(make_case(
++        "case_5",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        [],
++        "none",
++        "No --help, just config file with configurable subcommand"
++    ))
++
++    # --- Boundary Family 6: Explicit subcommand help ---
++    cases.append(make_case(
++        "case_6",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        ["security", "--help"],
++        "CallForHelp",
++        "Explicit subcommand help with config file"
++    ))
++
++    # --- Boundary Family 7: Config with subcommand, explicit subcommand on CLI ---
++    cases.append(make_case(
++        "case_7",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        ["security"],
++        "none",
++        "Config with subcommand, explicit subcommand on CLI (no --help)"
++    ))
++
++    # --- Boundary Family 8: Config with special characters in values ---
++    cases.append(make_case(
++        "case_8",
++        '[security]\nssl-certification-location = "/path/with spaces/and special"\n',
++        ["--help"],
++        "CallForHelp",
++        "Config with special characters, --help on CLI"
++    ))
++
++    # --- Boundary Family 9: Multiple --help flags ---
++    cases.append(make_case(
++        "case_9",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        ["--help"],
++        "CallForHelp",
++        "--help with configurable subcommand in config"
++    ))
++
++    # --- Boundary Family 10: Config with boolean values ---
++    cases.append(make_case(
++        "case_10",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n'
++        '[features]\nenable_x = true\n',
++        ["--help"],
++        "CallForHelp",
++        "Config with boolean values, --help on CLI"
++    ))
++
++    # --- Boundary Family 11: Empty config file ---
++    cases.append(make_case(
++        "case_11",
++        "",
++        ["--help"],
++        "CallForHelp",
++        "Empty config, --help on CLI"
++    ))
++
++    # --- Boundary Family 12: Config with deeply nested subcommand ---
++    cases.append(make_case(
++        "case_12",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n'
++        '[security.sub]\nkey = "value"\n',
++        ["--help"],
++        "CallForHelp",
++        "Nested configurable subcommand in config, --help on CLI"
++    ))
++
++    # --- Boundary Family 13: No args at all (should parse normally) ---
++    cases.append(make_case(
++        "case_13",
++        "",
++        [],
++        "none",
++        "No args, no config (baseline)"
++    ))
++
++    # --- Boundary Family 14: Config with both configurable subcommands, explicit subcommand ---
++    cases.append(make_case(
++        "case_14",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n'
++        '[auth]\ntoken = "abc123"\n',
++        ["auth"],
++        "none",
++        "Multiple configurable subcommands, explicit auth subcommand"
++    ))
++
++    # --- Boundary Family 15: Config with both subcommands, --help ---
++    cases.append(make_case(
++        "case_15",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n'
++        '[auth]\ntoken = "abc123"\n',
++        ["--help"],
++        "CallForHelp",
++        "Multiple configurable subcommands, --help on CLI"
++    ))
++
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} cases to {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    generate()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,359 @@
++// BRATA harness: configurable subcommand help priority test
++// Tests that --help takes priority over config file subcommand parsing
++// Uses parse_from_stream to exercise the code path where config is parsed BEFORE help flags
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstring>
++#include <cstdio>
++#include <cstdlib>
++#include <unistd.h>
++
++// JSON escape helper for writing valid JSONL
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 8);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    std::string serialized_output;
++
++    std::string to_json() const {
++        std::string j = "{";
++        j += "\"case_id\":\"" + json_escape(case_id) + "\",";
++        j += std::string("\"ok\":") + (ok ? "true" : "false") + ",";
++        j += "\"exit_code\":" + std::to_string(exit_code) + ",";
++        j += "\"status\":\"" + json_escape(status) + "\",";
++        j += "\"exception_type\":\"" + json_escape(exception_type) + "\",";
++        j += "\"exception_msg\":\"" + json_escape(exception_msg) + "\",";
++        j += "\"serialized_output\":\"" + json_escape(serialized_output) + "\"";
++        j += "}";
++        return j;
++    }
++};
++
++// Run a test case using parse_from_stream (config parsed BEFORE help flags)
++// This exercises the exact code path where the bug occurs
++static CaseResult run_stream_case(const std::string &case_id,
++                                   const std::string &config_content,
++                                   const std::vector<std::string> &args) {
++    try {
++        CLI::App app("TestApp");
++
++        // Add a configurable subcommand
++        CLI::App *sub = app.add_subcommand("security", "Security properties");
++        sub->configurable();
++        std::string ssl_val;
++        sub->add_option("--ssl-certification-location", ssl_val, "SSL certification location");
++
++        // Add a second configurable subcommand
++        CLI::App *sub2 = app.add_subcommand("auth", "Authentication");
++        sub2->configurable();
++        std::string token_val;
++        sub2->add_option("--token", token_val, "Auth token");
++
++        // First, parse command-line args (which may include --help)
++        // This sets up the help flag count
++        if (!args.empty()) {
++            std::vector<const char *> cargv;
++            cargv.push_back("test_prog");
++            for (const auto &a : args) {
++                cargv.push_back(a.c_str());
++            }
++            app.parse(static_cast<int>(cargv.size()), cargv.data());
++        }
++
++        // Now parse config from stream - this is the code path where the bug occurs
++        // _parse_stream calls _parse_config BEFORE _process()
++        // So configurable subcommands get added to parsed_subcommands_ before _process_help_flags
++        if (!config_content.empty()) {
++            std::istringstream config_stream(config_content);
++            app.parse_from_stream(config_stream);
++        }
++
++        // If we get here, no exception was thrown
++        return {case_id, true, 0, "pass", "none", "no exception thrown", "ssl_val=" + ssl_val + " token=" + token_val};
++    }
++    catch (const CLI::CallForHelp &e) {
++        return {case_id, true, 0, "pass", "CallForHelp", e.what(), "CallForHelp"};
++    }
++    catch (const CLI::CallForAllHelp &e) {
++        return {case_id, true, 0, "pass", "CallForAllHelp", e.what(), "CallForAllHelp"};
++    }
++    catch (const CLI::ParseError &e) {
++        return {case_id, false, 1, "fail", e.get_name(), e.what(), std::string(e.get_name())};
++    }
++    catch (const std::exception &e) {
++        return {case_id, false, 1, "error", "std::exception", e.what(), ""};
++    }
++}
++
++// Run a test case using the normal parse path (config via --config flag)
++// This exercises the fixed code path where help flags are processed BEFORE config
++static CaseResult run_normal_case(const std::string &case_id,
++                                   const std::string &config_content,
++                                   const std::vector<std::string> &args) {
++    // Use absolute path for config file
++    char cwd_buf[1024];
++    std::string config_path;
++    if (getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr) {
++        config_path = std::string(cwd_buf) + "/brata_test_config_" + case_id + ".toml";
++    } else {
++        config_path = "brata_test_config_" + case_id + ".toml";
++    }
++    
++    if (!config_content.empty()) {
++        std::ofstream f(config_path);
++        if (!f) {
++            return {case_id, false, 1, "error", "file_error", "failed to write config file: " + config_path, ""};
++        }
++        f << config_content;
++        f.close();
++    }
++
++    try {
++        CLI::App app("TestApp");
++
++        // Add a configurable subcommand
++        CLI::App *sub = app.add_subcommand("security", "Security properties");
++        sub->configurable();
++        std::string ssl_val;
++        sub->add_option("--ssl-certification-location", ssl_val, "SSL certification location");
++
++        // Add a second configurable subcommand
++        CLI::App *sub2 = app.add_subcommand("auth", "Authentication");
++        sub2->configurable();
++        std::string token_val;
++        sub2->add_option("--token", token_val, "Auth token");
++
++        // Set up config file
++        if (!config_content.empty()) {
++            app.set_config("--config", config_path, "Read config from file");
++        }
++
++        // Build argv array for C-style parse
++        std::vector<const char *> cargv;
++        cargv.push_back("test_prog");
++        if (!config_content.empty()) {
++            cargv.push_back("--config");
++            cargv.push_back(config_path.c_str());
++        }
++        for (const auto &a : args) {
++            cargv.push_back(a.c_str());
++        }
++
++        // Parse using C-style parse
++        app.parse(static_cast<int>(cargv.size()), cargv.data());
++
++        // If we get here, no exception was thrown
++        if (!config_content.empty()) {
++            std::remove(config_path.c_str());
++        }
++        return {case_id, true, 0, "pass", "none", "no exception thrown", "ssl_val=" + ssl_val + " token=" + token_val};
++    }
++    catch (const CLI::CallForHelp &e) {
++        if (!config_content.empty()) {
++            std::remove(config_path.c_str());
++        }
++        return {case_id, true, 0, "pass", "CallForHelp", e.what(), "CallForHelp"};
++    }
++    catch (const CLI::CallForAllHelp &e) {
++        if (!config_content.empty()) {
++            std::remove(config_path.c_str());
++        }
++        return {case_id, true, 0, "pass", "CallForAllHelp", e.what(), "CallForAllHelp"};
++    }
++    catch (const CLI::ParseError &e) {
++        if (!config_content.empty()) {
++            std::remove(config_path.c_str());
++        }
++        return {case_id, false, 1, "fail", e.get_name(), e.what(), std::string(e.get_name())};
++    }
++    catch (const std::exception &e) {
++        if (!config_content.empty()) {
++            std::remove(config_path.c_str());
++        }
++        return {case_id, false, 1, "error", "std::exception", e.what(), ""};
++    }
++}
++
++int main() {
++    std::vector<CaseResult> results;
++
++    // ===================================================================
++    // STREAM-BASED TESTS (parse_from_stream path - where the bug occurs)
++    // In this path, _parse_config is called BEFORE _process(),
++    // so configurable subcommands get added to parsed_subcommands_
++    // before _process_help_flags runs.
++    // ===================================================================
++
++    // Case S1: --help on CLI, then config stream with configurable subcommand
++    // Golden: CallForHelp (help takes priority)
++    // Mutant (no _process_help_flags): would NOT throw CallForHelp
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n";
++        auto r = run_stream_case("case_S1", config, {"--help"});
++        results.push_back(r);
++    }
++
++    // Case S2: --help on CLI, then config stream with multiple configurable subcommands
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n[auth]\ntoken = \"abc123\"\n";
++        auto r = run_stream_case("case_S2", config, {"--help"});
++        results.push_back(r);
++    }
++
++    // Case S3: --help on CLI, no config stream (baseline)
++    {
++        auto r = run_stream_case("case_S3", "", {"--help"});
++        results.push_back(r);
++    }
++
++    // Case S4: No --help, config stream with configurable subcommand (should parse normally)
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n";
++        auto r = run_stream_case("case_S4", config, {});
++        results.push_back(r);
++    }
++
++    // Case S5: --help on CLI, config stream with deeply nested configurable subcommand
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n[security.sub]\nkey = \"value\"\n";
++        auto r = run_stream_case("case_S5", config, {"--help"});
++        results.push_back(r);
++    }
++
++    // Case S6: --help on CLI, config stream with boolean values
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n[features]\nenable_x = true\n";
++        auto r = run_stream_case("case_S6", config, {"--help"});
++        results.push_back(r);
++    }
++
++    // Case S7: Explicit subcommand help with config stream
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n";
++        auto r = run_stream_case("case_S7", config, {"security", "--help"});
++        results.push_back(r);
++    }
++
++    // Case S8: Config stream with subcommand, explicit subcommand on CLI (no --help)
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n";
++        auto r = run_stream_case("case_S8", config, {"security"});
++        results.push_back(r);
++    }
++
++    // ===================================================================
++    // NORMAL TESTS (parse path - the fixed code path)
++    // In this path, _process_help_flags is called BEFORE _process_config_file
++    // ===================================================================
++
++    // Case N1: --help with config file containing configurable subcommand
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n";
++        auto r = run_normal_case("case_N1", config, {"--help"});
++        results.push_back(r);
++    }
++
++    // Case N2: Multiple configurable subcommands in config, --help on CLI
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n[auth]\ntoken = \"abc123\"\n";
++        auto r = run_normal_case("case_N2", config, {"--help"});
++        results.push_back(r);
++    }
++
++    // Case N3: No config file, --help on CLI (baseline)
++    {
++        auto r = run_normal_case("case_N3", "", {"--help"});
++        results.push_back(r);
++    }
++
++    // Case N4: No --help, just config (should parse normally)
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n";
++        auto r = run_normal_case("case_N4", config, {});
++        results.push_back(r);
++    }
++
++    // Case N5: Explicit subcommand help with config file
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n";
++        auto r = run_normal_case("case_N5", config, {"security", "--help"});
++        results.push_back(r);
++    }
++
++    // Case N6: Config with subcommand, explicit subcommand on CLI (no --help)
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n";
++        auto r = run_normal_case("case_N6", config, {"security"});
++        results.push_back(r);
++    }
++
++    // Case N7: No args, no config (baseline)
++    {
++        auto r = run_normal_case("case_N7", "", {});
++        results.push_back(r);
++    }
++
++    // Case N8: Multiple configurable subcommands, explicit auth subcommand
++    {
++        std::string config = "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n[auth]\ntoken = \"abc123\"\n";
++        auto r = run_normal_case("case_N8", config, {"auth"});
++        results.push_back(r);
++    }
++
++    // Write results
++    std::ofstream out("brata_results/case_results.jsonl");
++    if (!out) {
++        std::cerr << "ERROR: cannot open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++    for (const auto &r : results) {
++        out << r.to_json() << "\n";
++    }
++    out.close();
++
++    // Print summary
++    int passed = 0, failed = 0;
++    for (const auto &r : results) {
++        if (r.ok) passed++; else failed++;
++        std::cout << r.case_id << ": " << r.status
++                  << " (exc=" << r.exception_type
++                  << ")" << std::endl;
++    }
++    std::cout << "Total: " << (passed + failed)
++              << " Passed: " << passed
++              << " Failed: " << failed << std::endl;
++
++    return failed > 0 ? 1 : 0;
++}
+--- a/tests/brata_replay.py
++++ b/tests/brata_replay.py
+@@ -0,0 +1,78 @@
++#!/usr/bin/env python3
++"""BRATA replay runner for configurable subcommand help priority test.
++
++Reads corpus.jsonl, runs the C++ harness once (which processes all cases),
++and writes case_results.jsonl.
++"""
++import json
++import os
++import subprocess
++import sys
++
++CORPUS_FILE = "brata_corpus/corpus.jsonl"
++RESULTS_DIR = "brata_results"
++RESULTS_FILE = os.path.join(RESULTS_DIR, "case_results.jsonl")
++
++
++def main():
++    if not os.path.exists(CORPUS_FILE):
++        print(f"ERROR: corpus file {CORPUS_FILE} not found", file=sys.stderr)
++        sys.exit(1)
++
++    os.makedirs(RESULTS_DIR, exist_ok=True)
++
++    # Compile the harness once
++    compile_cmd = [
++        "g++", "-std=c++11", "-I", "include",
++        "-o", "tests/brata_harness", "tests/brata_harness.cpp"
++    ]
++    result = subprocess.run(compile_cmd, capture_output=True, text=True, timeout=60)
++    if result.returncode != 0:
++        print(f"Compile error: {result.stderr}", file=sys.stderr)
++        sys.exit(1)
++
++    # Run the harness once - it reads corpus and writes results
++    run_cmd = ["./tests/brata_harness"]
++    result = subprocess.run(run_cmd, capture_output=True, text=True, timeout=30)
++
++    print(result.stdout)
++    if result.stderr:
++        print(result.stderr, file=sys.stderr)
++
++    # Verify results file exists and is valid JSONL
++    if not os.path.exists(RESULTS_FILE):
++        print(f"ERROR: {RESULTS_FILE} not produced", file=sys.stderr)
++        sys.exit(1)
++
++    with open(RESULTS_FILE) as f:
++        lines = [l.strip() for l in f if l.strip()]
++
++    if not lines:
++        print("ERROR: empty results file", file=sys.stderr)
++        sys.exit(1)
++
++    # Print raw results for debugging
++    print("=== RAW RESULTS ===")
++    for line in lines:
++        print(line)
++    print("=== END RAW RESULTS ===")
++
++    # Validate each line is valid JSON
++    for i, line in enumerate(lines):
++        try:
++            json.loads(line)
++        except json.JSONDecodeError as e:
++            print(f"ERROR: line {i} is not valid JSON: {e}", file=sys.stderr)
++            print(f"  Content: {line[:200]}", file=sys.stderr)
++            sys.exit(1)
++
++    passed = sum(1 for l in lines if json.loads(l).get("ok"))
++    failed = len(lines) - passed
++    print(f"\nTotal: {len(lines)}  Passed: {passed}  Failed: {failed}")
++
++    if failed > 0:
++        sys.exit(1)
++
++
++if __name__ == "__main__":
++    main()

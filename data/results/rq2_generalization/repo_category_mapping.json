@@ -1,0 +1,103 @@
+{
+  "repo_to_category": {
+    "open62541pp/open62541pp": "Core/System/Data Infrastructure",
+    "nfrechette/rtm": "Core/System/Data Infrastructure",
+    "boost-ext/sml": "Core/System/Data Infrastructure",
+    "tencent/rapidjson": "Core/System/Data Infrastructure",
+    "atcoder/ac-library": "Core/System/Data Infrastructure",
+    "etlcpp/etl": "Core/System/Data Infrastructure",
+    "google/highway": "Core/System/Data Infrastructure",
+    "qicosmos/iguana": "Core/System/Data Infrastructure",
+    "ericniebler/range-v3": "Core/System/Data Infrastructure",
+    "nlohmann/json": "Core/System/Data Infrastructure",
+    "boostorg/nowide": "Core/System/Data Infrastructure",
+    "dobiasd/functionalplus": "Core/System/Data Infrastructure",
+    "ethereum/evmone": "Core/System/Data Infrastructure",
+    "foonathan/memory": "Core/System/Data Infrastructure",
+    "foonathan/type_safe": "Core/System/Data Infrastructure",
+    "ilqvya/random": "Core/System/Data Infrastructure",
+    "jarulraj/sqlcheck": "Core/System/Data Infrastructure",
+    "kistler-group/sdbus-cpp": "Core/System/Data Infrastructure",
+    "tikv/titan": "Core/System/Data Infrastructure",
+    "viatorus/emio": "Core/System/Data Infrastructure",
+    "cliutils/cli11": "Developer Tooling & Programming Languages",
+    "ia-toki/tcframe": "Developer Tooling & Programming Languages",
+    "zyantific/zasm": "Developer Tooling & Programming Languages",
+    "mikepopoloski/slang": "Developer Tooling & Programming Languages",
+    "catchorg/catch2": "Developer Tooling & Programming Languages",
+    "eranpeer/fakeit": "Developer Tooling & Programming Languages",
+    "chaiscript/chaiscript": "Developer Tooling & Programming Languages",
+    "doctest/doctest": "Developer Tooling & Programming Languages",
+    "gabime/spdlog": "Developer Tooling & Programming Languages",
+    "jupyter-xeus/xeus": "Developer Tooling & Programming Languages",
+    "sharkdp/dbg-macro": "Developer Tooling & Programming Languages",
+    "yhirose/cpp-peglib": "Developer Tooling & Programming Languages",
+    "libgeos/geos": "Scientific, AI & Robotics",
+    "symengine/symengine": "Scientific, AI & Robotics",
+    "flexible-collision-library/fcl": "Scientific, AI & Robotics",
+    "ginkgo-project/ginkgo": "Scientific, AI & Robotics",
+    "libigl/libigl": "Scientific, AI & Robotics",
+    "esa/pagmo2": "Scientific, AI & Robotics",
+    "google/sentencepiece": "Scientific, AI & Robotics",
+    "octomap/octomap": "Scientific, AI & Robotics",
+    "ompl/ompl": "Scientific, AI & Robotics",
+    "pdal/pdal": "Scientific, AI & Robotics",
+    "open-telemetry/opentelemetry-cpp": "Web, Cloud & Networking",
+    "qicosmos/cinatra": "Web, Cloud & Networking",
+    "crowcpp/crow": "Web, Cloud & Networking",
+    "drogonframework/drogon": "Web, Cloud & Networking",
+    "thalhammer/jwt-cpp": "Web, Cloud & Networking",
+    "alibaba/yalantinglibs": "Web, Cloud & Networking",
+    "qicosmos/rest_rpc": "Web, Cloud & Networking",
+    "zeromq/cppzmq": "Web, Cloud & Networking",
+    "boostorg/gil": "User-facing Applications & Media",
+    "charles-lunarg/vk-bootstrap": "User-facing Applications & Media",
+    "taglib/taglib": "User-facing Applications & Media",
+    "arthursonzogni/ftxui": "User-facing Applications & Media",
+    "colobot/colobot": "User-facing Applications & Media",
+    "ijhack/qtpass": "User-facing Applications & Media",
+    "prismlauncher/prismlauncher": "User-facing Applications & Media",
+    "shaka-project/shaka-packager": "User-facing Applications & Media"
+  },
+  "instance_category_counts": {
+    "Developer Tooling & Programming Languages": 45,
+    "Core/System/Data Infrastructure": 66,
+    "Web, Cloud & Networking": 24,
+    "Scientific, AI & Robotics": 75,
+    "User-facing Applications & Media": 14
+  },
+  "unknown": [
+    [
+      "lballabio__QuantLib-2410",
+      "lballabio/QuantLib"
+    ],
+    [
+      "lballabio__QuantLib-2398",
+      "lballabio/QuantLib"
+    ],
+    [
+      "KhronosGroup__SPIRV-Tools-6361",
+      "KhronosGroup/SPIRV-Tools"
+    ],
+    [
+      "KhronosGroup__SPIRV-Tools-6373",
+      "KhronosGroup/SPIRV-Tools"
+    ],
+    [
+      "google__bloaty-467",
+      "google/bloaty"
+    ],
+    [
+      "microsoft__proxy-367",
+      "microsoft/proxy"
+    ],
+    [
+      "microsoft__proxy-321",
+      "microsoft/proxy"
+    ],
+    [
+      "microsoft__proxy-314",
+      "microsoft/proxy"
+    ]
+  ]
+}

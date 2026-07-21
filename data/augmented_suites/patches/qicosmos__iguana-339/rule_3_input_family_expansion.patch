@@ -1,0 +1,669 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -117,6 +117,11 @@
+     add_executable(test_reflection test/test_reflection.cpp)
+ endif()
+ 
++# BRATA harness for optional<string> semantic differential evaluation
++add_executable(brata_harness test/brata_harness.cpp)
++target_link_libraries(brata_harness stdc++fs)
++
++
+ 
+ find_package(Protobuf QUIET)
+ if(Protobuf_FOUND)
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,152 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for optional<string> round-trip testing.
++
++Generation mode: seed_mutation with boundary expansion.
++Includes direct parsing tests with malformed JSON that exposes the && vs || mutant.
++"""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++
++def make_single(case_id, value):
++    return {"case_id": case_id, "type": "single", "value": value}
++
++
++def make_multi(case_id, a, b, c):
++    return {"case_id": case_id, "type": "multi", "a": a, "b": b, "c": c}
++
++
++def make_mixed(case_id, name, id_val, desc):
++    return {"case_id": case_id, "type": "mixed", "name": name, "id": id_val, "desc": desc}
++
++
++def make_direct(case_id, json_raw):
++    return {"case_id": case_id, "type": "direct", "json_raw": json_raw}
++
++
++def main():
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++
++    cases = []
++
++    # === ROUND-TRIP TESTS ===
++
++    # Strings starting with 'n' (the bug trigger)
++    n_strings = [
++        "name", "nope", "n123", "null", "n", "n_", "nX",
++        "next", "number", "north", "negative", "n0", "n1",
++        "n!", "n@", "n#", "n ", "n  ",
++        "null_value", "nullable", "nul", "nulL", "NULL",
++        "N", "No", "Now", "never", "nothing", "nobody",
++        "nonsense", "noodle", "nuclear", "navigate", "network",
++        "not", "note", "nothing_else", "n1234567890",
++    ]
++    for i, s in enumerate(n_strings):
++        cases.append(make_single(f"n_string_{i}", s))
++
++    # JSON null
++    cases.append(make_single("null_value", "__NULL__"))
++
++    # Empty string
++    cases.append(make_single("empty_string", "__EMPTY__"))
++
++    # Strings starting with other letters
++    other_strings = [
++        "apple", "banana", "cherry", "a", "b", "z", "A", "Z",
++        "0start", "_start", " hello",
++        "special_chars!@#$%^&*()",
++        "unicode_üñíçödé",
++        "x" * 100,
++        "x" * 1000,
++    ]
++    for i, s in enumerate(other_strings):
++        cases.append(make_single(f"other_string_{i}", s))
++
++    # Multiple optional<string> fields
++    multi_cases = [
++        ("multi_all_null", "__NULL__", "__NULL__", "__NULL__"),
++        ("multi_all_empty", "__EMPTY__", "__EMPTY__", "__EMPTY__"),
++        ("multi_first_n", "name", "__NULL__", "__EMPTY__"),
++        ("multi_second_n", "__NULL__", "nope", "__EMPTY__"),
++        ("multi_third_n", "__EMPTY__", "__NULL__", "null"),
++        ("multi_all_n", "name", "nope", "null"),
++        ("multi_mixed_1", "hello", "world", "__NULL__"),
++        ("multi_mixed_2", "__NULL__", "foo", "bar"),
++        ("multi_n_first_last", "name", "__EMPTY__", "nope"),
++        ("multi_n_mid", "__EMPTY__", "n123", "__NULL__"),
++    ]
++    for case_id, a, b, c in multi_cases:
++        cases.append(make_multi(case_id, a, b, c))
++
++    # Mixed struct
++    mixed_cases = [
++        ("mixed_n_name", "name", 42, "__NULL__"),
++        ("mixed_n_desc", "__NULL__", 100, "nope"),
++        ("mixed_both_n", "name", -1, "null"),
++        ("mixed_all_present", "hello", 0, "world"),
++        ("mixed_all_null", "__NULL__", 999, "__NULL__"),
++        ("mixed_empty_name", "__EMPTY__", 1, "__EMPTY__"),
++        ("mixed_n_name_empty_desc", "name", 42, "__EMPTY__"),
++        ("mixed_n_desc_null_name", "__NULL__", -42, "n123"),
++        ("mixed_max_int", "n", 2147483647, "__NULL__"),
++        ("mixed_min_int", "null", -2147483648, "n"),
++    ]
++    for case_id, name, id_val, desc in mixed_cases:
++        cases.append(make_mixed(case_id, name, id_val, desc))
++
++    # === DIRECT PARSING TESTS ===
++    # These expose the && vs || mutant difference.
++    # The mutant changes 'if (it < end && *it == '\"')' to 'if (it < end || *it == '\"')'.
++    # With ||, a character is ALWAYS skipped when it < end, even if it's not a quote.
++    # With &&, a character is only skipped if it's a quote.
++    #
++    # For JSON like {"value": X"} where X is a non-quote, non-'n' character:
++    #   Golden (&&): *it == X, X != '"', don't skip. from_json_impl<true> reads X, finds ",
++    #                returns with value "X". Iterator at }. Struct succeeds.
++    #   Mutant (||): it < end is true, skip X. from_json_impl<true> starts at ",
++    #                returns immediately with empty value. Iterator at }. Struct succeeds.
++    #
++    # Result: different parsed values for the optional<string> field.
++
++    # Characters that are not 'n' (to avoid null check) and not '"' (to trigger difference)
++    non_quote_chars = [
++        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
++        'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
++        'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
++        'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
++        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
++        '+', '-', '_', '@', '#', '$', '%', '^', '&', '*', '(', ')',
++        ' ', '!', '?', '/', '\\', ';', ':', '<', '>', '~', '`',
++    ]
++
++    for ch in non_quote_chars:
++        # JSON: {"value": X"} where X is the character
++        json_str = '{"value": ' + ch + '"}'
++        case_id = f"direct_char_{ord(ch):03d}"
++        cases.append(make_direct(case_id, json_str))
++
++    # Also test with longer non-quote sequences followed by quote
++    for prefix in ["ab", "xyz", "123", "test", "hello", "abc123"]:
++        json_str = '{"value": ' + prefix + '"}'
++        cases.append(make_direct(f"direct_prefix_{prefix}", json_str))
++
++    # Test with the specific case from the issue: string starting with 'n'
++    # This should work correctly with both golden and mutant
++    cases.append(make_direct("direct_n_string", '{"value": "name"}'))
++    cases.append(make_direct("direct_null_string", '{"value": "null"}'))
++    cases.append(make_direct("direct_empty", '{"value": ""}'))
++    cases.append(make_direct("direct_hello", '{"value": "hello"}'))
++
++    # Write corpus
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} test cases to {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,497 @@
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <optional>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "iguana/json_reader.hpp"
++#include "iguana/json_writer.hpp"
++
++// Struct with a single optional<string> field
++struct optstr_single {
++  std::optional<std::string> value;
++};
++YLT_REFL(optstr_single, value);
++
++// Struct with multiple optional<string> fields to test combinations
++struct optstr_multi {
++  std::optional<std::string> a;
++  std::optional<std::string> b;
++  std::optional<std::string> c;
++};
++YLT_REFL(optstr_multi, a, b, c);
++
++// Struct with optional<string> alongside other types
++struct optstr_mixed {
++  std::optional<std::string> name;
++  int id;
++  std::optional<std::string> desc;
++};
++YLT_REFL(optstr_mixed, name, id, desc);
++
++// Helper: JSON escape a string for safe JSON output
++static std::string json_escape(const std::string &s) {
++  std::string out;
++  out.reserve(s.size() + 2);
++  for (char c : s) {
++    switch (c) {
++      case '"':
++        out += "\\\"";
++        break;
++      case '\\':
++        out += "\\\\";
++        break;
++      case '\n':
++        out += "\\n";
++        break;
++      case '\r':
++        out += "\\r";
++        break;
++      case '\t':
++        out += "\\t";
++        break;
++      default:
++        out += c;
++    }
++  }
++  return out;
++}
++
++// Write a single CaseResult as a JSON line
++static void write_result(std::ostream &os, const std::string &case_id, bool ok,
++                         int exit_code, const std::string &status,
++                         const std::string &exception_type,
++                         const std::string &exception_msg,
++                         const std::string &serialized_output) {
++  os << "{";
++  os << "\"case_id\":\"" << json_escape(case_id) << "\",";
++  os << "\"ok\":" << (ok ? "true" : "false") << ",";
++  os << "\"exit_code\":" << exit_code << ",";
++  os << "\"status\":\"" << json_escape(status) << "\",";
++  os << "\"exception_type\":\"" << json_escape(exception_type) << "\",";
++  os << "\"exception_msg\":\"" << json_escape(exception_msg) << "\",";
++  os << "\"serialized_outputs\":{" << serialized_output << "}";
++  os << "}\n";
++}
++
++// Test round-trip for optstr_single
++static bool test_roundtrip_single(const std::string &case_id,
++                                  const std::string &input_value,
++                                  std::ostream &result_os) {
++  std::string exception_type;
++  std::string exception_msg;
++  std::string serialized;
++  bool ok = true;
++  std::string status = "pass";
++
++  try {
++    optstr_single obj;
++    if (input_value == "__NULL__") {
++      obj.value = std::nullopt;
++    } else if (input_value == "__EMPTY__") {
++      obj.value = std::string("");
++    } else {
++      obj.value = input_value;
++    }
++
++    std::string json;
++    iguana::to_json(obj, json);
++
++    optstr_single obj2;
++    iguana::from_json(obj2, json);
++
++    if (obj.value.has_value() != obj2.value.has_value()) {
++      ok = false;
++      status = "fail";
++      serialized = "\"expected_has_value\":" +
++                   std::string(obj.value.has_value() ? "true" : "false") +
++                   ",\"actual_has_value\":" +
++                   std::string(obj2.value.has_value() ? "true" : "false");
++    } else if (obj.value.has_value() && obj.value.value() != obj2.value.value()) {
++      ok = false;
++      status = "fail";
++      serialized = "\"expected\":\"" + json_escape(obj.value.value()) +
++                   "\",\"actual\":\"" + json_escape(obj2.value.value()) + "\"";
++    } else {
++      serialized = "\"value\":\"" +
++                   json_escape(obj.value.has_value() ? obj.value.value() : "")
++                   + "\",\"has_value\":" +
++                   (obj.value.has_value() ? "true" : "false");
++    }
++  } catch (const std::exception &e) {
++    ok = false;
++    status = "error";
++    exception_type = "std::exception";
++    exception_msg = e.what();
++    serialized = "\"error\":\"" + json_escape(e.what()) + "\"";
++  } catch (...) {
++    ok = false;
++    status = "error";
++    exception_type = "unknown";
++    exception_msg = "unknown exception";
++    serialized = "\"error\":\"unknown exception\"";
++  }
++
++  write_result(result_os, case_id, ok, ok ? 0 : 1, status, exception_type,
++               exception_msg, serialized);
++  return ok;
++}
++
++// Test round-trip for optstr_multi
++static bool test_roundtrip_multi(const std::string &case_id,
++                                 const std::string &a_val,
++                                 const std::string &b_val,
++                                 const std::string &c_val,
++                                 std::ostream &result_os) {
++  std::string exception_type;
++  std::string exception_msg;
++  std::string serialized;
++  bool ok = true;
++  std::string status = "pass";
++
++  auto make_opt = [](const std::string &v) -> std::optional<std::string> {
++    if (v == "__NULL__") return std::nullopt;
++    if (v == "__EMPTY__") return std::string("");
++    return v;
++  };
++
++  try {
++    optstr_multi obj;
++    obj.a = make_opt(a_val);
++    obj.b = make_opt(b_val);
++    obj.c = make_opt(c_val);
++
++    std::string json;
++    iguana::to_json(obj, json);
++
++    optstr_multi obj2;
++    iguana::from_json(obj2, json);
++
++    bool match = true;
++    std::string details;
++    auto check_field = [&](const std::string &name,
++                           const std::optional<std::string> &expected,
++                           const std::optional<std::string> &actual) {
++      bool has_exp = expected.has_value();
++      bool has_act = actual.has_value();
++      if (has_exp != has_act) {
++        match = false;
++        if (!details.empty()) details += ",";
++        details += "\"" + name + "_has_expected\":" +
++                   (has_exp ? "true" : "false") + ",\"" + name +
++                   "_has_actual\":" + (has_act ? "true" : "false");
++      } else if (has_exp && expected.value() != actual.value()) {
++        match = false;
++        if (!details.empty()) details += ",";
++        details += "\"" + name + "_expected\":\"" +
++                   json_escape(expected.value()) + "\",\"" + name +
++                   "_actual\":\"" + json_escape(actual.value()) + "\"";
++      }
++    };
++
++    check_field("a", obj.a, obj2.a);
++    check_field("b", obj.b, obj2.b);
++    check_field("c", obj.c, obj2.c);
++
++    if (!match) {
++      ok = false;
++      status = "fail";
++      serialized = details;
++    } else {
++      serialized = "\"a_has\":" + std::string(obj.a.has_value() ? "true" : "false") +
++                   ",\"b_has\":" + std::string(obj.b.has_value() ? "true" : "false") +
++                   ",\"c_has\":" + std::string(obj.c.has_value() ? "true" : "false");
++    }
++  } catch (const std::exception &e) {
++    ok = false;
++    status = "error";
++    exception_type = "std::exception";
++    exception_msg = e.what();
++    serialized = "\"error\":\"" + json_escape(e.what()) + "\"";
++  } catch (...) {
++    ok = false;
++    status = "error";
++    exception_type = "unknown";
++    exception_msg = "unknown exception";
++    serialized = "\"error\":\"unknown exception\"";
++  }
++
++  write_result(result_os, case_id, ok, ok ? 0 : 1, status, exception_type,
++               exception_msg, serialized);
++  return ok;
++}
++
++// Test round-trip for optstr_mixed
++static bool test_roundtrip_mixed(const std::string &case_id,
++                                 const std::string &name_val, int id_val,
++                                 const std::string &desc_val,
++                                 std::ostream &result_os) {
++  std::string exception_type;
++  std::string exception_msg;
++  std::string serialized;
++  bool ok = true;
++  std::string status = "pass";
++
++  auto make_opt = [](const std::string &v) -> std::optional<std::string> {
++    if (v == "__NULL__") return std::nullopt;
++    if (v == "__EMPTY__") return std::string("");
++    return v;
++  };
++
++  try {
++    optstr_mixed obj;
++    obj.name = make_opt(name_val);
++    obj.id = id_val;
++    obj.desc = make_opt(desc_val);
++
++    std::string json;
++    iguana::to_json(obj, json);
++
++    optstr_mixed obj2;
++    iguana::from_json(obj2, json);
++
++    bool match = true;
++    std::string details;
++
++    {
++      bool has_exp = obj.name.has_value();
++      bool has_act = obj2.name.has_value();
++      if (has_exp != has_act) {
++        match = false;
++        details += "\"name_has_expected\":" + std::string(has_exp ? "true" : "false") +
++                   ",\"name_has_actual\":" + std::string(has_act ? "true" : "false");
++      } else if (has_exp && obj.name.value() != obj2.name.value()) {
++        match = false;
++        details += "\"name_expected\":\"" + json_escape(obj.name.value()) +
++                   "\",\"name_actual\":\"" + json_escape(obj2.name.value()) + "\"";
++      }
++    }
++    if (obj.id != obj2.id) {
++      match = false;
++      if (!details.empty()) details += ",";
++      details += "\"id_expected\":" + std::to_string(obj.id) +
++                 ",\"id_actual\":" + std::to_string(obj2.id);
++    }
++    {
++      bool has_exp = obj.desc.has_value();
++      bool has_act = obj2.desc.has_value();
++      if (has_exp != has_act) {
++        match = false;
++        if (!details.empty()) details += ",";
++        details += "\"desc_has_expected\":" + std::string(has_exp ? "true" : "false") +
++                   ",\"desc_has_actual\":" + std::string(has_act ? "true" : "false");
++      } else if (has_exp && obj.desc.value() != obj2.desc.value()) {
++        match = false;
++        if (!details.empty()) details += ",";
++        details += "\"desc_expected\":\"" + json_escape(obj.desc.value()) +
++                   "\",\"desc_actual\":\"" + json_escape(obj2.desc.value()) + "\"";
++      }
++    }
++
++    if (!match) {
++      ok = false;
++      status = "fail";
++      serialized = details;
++    } else {
++      serialized = "\"name_has\":" + std::string(obj.name.has_value() ? "true" : "false") +
++                   ",\"id\":" + std::to_string(obj.id) +
++                   ",\"desc_has\":" + std::string(obj.desc.has_value() ? "true" : "false");
++    }
++  } catch (const std::exception &e) {
++    ok = false;
++    status = "error";
++    exception_type = "std::exception";
++    exception_msg = e.what();
++    serialized = "\"error\":\"" + json_escape(e.what()) + "\"";
++  } catch (...) {
++    ok = false;
++    status = "error";
++    exception_type = "unknown";
++    exception_msg = "unknown exception";
++    serialized = "\"error\":\"unknown exception\"";
++  }
++
++  write_result(result_os, case_id, ok, ok ? 0 : 1, status, exception_type,
++               exception_msg, serialized);
++  return ok;
++}
++
++// Test direct parsing of a JSON string into optstr_single
++// This tests how the parser handles non-string values for optional<string> fields
++static bool test_direct_parse(const std::string &case_id,
++                              const std::string &json_str,
++                              std::ostream &result_os) {
++  std::string exception_type;
++  std::string exception_msg;
++  std::string serialized;
++  bool ok = true;
++  std::string status = "pass";
++
++  try {
++    optstr_single obj;
++    iguana::from_json(obj, json_str);
++
++    // Record what was parsed
++    serialized = "\"has_value\":" +
++                 std::string(obj.value.has_value() ? "true" : "false");
++    if (obj.value.has_value()) {
++      serialized += ",\"value\":\"" + json_escape(obj.value.value()) + "\"";
++    }
++  } catch (const std::exception &e) {
++    // Exception is expected for some malformed inputs
++    // Record the exception type and message for comparison
++    exception_type = "std::exception";
++    exception_msg = e.what();
++    serialized = "\"exception\":\"" + json_escape(e.what()) + "\"";
++    // Don't mark as fail - the exception itself is the observable output
++    // We just record it for comparison between golden and candidate
++  } catch (...) {
++    exception_type = "unknown";
++    exception_msg = "unknown exception";
++    serialized = "\"exception\":\"unknown\"";
++  }
++
++  write_result(result_os, case_id, ok, ok ? 0 : 1, status, exception_type,
++               exception_msg, serialized);
++  return ok;
++}
++
++int main(int argc, char *argv[]) {
++  if (argc < 3) {
++    std::cerr << "Usage: " << argv[0] << " <corpus.jsonl> <results.jsonl>"
++              << std::endl;
++    return 1;
++  }
++
++  std::string corpus_path = argv[1];
++  std::string results_path = argv[2];
++
++  std::ifstream corpus_file(corpus_path);
++  if (!corpus_file.is_open()) {
++    std::cerr << "Failed to open corpus: " << corpus_path << std::endl;
++    return 1;
++  }
++
++  std::ofstream results_file(results_path);
++  if (!results_file.is_open()) {
++    std::cerr << "Failed to open results file: " << results_path << std::endl;
++    return 1;
++  }
++
++  std::string line;
++  int total = 0;
++  int passed = 0;
++  while (std::getline(corpus_file, line)) {
++    if (line.empty())
++      continue;
++
++    ++total;
++
++    // Parse JSON fields manually
++    auto find_field = [&](const std::string &key) -> std::string {
++      std::string search = "\"" + key + "\":";
++      auto pos = line.find(search);
++      if (pos == std::string::npos)
++        return "";
++      pos += search.size();
++      while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t'))
++        ++pos;
++      if (pos >= line.size() || line[pos] != '"')
++        return "";
++      ++pos;
++      std::string val;
++      while (pos < line.size() && line[pos] != '"') {
++        if (line[pos] == '\\' && pos + 1 < line.size()) {
++          val += line[pos + 1];
++          pos += 2;
++        } else {
++          val += line[pos];
++          ++pos;
++        }
++      }
++      return val;
++    };
++
++    auto find_int = [&](const std::string &key) -> int {
++      std::string search = "\"" + key + "\":";
++      auto pos = line.find(search);
++      if (pos == std::string::npos)
++        return 0;
++      pos += search.size();
++      while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t'))
++        ++pos;
++      int val = 0;
++      bool neg = false;
++      if (pos < line.size() && line[pos] == '-') {
++        neg = true;
++        ++pos;
++      }
++      while (pos < line.size() && line[pos] >= '0' && line[pos] <= '9') {
++        val = val * 10 + (line[pos] - '0');
++        ++pos;
++      }
++      return neg ? -val : val;
++    };
++
++    // For raw JSON parsing tests, extract the json_raw field
++    auto find_raw_json = [&]() -> std::string {
++      std::string search = "\"json_raw\":\"";
++      auto pos = line.find(search);
++      if (pos == std::string::npos)
++        return "";
++      pos += search.size();
++      std::string val;
++      while (pos < line.size() && line[pos] != '"') {
++        if (line[pos] == '\\' && pos + 1 < line.size()) {
++          if (line[pos + 1] == '"') {
++            val += '"';
++            pos += 2;
++          } else if (line[pos + 1] == '\\') {
++            val += '\\';
++            pos += 2;
++          } else {
++            val += line[pos + 1];
++            pos += 2;
++          }
++        } else {
++          val += line[pos];
++          ++pos;
++        }
++      }
++      return val;
++    };
++
++    std::string case_id = find_field("case_id");
++    std::string type = find_field("type");
++
++    bool ok = false;
++    if (type == "single") {
++      std::string val = find_field("value");
++      ok = test_roundtrip_single(case_id, val, results_file);
++    } else if (type == "multi") {
++      std::string a = find_field("a");
++      std::string b = find_field("b");
++      std::string c = find_field("c");
++      ok = test_roundtrip_multi(case_id, a, b, c, results_file);
++    } else if (type == "mixed") {
++      std::string name = find_field("name");
++      int id = find_int("id");
++      std::string desc = find_field("desc");
++      ok = test_roundtrip_mixed(case_id, name, id, desc, results_file);
++    } else if (type == "direct") {
++      std::string json_raw = find_raw_json();
++      ok = test_direct_parse(case_id, json_raw, results_file);
++    } else {
++      write_result(results_file, case_id, false, 1, "error", "unknown_type",
++                   "Unknown test type: " + type, "\"error\":\"unknown type\"");
++    }
++
++    if (ok)
++      ++passed;
++  }
++
++  std::cerr << "Total: " << total << ", Passed: " << passed << std::endl;
++  return (passed == total) ? 0 : 1;
++}

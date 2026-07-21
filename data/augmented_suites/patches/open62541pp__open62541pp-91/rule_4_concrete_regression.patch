@@ -1,0 +1,350 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -64,3 +64,23 @@
+         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+     )
+ endif()
++
++# brata harness for browseRecursive semantic differential evaluation
++add_executable(
++    brata_harness
++    brata_harness.cpp
++)
++target_link_libraries(
++    brata_harness
++    PRIVATE
++        open62541pp::open62541pp
++        open62541pp_project_options
++)
++target_include_directories(brata_harness PRIVATE ../src)
++set_target_properties(
++    brata_harness
++    PROPERTIES
++        OUTPUT_NAME brata_harness
++        CXX_CLANG_TIDY ""
++)
++
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,61 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for browseRecursive semantic differential evaluation.
++
++The corpus provides case metadata. The actual BrowseDescription parameters
++are hardcoded in the C++ harness for robustness.
++"""
++
++import json
++import os
++
++CORPUS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "brata_corpus")
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++cases = [
++    {
++        "case_id": "browse_server_variables",
++        "description": "Browse Server node for Variable nodes (forward, References, Variable nodeClassMask)"
++    },
++    {
++        "case_id": "browse_server_all",
++        "description": "Browse Server node for all node classes (no mask)"
++    },
++    {
++        "case_id": "browse_server_both",
++        "description": "Browse Server node with Both direction, Variable nodeClassMask"
++    },
++    {
++        "case_id": "browse_objects_objects",
++        "description": "Browse Objects folder for Object nodes"
++    },
++    {
++        "case_id": "browse_objects_variables",
++        "description": "Browse Objects folder for Variable nodes (expected empty or very few)"
++    },
++    {
++        "case_id": "browse_root_all",
++        "description": "Browse Root folder for all node classes"
++    },
++    {
++        "case_id": "browse_server_hascomponent",
++        "description": "Browse Server node with HasComponent reference type"
++    },
++    {
++        "case_id": "browse_server_organizes",
++        "description": "Browse Server node with Organizes reference type (likely empty)"
++    },
++    {
++        "case_id": "browse_server_nosubtypes",
++        "description": "Browse Server node with includeSubtypes=false"
++    },
++    {
++        "case_id": "browse_server_objects",
++        "description": "Browse Server node for Object nodes"
++    },
++]
++
++with open(os.path.join(CORPUS_DIR, "corpus.jsonl"), "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} cases in {CORPUS_DIR}/corpus.jsonl")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,257 @@
++/**
++ * brata_harness.cpp - Replay harness for browseRecursive semantic differential evaluation.
++ *
++ * Reads corpus.jsonl (for case_id and description only), calls services::browseRecursive
++ * for each case with hardcoded BrowseDescription parameters, and writes case_results.jsonl
++ * with semantic observations.
++ *
++ * This harness uses only public APIs available in the base image (pre-patch).
++ * The function services::browseRecursive is added by both golden_patch and
++ * candidate_patch, so it is available in both tracks.
++ *
++ * Key oracle: report the count of non-null results as result_count.
++ * The mutant (loop start 0->1) leaves results[0] as a default-constructed
++ * ExpandedNodeId with a null NodeId. By counting only non-null results,
++ * the mutant produces one fewer than the golden track for cases with results.
++ */
++
++#include <algorithm>
++#include <cstdint>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "open62541pp/Server.h"
++#include "open62541pp/services/View.h"
++#include "open62541pp/types/Composed.h"
++#include "open62541pp/types/NodeId.h"
++
++using namespace opcua;
++
++// Simple JSON string escape helper
++static std::string jsonEscape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++        case '"':
++            out += "\\\"";
++            break;
++        case '\\':
++            out += "\\\\";
++            break;
++        case '\n':
++            out += "\\n";
++            break;
++        case '\r':
++            out += "\\r";
++            break;
++        case '\t':
++            out += "\\t";
++            break;
++        default:
++            out += c;
++        }
++    }
++    return out;
++}
++
++struct TestCase {
++    std::string caseId;
++    NodeId startNode;
++    BrowseDirection direction;
++    NodeId refType;
++    bool includeSubtypes;
++    uint32_t nodeClassMask;
++};
++
++// Write a JSON result line
++static std::string makeResultJson(
++    const std::string& caseId,
++    bool ok,
++    int exitCode,
++    const std::string& status,
++    size_t resultCount,
++    const std::string& exceptionMsg
++) {
++    std::ostringstream oss;
++    oss << "{";
++    oss << "\"case_id\":\"" << jsonEscape(caseId) << "\",";
++    oss << "\"ok\":" << (ok ? "true" : "false") << ",";
++    oss << "\"exit_code\":" << exitCode << ",";
++    oss << "\"status\":\"" << jsonEscape(status) << "\",";
++    oss << "\"result_count\":" << resultCount;
++    if (!exceptionMsg.empty()) {
++        oss << ",\"exception_msg\":\"" << jsonEscape(exceptionMsg) << "\"";
++    }
++    oss << "}";
++    return oss.str();
++}
++
++int main() {
++    // Create server
++    Server server;
++
++    // Define test cases with hardcoded BrowseDescription parameters
++    std::vector<TestCase> testCases;
++
++    // Case 0: Browse Server node for Variable nodes
++    testCases.push_back({
++        "browse_server_variables",
++        NodeId(0, 2253U),           // ObjectId::Server
++        BrowseDirection::Forward,
++        NodeId(0, 31),              // ReferenceTypeId::References
++        true,
++        UA_NODECLASS_VARIABLE       // 2
++    });
++
++    // Case 1: Browse Server node for all node classes
++    testCases.push_back({
++        "browse_server_all",
++        NodeId(0, 2253U),
++        BrowseDirection::Forward,
++        NodeId(0, 31),
++        true,
++        UA_NODECLASS_UNSPECIFIED    // 0
++    });
++
++    // Case 2: Browse Server node with Both direction, Variable mask
++    testCases.push_back({
++        "browse_server_both",
++        NodeId(0, 2253U),
++        BrowseDirection::Both,
++        NodeId(0, 31),
++        true,
++        UA_NODECLASS_VARIABLE
++    });
++
++    // Case 3: Browse Objects folder for Object nodes
++    testCases.push_back({
++        "browse_objects_objects",
++        NodeId(0, 2255U),           // ObjectId::ObjectsFolder
++        BrowseDirection::Forward,
++        NodeId(0, 31),
++        true,
++        UA_NODECLASS_OBJECT        // 1
++    });
++
++    // Case 4: Browse Objects folder for Variable nodes (likely empty)
++    testCases.push_back({
++        "browse_objects_variables",
++        NodeId(0, 2255U),
++        BrowseDirection::Forward,
++        NodeId(0, 31),
++        true,
++        UA_NODECLASS_VARIABLE
++    });
++
++    // Case 5: Browse Root folder for all nodes
++    testCases.push_back({
++        "browse_root_all",
++        NodeId(0, 2254U),           // ObjectId::RootFolder
++        BrowseDirection::Forward,
++        NodeId(0, 31),
++        true,
++        UA_NODECLASS_UNSPECIFIED
++    });
++
++    // Case 6: Browse Server with HasComponent reference type
++    testCases.push_back({
++        "browse_server_hascomponent",
++        NodeId(0, 2253U),
++        BrowseDirection::Forward,
++        NodeId(0, 47),              // ReferenceTypeId::HasComponent
++        true,
++        UA_NODECLASS_UNSPECIFIED
++    });
++
++    // Case 7: Browse Server with Organizes reference type (likely empty)
++    testCases.push_back({
++        "browse_server_organizes",
++        NodeId(0, 2253U),
++        BrowseDirection::Forward,
++        NodeId(0, 35),              // ReferenceTypeId::Organizes
++        true,
++        UA_NODECLASS_UNSPECIFIED
++    });
++
++    // Case 8: Browse Server with includeSubtypes=false
++    testCases.push_back({
++        "browse_server_nosubtypes",
++        NodeId(0, 2253U),
++        BrowseDirection::Forward,
++        NodeId(0, 31),
++        false,
++        UA_NODECLASS_UNSPECIFIED
++    });
++
++    // Case 9: Browse Server for Object nodes
++    testCases.push_back({
++        "browse_server_objects",
++        NodeId(0, 2253U),
++        BrowseDirection::Forward,
++        NodeId(0, 31),
++        true,
++        UA_NODECLASS_OBJECT
++    });
++
++    // Ensure output directory exists
++    std::ofstream resultsFile("brata_results/case_results.jsonl");
++    if (!resultsFile.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    for (size_t idx = 0; idx < testCases.size(); ++idx) {
++        const auto& tc = testCases[idx];
++
++        BrowseDescription bd(
++            tc.startNode,
++            tc.direction,
++            tc.refType,
++            tc.includeSubtypes,
++            tc.nodeClassMask
++        );
++
++        // Call browseRecursive
++        std::string status = "pass";
++        bool ok = true;
++        int exitCode = 0;
++        size_t resultCount = 0;
++        std::string exceptionMsg;
++
++        try {
++            auto results = services::browseRecursive(server, bd);
++            // Count only non-null results.
++            // The mutant (loop start 0->1) leaves results[0] as default null,
++            // so non-null count differs from golden.
++            for (const auto& enid : results) {
++                if (!enid.getNodeId().isNull()) {
++                    ++resultCount;
++                }
++            }
++        } catch (const BadStatus& e) {
++            ok = false;
++            exitCode = 1;
++            status = "error";
++            exceptionMsg = e.what();
++        } catch (const std::exception& e) {
++            ok = false;
++            exitCode = 1;
++            status = "error";
++            exceptionMsg = e.what();
++        }
++
++        std::string resultJson = makeResultJson(
++            tc.caseId, ok, exitCode, status, resultCount, exceptionMsg
++        );
++        resultsFile << resultJson << "\n";
++    }
++
++    resultsFile.close();
++
++    std::cout << "Processed " << testCases.size() << " cases." << std::endl;
++    return 0;
++}

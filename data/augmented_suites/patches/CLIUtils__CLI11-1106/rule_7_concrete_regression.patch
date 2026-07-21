@@ -1,0 +1,564 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -372,3 +372,9 @@
+     set_property(TEST package-config-tests PROPERTY LABELS Packaging)
+   endif()
+ endif()
++
++# BRATA harness for configurable subcommand help priority
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness PRIVATE CLI11)
++target_include_directories(brata_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,224 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for configurable subcommand help priority testing.
++
++Each case defines:
++  - case_id
++  - config_content: TOML/INI config file content
++  - cmd_args: command line arguments (list of strings)
++  - expected_exception: what exception type we expect (CallForHelp, CallForAllHelp, or none)
++  - description: human-readable description
++"""
++import json
++import os
++
++def make_case(case_id, config_content, cmd_args, expected_exception, description):
++    return {
++        "case_id": case_id,
++        "config_content": config_content,
++        "cmd_args": cmd_args,
++        "expected_exception": expected_exception,
++        "description": description
++    }
++
++cases = []
++
++# ============================================================
++# Seed case: exact scenario from the issue
++# ============================================================
++cases.append(make_case(
++    "seed_configurable_subcommand_help",
++    # Config with a configurable subcommand section
++    "[security]\nssl_cert = \"/etc/ssl/certs\"\n",
++    ["--help"],
++    "CallForHelp",
++    "Main app --help should throw CallForHelp even when config file has configurable subcommand"
++))
++
++# ============================================================
++# Boundary: multiple configurable subcommands
++# ============================================================
++cases.append(make_case(
++    "multiple_configurable_subcommands",
++    "[security]\nssl_cert = \"/etc/ssl/certs\"\n[database]\nhost = \"localhost\"\n",
++    ["--help"],
++    "CallForHelp",
++    "Multiple configurable subcommands in config should not override --help"
++))
++
++# ============================================================
++# Boundary: configurable + non-configurable subcommands
++# ============================================================
++cases.append(make_case(
++    "mixed_configurable_nonconfigurable",
++    "[security]\nssl_cert = \"/etc/ssl/certs\"\n[logging]\nlevel = \"info\"\n",
++    ["--help"],
++    "CallForHelp",
++    "Mix of configurable and non-configurable subcommands should not override --help"
++))
++
++# ============================================================
++# Boundary: empty config file
++# ============================================================
++cases.append(make_case(
++    "empty_config",
++    "",
++    ["--help"],
++    "CallForHelp",
++    "Empty config file should not affect --help behavior"
++))
++
++# ============================================================
++# Boundary: config file with only non-configurable sections
++# ============================================================
++cases.append(make_case(
++    "nonconfigurable_only",
++    "[logging]\nlevel = \"info\"\n",
++    ["--help"],
++    "CallForHelp",
++    "Non-configurable subcommand sections should not affect --help"
++))
++
++# ============================================================
++# Boundary: --help combined with --version
++# ============================================================
++cases.append(make_case(
++    "help_with_version",
++    "[security]\nssl_cert = \"/etc/ssl/certs\"\n",
++    ["--help", "--version"],
++    "CallForHelp",
++    "--help should take priority even with --version and configurable subcommand"
++))
++
++# ============================================================
++# Boundary: explicit subcommand help should still work
++# ============================================================
++cases.append(make_case(
++    "explicit_subcommand_help",
++    "[security]\nssl_cert = \"/etc/ssl/certs\"\n",
++    ["security", "--help"],
++    "CallForHelp",
++    "Explicit subcommand --help should still show subcommand help"
++))
++
++# ============================================================
++# Boundary: config file with deeply nested subcommand
++# ============================================================
++cases.append(make_case(
++    "nested_configurable_subcommand",
++    "[security]\nssl_cert = \"/etc/ssl/certs\"\n[security.sub]\nkey = \"value\"\n",
++    ["--help"],
++    "CallForHelp",
++    "Nested configurable subcommand should not override --help"
++))
++
++# ============================================================
++# Boundary: --help-all with configurable subcommand
++# ============================================================
++cases.append(make_case(
++    "help_all_with_configurable",
++    "[security]\nssl_cert = \"/etc/ssl/certs\"\n",
++    ["--help-all"],
++    "CallForAllHelp",
++    "--help-all should throw CallForAllHelp even with configurable subcommand"
++))
++
++# ============================================================
++# Boundary: no --help flag, just config
++# ============================================================
++cases.append(make_case(
++    "no_help_just_config",
++    "[security]\nssl_cert = \"/etc/ssl/certs\"\n",
++    [],
++    "none",
++    "Without --help, config parsing should succeed without exception"
++))
++
++# ============================================================
++# Boundary: config file missing (should not affect help)
++# ============================================================
++cases.append(make_case(
++    "missing_config_file",
++    "",
++    ["--help"],
++    "CallForHelp",
++    "Missing config file should not affect --help behavior"
++))
++
++# ============================================================
++# Boundary: configurable subcommand with options
++# ============================================================
++cases.append(make_case(
++    "configurable_with_option",
++    "[mysub]\noption1 = \"value1\"\noption2 = 42\n",
++    ["--help"],
++    "CallForHelp",
++    "Configurable subcommand with multiple options should not override --help"
++))
++
++# ============================================================
++# Boundary: single character subcommand name
++# ============================================================
++cases.append(make_case(
++    "single_char_subcommand",
++    "[x]\nval = \"test\"\n",
++    ["--help"],
++    "CallForHelp",
++    "Single character configurable subcommand should not override --help"
++))
++
++# ============================================================
++# Boundary: subcommand name with special characters
++# ============================================================
++cases.append(make_case(
++    "special_char_subcommand",
++    "[my-sub_command]\nval = \"test\"\n",
++    ["--help"],
++    "CallForHelp",
++    "Special character subcommand should not override --help"
++))
++
++# ============================================================
++# Boundary: config with boolean values
++# ============================================================
++cases.append(make_case(
++    "config_with_boolean",
++    "[features]\nenabled = true\n",
++    ["--help"],
++    "CallForHelp",
++    "Config with boolean values should not affect --help"
++))
++
++# ============================================================
++# Boundary: config with array values
++# ============================================================
++cases.append(make_case(
++    "config_with_array",
++    "[items]\nlist = [1, 2, 3]\n",
++    ["--help"],
++    "CallForHelp",
++    "Config with array values should not affect --help"
++))
++
++# ============================================================
++# Boundary: --help with positional arguments
++# ============================================================
++cases.append(make_case(
++    "help_with_positional",
++    "[security]\nssl_cert = \"/etc/ssl/certs\"\n",
++    ["--help", "extra_arg"],
++    "CallForHelp",
++    "--help with extra positional args should still throw CallForHelp"
++))
++
++os.makedirs("brata_corpus", exist_ok=True)
++with open("brata_corpus/corpus.jsonl", "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} test cases to brata_corpus/corpus.jsonl")
++
++# Debug: print first case
++with open("brata_corpus/corpus.jsonl") as f:
++    first = f.readline()
++    print(f"DEBUG first case: {first[:200]}")
++
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,301 @@
++// BRATA Harness for configurable subcommand help priority
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstring>
++
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok = false;
++    int exit_code = 0;
++    std::string status = "error";
++    std::string exception_type;
++    std::string exception_msg;
++    std::string expected_exception;
++    std::string help_output;
++    bool help_was_counted = false;
++    bool help_contains_main_app = false;
++    bool help_contains_subcommand = false;
++};
++
++std::string result_to_json(const CaseResult &r) {
++    std::string j = "{";
++    j += std::string("\"case_id\":\"") + json_escape(r.case_id) + "\",";
++    j += std::string("\"ok\":") + (r.ok ? "true" : "false") + ",";
++    j += std::string("\"exit_code\":") + std::to_string(r.exit_code) + ",";
++    j += std::string("\"status\":\"") + json_escape(r.status) + "\",";
++    j += std::string("\"exception_type\":\"") + json_escape(r.exception_type) + "\",";
++    j += std::string("\"exception_msg\":\"") + json_escape(r.exception_msg) + "\",";
++    j += std::string("\"expected_exception\":\"") + json_escape(r.expected_exception) + "\",";
++    j += std::string("\"serialized_outputs\":{");
++    j += std::string("\"help_output\":\"") + json_escape(r.help_output) + "\",";
++    j += std::string("\"help_was_counted\":") + (r.help_was_counted ? "true" : "false") + ",";
++    j += std::string("\"help_contains_main_app\":") + (r.help_contains_main_app ? "true" : "false") + ",";
++    j += std::string("\"help_contains_subcommand\":") + (r.help_contains_subcommand ? "true" : "false");
++    j += "}}";
++    return j;
++}
++
++std::string parse_json_string(const std::string &json, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) return "";
++    pos += search.size();
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r'))
++        pos++;
++    if (pos >= json.size() || json[pos] != '"') return "";
++    pos++;
++    std::string result;
++    while (pos < json.size() && json[pos] != '"') {
++        if (json[pos] == '\\' && pos + 1 < json.size()) {
++            char c = json[pos + 1];
++            switch (c) {
++                case '"': result += '"'; break;
++                case '\\': result += '\\'; break;
++                case 'n': result += '\n'; break;
++                case 't': result += '\t'; break;
++                case 'r': result += '\r'; break;
++                default: result += c; break;
++            }
++            pos += 2;
++        } else {
++            result += json[pos];
++            pos++;
++        }
++    }
++    return result;
++}
++
++std::vector<std::string> parse_json_string_array(const std::string &json, const std::string &key) {
++    std::vector<std::string> result;
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) return result;
++    pos += search.size();
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r'))
++        pos++;
++    if (pos >= json.size() || json[pos] != '[') return result;
++    pos++;
++    while (pos < json.size() && json[pos] != ']') {
++        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r'))
++            pos++;
++        if (pos >= json.size() || json[pos] == ']') break;
++        if (json[pos] == '"') {
++            pos++;
++            std::string val;
++            while (pos < json.size() && json[pos] != '"') {
++                if (json[pos] == '\\' && pos + 1 < json.size()) {
++                    char c = json[pos + 1];
++                    switch (c) {
++                        case '"': val += '"'; break;
++                        case '\\': val += '\\'; break;
++                        case 'n': val += '\n'; break;
++                        case 't': val += '\t'; break;
++                        case 'r': val += '\r'; break;
++                        default: val += c; break;
++                    }
++                    pos += 2;
++                } else {
++                    val += json[pos];
++                    pos++;
++                }
++            }
++            result.push_back(val);
++            pos++;
++        }
++        while (pos < json.size() && json[pos] != ',' && json[pos] != ']')
++            pos++;
++        if (pos < json.size() && json[pos] == ',') pos++;
++    }
++    return result;
++}
++
++CaseResult run_case(const std::string &case_id,
++                    const std::string &config_content,
++                    const std::vector<std::string> &cmd_args,
++                    const std::string &expected_exception) {
++    CaseResult r;
++    r.case_id = case_id;
++    r.expected_exception = expected_exception;
++
++    CLI::App app("TestAppName");
++    app.set_help_all_flag("--help-all", "Print all help and exit");
++    auto *config_opt = app.set_config("--config", "", "Config file", false);
++
++    CLI::App *sub = app.add_subcommand("security", "Security properties");
++    sub->configurable();
++    std::string ssl_cert;
++    sub->add_option("ssl_cert", ssl_cert, "SSL certification location");
++
++    if (!config_content.empty()) {
++        std::string tmpfile = "brata_config_" + case_id + ".toml";
++        {
++            std::ofstream ofs(tmpfile);
++            ofs << config_content;
++        }
++        config_opt->default_str(tmpfile);
++    }
++
++    std::vector<const char *> argv;
++    std::string prog_name = "test_app";
++    argv.push_back(prog_name.c_str());
++    for (const auto &arg : cmd_args) {
++        argv.push_back(arg.c_str());
++    }
++
++    try {
++        app.parse(static_cast<int>(argv.size()), argv.data());
++
++        // Check if help was counted
++        const CLI::Option *hp = app.get_help_ptr();
++        r.help_was_counted = (hp != nullptr && hp->count() > 0);
++
++        if (expected_exception == "none") {
++            r.ok = true;
++            r.exit_code = 0;
++            r.status = "pass";
++            r.exception_type = "none";
++        } else {
++            r.ok = false;
++            r.exit_code = 0;
++            r.status = "fail";
++            r.exception_type = "none";
++            r.exception_msg = "Expected " + expected_exception + " but no exception was thrown";
++        }
++
++    } catch (const CLI::CallForHelp &e) {
++        r.exception_type = "CallForHelp";
++        r.exception_msg = e.what();
++        r.help_was_counted = true;
++        // Capture help output
++        std::stringstream ss;
++        app.exit(e, ss, std::cerr);
++        r.help_output = ss.str();
++        // Check if help output contains main app name
++        r.help_contains_main_app = (r.help_output.find("TestAppName") != std::string::npos);
++        // Check if help output contains subcommand name (indicating wrong help)
++        r.help_contains_subcommand = (r.help_output.find("security") != std::string::npos);
++        if (expected_exception == "CallForHelp") {
++            r.ok = true;
++            r.exit_code = 0;
++            r.status = "pass";
++        } else {
++            r.ok = false;
++            r.exit_code = 0;
++            r.status = "fail";
++            r.exception_msg = std::string("Got CallForHelp but expected ") + expected_exception + ": " + e.what();
++        }
++    } catch (const CLI::CallForAllHelp &e) {
++        r.exception_type = "CallForAllHelp";
++        r.exception_msg = e.what();
++        r.help_was_counted = true;
++        std::stringstream ss;
++        app.exit(e, ss, std::cerr);
++        r.help_output = ss.str();
++        r.help_contains_main_app = (r.help_output.find("TestAppName") != std::string::npos);
++        r.help_contains_subcommand = (r.help_output.find("security") != std::string::npos);
++        if (expected_exception == "CallForAllHelp") {
++            r.ok = true;
++            r.exit_code = 0;
++            r.status = "pass";
++        } else {
++            r.ok = false;
++            r.exit_code = 0;
++            r.status = "fail";
++            r.exception_msg = std::string("Got CallForAllHelp but expected ") + expected_exception + ": " + e.what();
++        }
++    } catch (const CLI::ParseError &e) {
++        r.exception_type = e.get_name();
++        r.exception_msg = e.what();
++        r.ok = false;
++        r.exit_code = e.get_exit_code();
++        r.status = "fail";
++        r.exception_msg = std::string("Unexpected ParseError: ") + e.what();
++    } catch (const std::exception &e) {
++        r.exception_type = "std::exception";
++        r.exception_msg = e.what();
++        r.ok = false;
++        r.exit_code = 1;
++        r.status = "error";
++    }
++
++    return r;
++}
++
++int main() {
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results("brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_num = 0;
++    int passed = 0;
++    int failed = 0;
++
++    while (std::getline(corpus, line)) {
++        if (line.empty()) continue;
++
++        std::string case_id = parse_json_string(line, "case_id");
++        std::string config_content = parse_json_string(line, "config_content");
++        std::vector<std::string> cmd_args = parse_json_string_array(line, "cmd_args");
++        std::string expected_exception = parse_json_string(line, "expected_exception");
++
++        if (case_id.empty()) {
++            case_id = "case_" + std::to_string(case_num);
++        }
++
++        CaseResult r = run_case(case_id, config_content, cmd_args, expected_exception);
++        results << result_to_json(r) << "\n";
++
++        if (r.ok) {
++            passed++;
++        } else {
++            failed++;
++            std::cerr << "FAIL: " << case_id << " - " << r.exception_msg << std::endl;
++        }
++        case_num++;
++    }
++
++    std::cerr << "Total: " << case_num << " | Passed: " << passed << " | Failed: " << failed << std::endl;
++
++    if (failed > 0) {
++        return 1;
++    }
++    return 0;
++}
+--- a/tests/brata_minimal_test.cpp
++++ b/tests/brata_minimal_test.cpp
+@@ -0,0 +1,18 @@
++#include "CLI/CLI.hpp"
++#include <iostream>
++
++int main() {
++    CLI::App app("Test");
++    try {
++        const char *argv[] = {"test", "--help"};
++        app.parse(2, argv);
++        std::cout << "No exception thrown" << std::endl;
++    } catch (const CLI::CallForHelp &e) {
++        std::cout << "Got CallForHelp: " << e.what() << std::endl;
++    } catch (const CLI::ParseError &e) {
++        std::cout << "Got ParseError: " << e.get_name() << " - " << e.what() << std::endl;
++    } catch (const std::exception &e) {
++        std::cout << "Got exception: " << e.what() << std::endl;
++    }
++    return 0;
++}

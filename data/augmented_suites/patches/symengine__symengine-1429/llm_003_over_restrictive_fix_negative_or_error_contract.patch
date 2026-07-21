@@ -1,0 +1,305 @@
+--- a/symengine/tests/basic/brata_gen_corpus.py
++++ b/symengine/tests/basic/brata_gen_corpus.py
+@@ -0,0 +1,53 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for trig_simplify semantic differential testing.
++
++Tests sin, cos, tan, cot of (x + k*pi/2) and (-x + k*pi/2) for various integer k values,
++with emphasis on negative odd k values that trigger the known bug.
++"""
++import json
++import os
++
++def generate_cases():
++    cases = []
++    case_id = 0
++
++    # Functions to test
++    funcs = ["sin", "cos", "tan", "cot"]
++    vars_list = ["x", "-x"]
++
++    # Core range: k from -16 to 16
++    for k in range(-16, 17):
++        for func in funcs:
++            for var in vars_list:
++                cases.append({
++                    "case_id": f"case_{case_id}",
++                    "func": func,
++                    "var": var,
++                    "k": k,
++                })
++                case_id += 1
++
++    # Large k values to test periodicity
++    for k in [100, 101, 102, 103, -100, -101, -102, -103]:
++        for func in funcs:
++            for var in ["x"]:
++                cases.append({
++                    "case_id": f"case_{case_id}",
++                    "func": func,
++                    "var": var,
++                    "k": k,
++                })
++                case_id += 1
++
++    return cases
++
++def main():
++    cases = generate_cases()
++    os.makedirs("/home/symengine/brata_corpus", exist_ok=True)
++    with open("/home/symengine/brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} test cases to /home/symengine/brata_corpus/corpus.jsonl")
++
++if __name__ == "__main__":
++    main()
+--- a/symengine/tests/basic/brata_harness.cpp
++++ b/symengine/tests/basic/brata_harness.cpp
+@@ -0,0 +1,246 @@
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/functions.h>
++#include <symengine/integer.h>
++#include <symengine/rational.h>
++#include <symengine/symbol.h>
++#include <symengine/constants.h>
++
++#include <iostream>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <algorithm>
++
++using namespace SymEngine;
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s) {
++    std::ostringstream out;
++    for (char c : s) {
++        switch (c) {
++            case '"': out << "\\\""; break;
++            case '\\': out << "\\\\"; break;
++            case '\b': out << "\\b"; break;
++            case '\f': out << "\\f"; break;
++            case '\n': out << "\\n"; break;
++            case '\r': out << "\\r"; break;
++            case '\t': out << "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    out << "\\u" << std::hex << (int)(unsigned char)c << std::dec;
++                } else {
++                    out << c;
++                }
++        }
++    }
++    return out.str();
++}
++
++// Compute expected simplified form for trig functions of (x + k*pi/2)
++// Returns the expected string representation
++// Note: SymEngine further simplifies sin(-x) -> -sin(x), cos(-x) -> cos(x),
++//       tan(-x) -> -tan(x), cot(-x) -> -cot(x)
++std::string expected_trig(const std::string &func, const std::string &var, int k) {
++    int k_mod = ((k % 4) + 4) % 4;
++    bool var_is_neg = (var == "-x");
++    
++    // For tan and cot, the period is pi (not 2*pi), so we use k_mod 2
++    // tan(x + k*pi/2):
++    //   k%2==0: tan(x)
++    //   k%2==1: -cot(x)
++    // cot(x + k*pi/2):
++    //   k%2==0: cot(x)
++    //   k%2==1: -tan(x)
++    
++    std::string base_func;
++    bool negate = false;
++    
++    if (func == "sin") {
++        switch (k_mod) {
++            case 0: base_func = "sin"; negate = false; break;
++            case 1: base_func = "cos"; negate = false; break;
++            case 2: base_func = "sin"; negate = true; break;
++            case 3: base_func = "cos"; negate = true; break;
++        }
++    } else if (func == "cos") {
++        switch (k_mod) {
++            case 0: base_func = "cos"; negate = false; break;
++            case 1: base_func = "sin"; negate = true; break;
++            case 2: base_func = "cos"; negate = true; break;
++            case 3: base_func = "sin"; negate = false; break;
++        }
++    } else if (func == "tan") {
++        int k_mod2 = ((k % 2) + 2) % 2;
++        switch (k_mod2) {
++            case 0: base_func = "tan"; negate = false; break;
++            case 1: base_func = "cot"; negate = true; break;
++        }
++    } else if (func == "cot") {
++        int k_mod2 = ((k % 2) + 2) % 2;
++        switch (k_mod2) {
++            case 0: base_func = "cot"; negate = false; break;
++            case 1: base_func = "tan"; negate = true; break;
++        }
++    }
++    
++    // Handle var=-x: sin(-x) -> -sin(x), cos(-x) -> cos(x), tan(-x) -> -tan(x), cot(-x) -> -cot(x)
++    if (var_is_neg) {
++        if (base_func == "sin" || base_func == "tan" || base_func == "cot") {
++            negate = !negate;
++        }
++        // cos(-x) -> cos(x), no sign change
++    }
++    
++    if (negate) {
++        return "-" + base_func + "(x)";
++    } else {
++        return base_func + "(x)";
++    }
++}
++
++int main() {
++    std::ifstream infile("/home/symengine/brata_corpus/corpus.jsonl");
++    if (!infile.is_open()) {
++        std::cerr << "ERROR: Could not open corpus file" << std::endl;
++        return 1;
++    }
++    
++    std::ofstream outfile("/home/symengine/brata_results/case_results.jsonl");
++    if (!outfile.is_open()) {
++        std::cerr << "ERROR: Could not open results file" << std::endl;
++        return 1;
++    }
++    
++    RCP<const Basic> x = symbol("x");
++    RCP<const Basic> pi_const = pi;
++    RCP<const Basic> two = integer(2);
++    
++    std::string line;
++    int total = 0;
++    int passed = 0;
++    int failed = 0;
++    
++    while (std::getline(infile, line)) {
++        if (line.empty()) continue;
++        
++        total++;
++        
++        std::string case_id, func, var;
++        int k = 0;
++        
++        auto pos = line.find("\"case_id\": \"");
++        if (pos != std::string::npos) {
++            pos += 12;
++            auto end = line.find("\"", pos);
++            case_id = line.substr(pos, end - pos);
++        }
++        
++        pos = line.find("\"func\": \"");
++        if (pos != std::string::npos) {
++            pos += 9;
++            auto end = line.find("\"", pos);
++            func = line.substr(pos, end - pos);
++        }
++        
++        pos = line.find("\"var\": \"");
++        if (pos != std::string::npos) {
++            pos += 8;
++            auto end = line.find("\"", pos);
++            var = line.substr(pos, end - pos);
++        }
++        
++        pos = line.find("\"k\": ");
++        if (pos != std::string::npos) {
++            pos += 5;
++            auto end = line.find_first_of(",}", pos);
++            std::string k_str = line.substr(pos, end - pos);
++            k = std::stoi(k_str);
++        }
++        
++        RCP<const Basic> k_times_pi_over_2 = mul(integer(k), div(pi_const, two));
++        
++        RCP<const Basic> var_expr;
++        if (var == "-x") {
++            var_expr = neg(x);
++        } else {
++            var_expr = x;
++        }
++        
++        RCP<const Basic> arg = add(var_expr, k_times_pi_over_2);
++        
++        RCP<const Basic> result;
++        bool ok = true;
++        std::string exception_type = "";
++        std::string exception_msg = "";
++        int exit_code = 0;
++        
++        try {
++            if (func == "sin") {
++                result = sin(arg);
++            } else if (func == "cos") {
++                result = cos(arg);
++            } else if (func == "tan") {
++                result = tan(arg);
++            } else if (func == "cot") {
++                result = cot(arg);
++            } else {
++                ok = false;
++                exception_type = "unknown_func";
++                exception_msg = "Unknown function: " + func;
++            }
++        } catch (const std::exception &e) {
++            ok = false;
++            exception_type = "std::exception";
++            exception_msg = e.what();
++            exit_code = 1;
++        } catch (...) {
++            ok = false;
++            exception_type = "unknown";
++            exception_msg = "Unknown exception";
++            exit_code = 1;
++        }
++        
++        std::string simplified_str;
++        if (ok) {
++            simplified_str = result->__str__();
++        }
++        std::string expected = expected_trig(func, var, k);
++        bool match = (simplified_str == expected);
++        
++        std::ostringstream json;
++        json << "{";
++        json << "\"case_id\": \"" << json_escape(case_id) << "\", ";
++        json << "\"ok\": " << (ok ? "true" : "false") << ", ";
++        json << "\"exit_code\": " << exit_code << ", ";
++        json << "\"status\": \"" << (match ? "pass" : "fail") << "\", ";
++        json << "\"func\": \"" << json_escape(func) << "\", ";
++        json << "\"k\": " << k << ", ";
++        json << "\"var\": \"" << json_escape(var) << "\", ";
++        json << "\"serialized_outputs\": {";
++        json << "\"simplified_str\": \"" << json_escape(simplified_str) << "\", ";
++        json << "\"expected_str\": \"" << json_escape(expected) << "\"";
++        json << "}";
++        if (!exception_type.empty()) {
++            json << ", \"exception_type\": \"" << json_escape(exception_type) << "\"";
++            json << ", \"exception_msg\": \"" << json_escape(exception_msg) << "\"";
++        }
++        json << "}";
++        
++        outfile << json.str() << "\n";
++        
++        if (match) passed++;
++        else failed++;
++    }
++    
++    infile.close();
++    outfile.close();
++    
++    std::cerr << "Total: " << total << ", Passed: " << passed << ", Failed: " << failed << std::endl;
++    
++    return (failed > 0) ? 1 : 0;
++}

@@ -1,0 +1,1075 @@
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -11,3 +11,7 @@
+ target_link_libraries(test-main ${add_link_deps})
+ 
+ add_test(TestMain test-main)
++
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness ${add_link_deps})
++
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,219 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for cpp-peglib custom AST type test.
++
++Generates a corpus.jsonl with varied grammars and inputs to test:
++1. Custom AST type correctness (enable_ast<T> actually uses T)
++2. The !rule.action guard (pre-existing actions are not overwritten)
++3. Boundary cases (empty input, single char, etc.)
++"""
++import json
++import os
++
++def make_case(case_id, grammar, input_str, ast_type="CustomAst",
++              has_predefined_action=0, predefined_rule="",
++              parse_as_string=0):
++    return {
++        "case_id": "case_%d" % case_id,
++        "grammar": grammar,
++        "input": input_str,
++        "ast_type": ast_type,
++        "has_predefined_action": has_predefined_action,
++        "predefined_rule": predefined_rule,
++        "parse_as_string": parse_as_string
++    }
++
++def main():
++    cases = []
++
++    # === Core test: Custom AST type ===
++    # Basic grammar with multiple rules
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- _ TEXT*\n        TEXT <- [a-zA-Z]+ _\n        _ <- [ \\t\\r\\n]*",
++        "hello world",
++        "CustomAst"
++    ))
++
++    # Single word
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- TEXT\n        TEXT <- [a-zA-Z]+",
++        "Hello",
++        "CustomAst"
++    ))
++
++    # Empty input (boundary)
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- _ TEXT*\n        TEXT <- [a-zA-Z]+ _\n        _ <- [ \\t\\r\\n]*",
++        "",
++        "CustomAst"
++    ))
++
++    # Single character
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- TEXT\n        TEXT <- [a-zA-Z]",
++        "a",
++        "CustomAst"
++    ))
++
++    # Numbers
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- NUMBER\n        NUMBER <- [0-9]+",
++        "42",
++        "CustomAst"
++    ))
++
++    # Nested structure
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- EXPR\n        EXPR <- ATOM (OPERATOR ATOM)*\n        ATOM <- NUMBER / '(' EXPR ')'\n        NUMBER <- [0-9]+\n        OPERATOR <- [+*/-]",
++        "1+2*3",
++        "CustomAst"
++    ))
++
++    # Deep nesting
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- EXPR\n        EXPR <- ATOM (OPERATOR ATOM)*\n        ATOM <- NUMBER / '(' EXPR ')'\n        NUMBER <- [0-9]+\n        OPERATOR <- [+*/-]",
++        "((1+2)*(3+4))",
++        "CustomAst"
++    ))
++
++    # === Test with OtherAst (different custom type) ===
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- TEXT\n        TEXT <- [a-zA-Z]+",
++        "Test",
++        "OtherAst"
++    ))
++
++    # === Test with default Ast ===
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- TEXT\n        TEXT <- [a-zA-Z]+",
++        "Default",
++        "Ast"
++    ))
++
++    # === GUARD TEST: pre-existing action on ROOT rule, parse as string ===
++    # The pre-existing action on ROOT returns std::string.
++    # Golden: preserves the action -> parse with std::string succeeds
++    # Mutant: overwrites the action -> parse with std::string throws bad_cast
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- TEXT\n        TEXT <- [a-zA-Z]+",
++        "guard_test",
++        "CustomAst",
++        1,       # has_predefined_action
++        "ROOT",  # predefined_rule (ROOT, not TEXT!)
++        1        # parse_as_string
++    ))
++
++    # === GUARD TEST: pre-existing action on ROOT, different grammar ===
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- 'hello'",
++        "hello",
++        "CustomAst",
++        1,
++        "ROOT",
++        1
++    ))
++
++    # === GUARD TEST: pre-existing action on ROOT with numbers ===
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- NUMBER\n        NUMBER <- [0-9]+",
++        "42",
++        "CustomAst",
++        1,
++        "ROOT",
++        1
++    ))
++
++    # === Large input (many tokens) ===
++    words = " ".join(["word" + str(i) for i in range(50)])
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- _ TEXT*\n        TEXT <- [a-zA-Z0-9]+ _\n        _ <- [ \\t\\r\\n]*",
++        words,
++        "CustomAst"
++    ))
++
++    # === Repeated tokens ===
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- _ TEXT*\n        TEXT <- [a-zA-Z]+ _\n        _ <- [ \\t\\r\\n]*",
++        "a a a a a a a a a a",
++        "CustomAst"
++    ))
++
++    # === Grammar with percent whitespace ===
++    cases.append(make_case(
++        len(cases),
++        "%%whitespace <- [ \\t\\r\\n]*\n        ROOT <- TEXT+\n        TEXT <- [a-zA-Z]+",
++        "hello world foo bar",
++        "CustomAst"
++    ))
++
++    # === Single rule grammar ===
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- 'hello'",
++        "hello",
++        "CustomAst"
++    ))
++
++    # === Grammar with choice ===
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- COLOR\n        COLOR <- 'red' / 'green' / 'blue'",
++        "blue",
++        "CustomAst"
++    ))
++
++    # === Grammar with repetition ===
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- DIGIT+\n        DIGIT <- [0-9]",
++        "12345",
++        "CustomAst"
++    ))
++
++    # === Optional elements ===
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- PREFIX? NAME\n        PREFIX <- 'Mr.' / 'Ms.'\n        NAME <- [a-zA-Z]+",
++        "Dr. Smith",
++        "CustomAst"
++    ))
++
++    # === Malformed input (should fail parse) ===
++    cases.append(make_case(
++        len(cases),
++        "ROOT <- DIGIT+\n        DIGIT <- [0-9]",
++        "abc",
++        "CustomAst"
++    ))
++
++    # === Empty grammar (should fail) ===
++    cases.append(make_case(
++        len(cases),
++        "",
++        "",
++        "CustomAst"
++    ))
++
++    # Write corpus
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print("Generated %d corpus entries" % len(cases))
++
++if __name__ == "__main__":
++    main()
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,312 @@
++// BRATA Harness for cpp-peglib custom AST type test
++// Reads corpus from brata_corpus/corpus.jsonl
++// Writes results to brata_results/case_results.jsonl
++
++#include <peglib.h>
++#include <string>
++#include <fstream>
++#include <sstream>
++#include <iostream>
++#include <memory>
++#include <cstring>
++#include <vector>
++
++// JSON escape helper
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (auto c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// Custom annotation type for testing
++struct MyAnnotation {
++    int custom_field = 42;
++};
++
++using CustomAst = peg::AstBase<MyAnnotation>;
++
++// Another custom type for variety
++struct OtherAnnotation {
++    std::string tag = "other";
++};
++
++using OtherAst = peg::AstBase<OtherAnnotation>;
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    std::string serialized_output;
++    int node_count;
++    bool custom_type_verified;
++    bool action_preserved;
++    std::string string_result;
++};
++
++static std::string result_to_json(const CaseResult &r) {
++    std::ostringstream os;
++    os << "{"
++       << "\"case_id\":\"" << json_escape(r.case_id) << "\","
++       << "\"ok\":" << (r.ok ? "true" : "false") << ","
++       << "\"exit_code\":" << r.exit_code << ","
++       << "\"status\":\"" << json_escape(r.status) << "\","
++       << "\"exception_type\":\"" << json_escape(r.exception_type) << "\","
++       << "\"exception_msg\":\"" << json_escape(r.exception_msg) << "\","
++       << "\"serialized_output\":\"" << json_escape(r.serialized_output) << "\","
++       << "\"node_count\":" << r.node_count << ","
++       << "\"custom_type_verified\":" << (r.custom_type_verified ? "true" : "false") << ","
++       << "\"action_preserved\":" << (r.action_preserved ? "true" : "false") << ","
++       << "\"string_result\":\"" << json_escape(r.string_result) << "\""
++       << "}";
++    return os.str();
++}
++
++// Parse a JSON string value (simple parser for our corpus format)
++static std::string parse_json_string(const std::string &json, const std::string &key) {
++    auto keypos = json.find("\"" + key + "\"");
++    if (keypos == std::string::npos) return "";
++    auto colon = json.find(':', keypos);
++    if (colon == std::string::npos) return "";
++    auto start = json.find_first_of("\"", colon + 1);
++    if (start == std::string::npos) return "";
++    start++;
++    auto end = start;
++    while (end < json.size() && json[end] != '"') {
++        if (json[end] == '\\') end++;
++        end++;
++    }
++    return json.substr(start, end - start);
++}
++
++static int parse_json_int(const std::string &json, const std::string &key, int default_val) {
++    auto keypos = json.find("\"" + key + "\"");
++    if (keypos == std::string::npos) return default_val;
++    auto colon = json.find(':', keypos);
++    if (colon == std::string::npos) return default_val;
++    auto start = json.find_first_not_of(" \t", colon + 1);
++    if (start == std::string::npos) return default_val;
++    auto end = start;
++    while (end < json.size() && (isdigit(json[end]) || json[end] == '-')) end++;
++    if (end == start) return default_val;
++    return std::stoi(json.substr(start, end - start));
++}
++
++int main() {
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: Cannot open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results("brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        std::cerr << "ERROR: Cannot open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_idx = 0;
++    while (std::getline(corpus, line)) {
++        if (line.empty()) continue;
++
++        CaseResult cr;
++        cr.case_id = "case_" + std::to_string(case_idx);
++        cr.ok = true;
++        cr.exit_code = 0;
++        cr.status = "pass";
++        cr.exception_type = "";
++        cr.exception_msg = "";
++        cr.serialized_output = "";
++        cr.node_count = 0;
++        cr.custom_type_verified = false;
++        cr.action_preserved = false;
++        cr.string_result = "";
++
++        try {
++            std::string grammar_str = parse_json_string(line, "grammar");
++            std::string input_str = parse_json_string(line, "input");
++            std::string ast_type = parse_json_string(line, "ast_type");
++            int has_predefined_action = parse_json_int(line, "has_predefined_action", 0);
++            std::string predefined_rule = parse_json_string(line, "predefined_rule");
++            int parse_as_string = parse_json_int(line, "parse_as_string", 0);
++
++            if (grammar_str.empty()) {
++                cr.status = "error";
++                cr.exception_msg = "Empty grammar";
++                cr.ok = false;
++                cr.exit_code = 1;
++                results << result_to_json(cr) << std::endl;
++                case_idx++;
++                continue;
++            }
++
++            peg::parser parser(grammar_str.c_str());
++            if (!parser) {
++                cr.status = "error";
++                cr.exception_msg = "Failed to load grammar";
++                cr.ok = false;
++                cr.exit_code = 1;
++                results << result_to_json(cr) << std::endl;
++                case_idx++;
++                continue;
++            }
++
++            // Optionally set a predefined action on a rule before enable_ast
++            // The action returns a std::string, which is incompatible with shared_ptr<CustomAst>.
++            // Golden: preserves the action -> parse with shared_ptr<CustomAst> would fail (bad_cast)
++            //         BUT parse with std::string would succeed
++            // Mutant: overwrites the action -> parse with shared_ptr<CustomAst> succeeds
++            //         BUT parse with std::string would fail (bad_cast)
++            if (has_predefined_action && !predefined_rule.empty()) {
++                parser[predefined_rule.c_str()] = [](const peg::SemanticValues& sv) {
++                    return std::string("custom_action_output:" + sv.str());
++                };
++            }
++
++            // Enable AST with the specified type
++            if (ast_type == "CustomAst") {
++                parser.enable_ast<CustomAst>();
++            } else if (ast_type == "OtherAst") {
++                parser.enable_ast<OtherAst>();
++            } else {
++                parser.enable_ast(); // Default Ast
++            }
++
++            if (parse_as_string) {
++                // Parse with std::string output type
++                // Golden: pre-existing action returns std::string -> parse succeeds
++                // Mutant: AST action returns shared_ptr<CustomAst> -> bad_cast -> parse fails
++                std::string result;
++                bool ret = parser.parse(input_str.c_str(), result);
++
++                if (ret) {
++                    cr.string_result = result;
++                    cr.action_preserved = true; // String action was preserved
++                    cr.custom_type_verified = true; // N/A for string parse
++                } else {
++                    cr.status = "fail";
++                    cr.exception_msg = "String parse failed (action may have been overwritten)";
++                    cr.ok = false;
++                    cr.exit_code = 1;
++                    cr.action_preserved = false;
++                }
++            } else {
++                // Parse with AST output type
++                if (ast_type == "CustomAst") {
++                    std::shared_ptr<CustomAst> ast;
++                    bool ret = parser.parse(input_str.c_str(), ast);
++
++                    if (!ret) {
++                        cr.status = "fail";
++                        cr.exception_msg = "Parse failed";
++                        cr.ok = false;
++                        cr.exit_code = 1;
++                    } else if (ast) {
++                        auto custom_ast = std::dynamic_pointer_cast<CustomAst>(ast);
++                        cr.custom_type_verified = (custom_ast != nullptr);
++                        cr.node_count = static_cast<int>(ast->nodes.size());
++                        cr.serialized_output = peg::ast_to_s(ast);
++                        cr.action_preserved = true; // AST parse succeeded
++                    } else {
++                        cr.status = "error";
++                        cr.exception_msg = "Null AST returned";
++                        cr.ok = false;
++                        cr.exit_code = 1;
++                    }
++                } else if (ast_type == "OtherAst") {
++                    std::shared_ptr<OtherAst> ast;
++                    bool ret = parser.parse(input_str.c_str(), ast);
++
++                    if (!ret) {
++                        cr.status = "fail";
++                        cr.exception_msg = "Parse failed";
++                        cr.ok = false;
++                        cr.exit_code = 1;
++                    } else if (ast) {
++                        auto other_ast = std::dynamic_pointer_cast<OtherAst>(ast);
++                        cr.custom_type_verified = (other_ast != nullptr);
++                        cr.node_count = static_cast<int>(ast->nodes.size());
++                        cr.serialized_output = peg::ast_to_s(ast);
++                        cr.action_preserved = true;
++                    } else {
++                        cr.status = "error";
++                        cr.exception_msg = "Null AST returned";
++                        cr.ok = false;
++                        cr.exit_code = 1;
++                    }
++                } else {
++                    // Default Ast
++                    std::shared_ptr<peg::Ast> ast;
++                    bool ret = parser.parse(input_str.c_str(), ast);
++
++                    if (!ret) {
++                        cr.status = "fail";
++                        cr.exception_msg = "Parse failed";
++                        cr.ok = false;
++                        cr.exit_code = 1;
++                    } else if (ast) {
++                        cr.custom_type_verified = true;
++                        cr.node_count = static_cast<int>(ast->nodes.size());
++                        cr.serialized_output = peg::ast_to_s(ast);
++                        cr.action_preserved = true;
++                    } else {
++                        cr.status = "error";
++                        cr.exception_msg = "Null AST returned";
++                        cr.ok = false;
++                        cr.exit_code = 1;
++                    }
++                }
++            }
++
++        } catch (const std::bad_cast &e) {
++            // This is the key signal for the guard test:
++            // If we parse with std::string but the action was overwritten to return
++            // shared_ptr<CustomAst>, any_cast<std::string> throws bad_cast.
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "fail";
++            cr.exception_type = "std::bad_cast";
++            cr.exception_msg = e.what();
++            cr.action_preserved = false;
++        } catch (const std::exception &e) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "error";
++            cr.exception_type = "std::exception";
++            cr.exception_msg = e.what();
++        } catch (...) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "error";
++            cr.exception_type = "unknown";
++            cr.exception_msg = "Unknown exception";
++        }
++
++        results << result_to_json(cr) << std::endl;
++        case_idx++;
++    }
++
++    return 0;
++}
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,234 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for cpp-peglib custom AST type test.
++
++Generates a corpus.jsonl with varied grammars and inputs to test:
++1. Custom AST type correctness (enable_ast<T> actually uses T)
++2. The !rule.action guard (pre-existing actions are not overwritten)
++3. Boundary cases (empty input, single char, etc.)
++"""
++import json
++import os
++
++def make_case(case_id, grammar, input_str, ast_type="CustomAst",
++              has_predefined_action=0, predefined_rule=""):
++    return {
++        "case_id": f"case_{case_id}",
++        "grammar": grammar,
++        "input": input_str,
++        "ast_type": ast_type,
++        "has_predefined_action": has_predefined_action,
++        "predefined_rule": predefined_rule
++    }
++
++def main():
++    cases = []
++
++    # === Core test: Custom AST type ===
++    # Basic grammar with multiple rules
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- _ TEXT*
++        TEXT <- [a-zA-Z]+ _
++        _ <- [ \t\r\n]*)",
++        "hello world",
++        "CustomAst"
++    ))
++
++    # Single word
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- TEXT
++        TEXT <- [a-zA-Z]+)",
++        "Hello",
++        "CustomAst"
++    ))
++
++    # Empty input (boundary)
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- _ TEXT*
++        TEXT <- [a-zA-Z]+ _
++        _ <- [ \t\r\n]*)",
++        "",
++        "CustomAst"
++    ))
++
++    # Single character
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- TEXT
++        TEXT <- [a-zA-Z])",
++        "a",
++        "CustomAst"
++    ))
++
++    # Numbers
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- NUMBER
++        NUMBER <- [0-9]+)",
++        "42",
++        "CustomAst"
++    ))
++
++    # Nested structure
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- EXPR
++        EXPR <- ATOM (OPERATOR ATOM)*
++        ATOM <- NUMBER / '(' EXPR ')'
++        NUMBER <- [0-9]+
++        OPERATOR <- [+*/-])",
++        "1+2*3",
++        "CustomAst"
++    ))
++
++    # Deep nesting
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- EXPR
++        EXPR <- ATOM (OPERATOR ATOM)*
++        ATOM <- NUMBER / '(' EXPR ')'
++        NUMBER <- [0-9]+
++        OPERATOR <- [+*/-])",
++        "((1+2)*(3+4))",
++        "CustomAst"
++    ))
++
++    # === Test with OtherAst (different custom type) ===
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- TEXT
++        TEXT <- [a-zA-Z]+)",
++        "Test",
++        "OtherAst"
++    ))
++
++    # === Test with default Ast ===
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- TEXT
++        TEXT <- [a-zA-Z]+)",
++        "Default",
++        "Ast"
++    ))
++
++    # === Test with pre-existing action (guard test) ===
++    # Grammar with a rule that has a predefined action
++    # The golden patch has !rule.action guard; the mutant removes it
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- TEXT
++        TEXT <- [a-zA-Z]+)",
++        "guard_test",
++        "CustomAst",
++        1,  # has_predefined_action
++        "TEXT"  # predefined_rule
++    ))
++
++    # === Grammar with multiple rules, some with actions ===
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- GREETING NAME
++        GREETING <- 'Hello' / 'Hi'
++        NAME <- [a-zA-Z]+)",
++        "Hello World",
++        "CustomAst",
++        1,
++        "GREETING"
++    ))
++
++    # === Large input (many tokens) ===
++    words = " ".join(["word" + str(i) for i in range(50)])
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- _ TEXT*
++        TEXT <- [a-zA-Z0-9]+ _
++        _ <- [ \t\r\n]*)",
++        words,
++        "CustomAst"
++    ))
++
++    # === Repeated tokens ===
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- _ TEXT*
++        TEXT <- [a-zA-Z]+ _
++        _ <- [ \t\r\n]*)",
++        "a a a a a a a a a a",
++        "CustomAst"
++    ))
++
++    # === Grammar with %whitespace ===
++    cases.append(make_case(
++        len(cases),
++        R"(%whitespace <- [ \t\r\n]*
++        ROOT <- TEXT+
++        TEXT <- [a-zA-Z]+)",
++        "hello world foo bar",
++        "CustomAst"
++    ))
++
++    # === Single rule grammar ===
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- 'hello')",
++        "hello",
++        "CustomAst"
++    ))
++
++    # === Grammar with choice ===
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- COLOR
++        COLOR <- 'red' / 'green' / 'blue')",
++        "blue",
++        "CustomAst"
++    ))
++
++    # === Grammar with repetition ===
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- DIGIT+
++        DIGIT <- [0-9])",
++        "12345",
++        "CustomAst"
++    ))
++
++    # === Optional elements ===
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- PREFIX? NAME
++        PREFIX <- 'Mr.' / 'Ms.'
++        NAME <- [a-zA-Z]+)",
++        "Dr. Smith",
++        "CustomAst"
++    ))
++
++    # === Malformed input (should fail parse) ===
++    cases.append(make_case(
++        len(cases),
++        R"(ROOT <- DIGIT+
++        DIGIT <- [0-9])",
++        "abc",
++        "CustomAst"
++    ))
++
++    # === Empty grammar (should fail) ===
++    cases.append(make_case(
++        len(cases),
++        "",
++        "",
++        "CustomAst"
++    ))
++
++    # Write corpus
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus entries")
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,288 @@
++// BRATA Harness for cpp-peglib custom AST type test
++// Reads corpus from brata_corpus/corpus.jsonl
++// Writes results to brata_results/case_results.jsonl
++
++#include <peglib.h>
++#include <string>
++#include <fstream>
++#include <sstream>
++#include <iostream>
++#include <memory>
++#include <cstring>
++#include <vector>
++
++// JSON escape helper
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (auto c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// Custom annotation type for testing
++struct MyAnnotation {
++    int custom_field = 42;
++};
++
++using CustomAst = peg::AstBase<MyAnnotation>;
++
++// Another custom type for variety
++struct OtherAnnotation {
++    std::string tag = "other";
++};
++
++using OtherAst = peg::AstBase<OtherAnnotation>;
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    std::string serialized_output;
++    int node_count;
++    bool custom_type_verified;
++    bool action_preserved;
++};
++
++static std::string result_to_json(const CaseResult &r) {
++    std::ostringstream os;
++    os << "{"
++       << "\"case_id\":\"" << json_escape(r.case_id) << "\","
++       << "\"ok\":" << (r.ok ? "true" : "false") << ","
++       << "\"exit_code\":" << r.exit_code << ","
++       << "\"status\":\"" << json_escape(r.status) << "\","
++       << "\"exception_type\":\"" << json_escape(r.exception_type) << "\","
++       << "\"exception_msg\":\"" << json_escape(r.exception_msg) << "\","
++       << "\"serialized_output\":\"" << json_escape(r.serialized_output) << "\","
++       << "\"node_count\":" << r.node_count << ","
++       << "\"custom_type_verified\":" << (r.custom_type_verified ? "true" : "false") << ","
++       << "\"action_preserved\":" << (r.action_preserved ? "true" : "false")
++       << "}";
++    return os.str();
++}
++
++// Parse a JSON string value (simple parser for our corpus format)
++static std::string parse_json_string(const std::string &json, const std::string &key) {
++    auto keypos = json.find("\"" + key + "\"");
++    if (keypos == std::string::npos) return "";
++    auto colon = json.find(':', keypos);
++    if (colon == std::string::npos) return "";
++    auto start = json.find_first_of("\"", colon + 1);
++    if (start == std::string::npos) return "";
++    start++;
++    auto end = start;
++    while (end < json.size() && json[end] != '"') {
++        if (json[end] == '\\') end++;
++        end++;
++    }
++    return json.substr(start, end - start);
++}
++
++static int parse_json_int(const std::string &json, const std::string &key, int default_val) {
++    auto keypos = json.find("\"" + key + "\"");
++    if (keypos == std::string::npos) return default_val;
++    auto colon = json.find(':', keypos);
++    if (colon == std::string::npos) return default_val;
++    auto start = json.find_first_not_of(" \t", colon + 1);
++    if (start == std::string::npos) return default_val;
++    auto end = start;
++    while (end < json.size() && (isdigit(json[end]) || json[end] == '-')) end++;
++    if (end == start) return default_val;
++    return std::stoi(json.substr(start, end - start));
++}
++
++int main() {
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: Cannot open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results("brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        std::cerr << "ERROR: Cannot open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_idx = 0;
++    while (std::getline(corpus, line)) {
++        if (line.empty()) continue;
++
++        CaseResult cr;
++        cr.case_id = "case_" + std::to_string(case_idx);
++        cr.ok = true;
++        cr.exit_code = 0;
++        cr.status = "pass";
++        cr.exception_type = "";
++        cr.exception_msg = "";
++        cr.serialized_output = "";
++        cr.node_count = 0;
++        cr.custom_type_verified = false;
++        cr.action_preserved = true;
++
++        try {
++            std::string grammar_str = parse_json_string(line, "grammar");
++            std::string input_str = parse_json_string(line, "input");
++            std::string ast_type = parse_json_string(line, "ast_type");
++            int has_predefined_action = parse_json_int(line, "has_predefined_action", 0);
++            std::string predefined_rule = parse_json_string(line, "predefined_rule");
++
++            if (grammar_str.empty()) {
++                cr.status = "error";
++                cr.exception_msg = "Empty grammar";
++                cr.ok = false;
++                cr.exit_code = 1;
++                results << result_to_json(cr) << std::endl;
++                case_idx++;
++                continue;
++            }
++
++            peg::parser parser(grammar_str.c_str());
++            if (!parser) {
++                cr.status = "error";
++                cr.exception_msg = "Failed to load grammar";
++                cr.ok = false;
++                cr.exit_code = 1;
++                results << result_to_json(cr) << std::endl;
++                case_idx++;
++                continue;
++            }
++
++            // Optionally set a predefined action on a rule before enable_ast
++            if (has_predefined_action && !predefined_rule.empty()) {
++                parser[predefined_rule.c_str()] = [](const peg::SemanticValues& sv) {
++                    return std::string("predefined_action_result");
++                };
++                cr.action_preserved = true; // Will verify after parsing
++            }
++
++            // Enable AST with the specified type
++            if (ast_type == "CustomAst") {
++                parser.enable_ast<CustomAst>();
++            } else if (ast_type == "OtherAst") {
++                parser.enable_ast<OtherAst>();
++            } else {
++                parser.enable_ast(); // Default Ast
++            }
++
++            // Parse
++            if (ast_type == "CustomAst") {
++                std::shared_ptr<CustomAst> ast;
++                bool ret = parser.parse(input_str.c_str(), ast);
++
++                if (!ret) {
++                    cr.status = "fail";
++                    cr.exception_msg = "Parse failed";
++                    cr.ok = false;
++                    cr.exit_code = 1;
++                } else if (ast) {
++                    // Verify custom type via dynamic_cast
++                    // If the bug exists (add_ast_action instead of add_ast_action<T>),
++                    // the nodes will be Ast, not CustomAst
++                    auto custom_ast = std::dynamic_pointer_cast<CustomAst>(ast);
++                    cr.custom_type_verified = (custom_ast != nullptr);
++
++                    // Count nodes
++                    cr.node_count = static_cast<int>(ast->nodes.size());
++
++                    // Serialize for richer output
++                    cr.serialized_output = peg::ast_to_s(ast);
++
++                    // Check action preservation: if we set a predefined action,
++                    // verify the rule still has it (the guard !rule.action should prevent overwrite)
++                    if (has_predefined_action && !predefined_rule.empty()) {
++                        // We can't directly check the action, but we can verify
++                        // that parsing still works and the custom type is used
++                        // The mutant would overwrite the action, but the behavior
++                        // difference is that the custom type might still work
++                        // So we rely on custom_type_verified as the primary oracle
++                    }
++                } else {
++                    cr.status = "error";
++                    cr.exception_msg = "Null AST returned";
++                    cr.ok = false;
++                    cr.exit_code = 1;
++                }
++            } else if (ast_type == "OtherAst") {
++                std::shared_ptr<OtherAst> ast;
++                bool ret = parser.parse(input_str.c_str(), ast);
++
++                if (!ret) {
++                    cr.status = "fail";
++                    cr.exception_msg = "Parse failed";
++                    cr.ok = false;
++                    cr.exit_code = 1;
++                } else if (ast) {
++                    auto other_ast = std::dynamic_pointer_cast<OtherAst>(ast);
++                    cr.custom_type_verified = (other_ast != nullptr);
++                    cr.node_count = static_cast<int>(ast->nodes.size());
++                    cr.serialized_output = peg::ast_to_s(ast);
++                } else {
++                    cr.status = "error";
++                    cr.exception_msg = "Null AST returned";
++                    cr.ok = false;
++                    cr.exit_code = 1;
++                }
++            } else {
++                // Default Ast
++                std::shared_ptr<peg::Ast> ast;
++                bool ret = parser.parse(input_str.c_str(), ast);
++
++                if (!ret) {
++                    cr.status = "fail";
++                    cr.exception_msg = "Parse failed";
++                    cr.ok = false;
++                    cr.exit_code = 1;
++                } else if (ast) {
++                    cr.custom_type_verified = true; // Default type always works
++                    cr.node_count = static_cast<int>(ast->nodes.size());
++                    cr.serialized_output = peg::ast_to_s(ast);
++                } else {
++                    cr.status = "error";
++                    cr.exception_msg = "Null AST returned";
++                    cr.ok = false;
++                    cr.exit_code = 1;
++                }
++            }
++
++        } catch (const std::exception &e) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "error";
++            cr.exception_type = "std::exception";
++            cr.exception_msg = e.what();
++        } catch (...) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "error";
++            cr.exception_type = "unknown";
++            cr.exception_msg = "Unknown exception";
++        }
++
++        results << result_to_json(cr) << std::endl;
++        case_idx++;
++    }
++
++    return 0;
++}

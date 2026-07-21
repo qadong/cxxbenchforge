@@ -1,0 +1,465 @@
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,133 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing footer/help-flag behavior with option groups."""
++
++import json
++import os
++import sys
++
++CORPUS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "brata_corpus")
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++CORPUS_PATH = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++def make_case(case_id, num_groups, footer_text, help_flag_name, help_flag_desc, group_names=None):
++    """Create a single corpus case."""
++    if group_names is None:
++        group_names = [f"group-{chr(ord('a') + i)}" for i in range(num_groups)]
++    return {
++        "case_id": case_id,
++        "num_groups": num_groups,
++        "footer_text": footer_text,
++        "help_flag_name": help_flag_name,
++        "help_flag_desc": help_flag_desc,
++        "group_names": group_names[:num_groups],
++    }
++
++cases = []
++
++case_id = 0
++
++# === Boundary Family 1: Varying number of option groups ===
++# 0 groups (no option groups - baseline)
++cases.append(make_case(f"case_{case_id}", 0, "Report bugs to bugs@example.com",
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++# 1 group
++cases.append(make_case(f"case_{case_id}", 1, "Report bugs to bugs@example.com",
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++# 2 groups (the original issue scenario)
++cases.append(make_case(f"case_{case_id}", 2, "Report bugs to bugs@example.com",
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++# 3 groups
++cases.append(make_case(f"case_{case_id}", 3, "Report bugs to bugs@example.com",
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++# === Boundary Family 2: Empty footer ===
++cases.append(make_case(f"case_{case_id}", 2, "",
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++# === Boundary Family 3: Footer text that could appear as substring elsewhere ===
++# Footer text that might match option descriptions
++cases.append(make_case(f"case_{case_id}", 2, "help",
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++# Footer text that is a single character 'x' - DIRECTLY TARGETS THE MUTANT
++# The mutant sets option group footer to "x". With golden, "x" appears once (parent).
++# With mutant, "x" appears num_groups+1 times.
++cases.append(make_case(f"case_{case_id}", 2, "x",
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++# Same 'x' footer with 3 groups - amplifies the difference
++cases.append(make_case(f"case_{case_id}", 3, "x",
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++# Same 'x' footer with 1 group
++cases.append(make_case(f"case_{case_id}", 1, "x",
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++# === Boundary Family 4: Custom help flag ===
++# Custom help flag name
++cases.append(make_case(f"case_{case_id}", 2, "Report bugs to bugs@example.com",
++                        "-?,--halp", "Show this help"))
++case_id += 1
++
++# No help flag (empty string clears it)
++cases.append(make_case(f"case_{case_id}", 2, "Report bugs to bugs@example.com",
++                        "", ""))
++case_id += 1
++
++# === Boundary Family 5: Many groups (stress test) ===
++cases.append(make_case(f"case_{case_id}", 5, "Report bugs to bugs@example.com",
++                        "-h,--help", "Print this help message and exit",
++                        group_names=[f"group-{i}" for i in range(5)]))
++case_id += 1
++
++# === Boundary Family 6: Groups with empty names ===
++cases.append(make_case(f"case_{case_id}", 2, "Report bugs to bugs@example.com",
++                        "-h,--help", "Print this help message and exit",
++                        group_names=["", ""]))
++case_id += 1
++
++# === Boundary Family 7: Footer with newlines ===
++cases.append(make_case(f"case_{case_id}", 2, "Line1\nLine2\nLine3",
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++# === Boundary Family 8: Long footer text ===
++cases.append(make_case(f"case_{case_id}", 2, "A" * 500,
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++# === Boundary Family 9: Unique marker footer text ===
++cases.append(make_case(f"case_{case_id}", 2, "UniqueFooterMarker98765",
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++# === Boundary Family 10: Single group with custom name ===
++cases.append(make_case(f"case_{case_id}", 1, "Report bugs to bugs@example.com",
++                        "-h,--help", "Print this help message and exit",
++                        group_names=["my-special-group"]))
++case_id += 1
++
++# === Boundary Family 11: Footer "x" with 0 groups (baseline for x detection) ===
++cases.append(make_case(f"case_{case_id}", 0, "x",
++                        "-h,--help", "Print this help message and exit"))
++case_id += 1
++
++with open(CORPUS_PATH, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} cases to {CORPUS_PATH}")
++
+--- a/tests/brata_debug.cpp
++++ b/tests/brata_debug.cpp
+@@ -0,0 +1,49 @@
++#include <CLI/CLI.hpp>
++#include <iostream>
++#include <string>
++#include <fstream>
++
++int main() {
++    CLI::App app{"My prog"};
++    app.footer("x");
++    
++    auto g1 = app.add_option_group("group-a", "");
++    auto g2 = app.add_option_group("group-b", "");
++    
++    std::string help = app.help();
++    
++    // Write to file for inspection
++    std::ofstream out("/tmp/help_output.txt");
++    out << help;
++    out.close();
++    
++    std::cout << "Help size: " << help.size() << std::endl;
++    
++    // Count various patterns
++    auto count = [](const std::string &s, const std::string &p) {
++        size_t c = 0, pos = 0;
++        while ((pos = s.find(p, pos)) != std::string::npos) {
++            ++c;
++            pos += p.size();
++        }
++        return c;
++    };
++    
++    std::cout << "Count of 'x': " << count(help, "x") << std::endl;
++    std::cout << "Count of '\\nx \\n': " << count(help, "\nx \n") << std::endl;
++    std::cout << "Count of '\\nx\\n': " << count(help, "\nx\n") << std::endl;
++    std::cout << "Count of 'x\\n': " << count(help, "x\n") << std::endl;
++    std::cout << "Count of '\\nx': " << count(help, "\nx") << std::endl;
++    std::cout << "Count of 'help': " << count(help, "help") << std::endl;
++    
++    // Print the help output with visible newlines
++    std::cout << "=== HELP OUTPUT (escaped) ===" << std::endl;
++    for (char c : help) {
++        if (c == '\n') std::cout << "\\n\n";
++        else if (c == ' ') std::cout << ' ';
++        else std::cout << c;
++    }
++    std::cout << "=== END ===" << std::endl;
++    
++    return 0;
++}
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,274 @@
++// BRATA replay harness for CLI11 help footer/option-group semantic differential evaluation.
++// Reads corpus.jsonl, creates App with option groups and footer, checks invariants.
++// Writes case_results.jsonl with semantic observations.
++
++#include <CLI/CLI.hpp>
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++// Simple JSON string escape helper
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// Count occurrences of substring in a string
++size_t count_occurrences(const std::string &haystack, const std::string &needle) {
++    if (needle.empty()) return 0;
++    size_t count = 0;
++    size_t pos = 0;
++    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
++        ++count;
++        pos += needle.size();
++    }
++    return count;
++}
++
++struct CorpusCase {
++    std::string case_id;
++    int num_groups;
++    std::string footer_text;
++    std::string help_flag_name;
++    std::string help_flag_desc;
++    std::vector<std::string> group_names;
++};
++
++CorpusCase parse_case(const std::string &line) {
++    CorpusCase c;
++    auto pos = line.find("\"case_id\":\"");
++    if (pos != std::string::npos) {
++        pos += 11;
++        auto end = line.find("\"", pos);
++        c.case_id = line.substr(pos, end - pos);
++    }
++    pos = line.find("\"num_groups\":");
++    if (pos != std::string::npos) {
++        pos += 13;
++        auto end = line.find_first_of(",}", pos);
++        c.num_groups = std::stoi(line.substr(pos, end - pos));
++    }
++    pos = line.find("\"footer_text\":\"");
++    if (pos != std::string::npos) {
++        pos += 15;
++        auto end = line.find("\"", pos);
++        std::string raw = line.substr(pos, end - pos);
++        std::string unescaped;
++        for (size_t i = 0; i < raw.size(); ++i) {
++            if (raw[i] == '\\' && i + 1 < raw.size()) {
++                switch (raw[i + 1]) {
++                    case 'n': unescaped += '\n'; ++i; break;
++                    case 't': unescaped += '\t'; ++i; break;
++                    case '\\': unescaped += '\\'; ++i; break;
++                    case '"': unescaped += '"'; ++i; break;
++                    default: unescaped += raw[i]; break;
++                }
++            } else {
++                unescaped += raw[i];
++            }
++        }
++        c.footer_text = unescaped;
++    }
++    pos = line.find("\"help_flag_name\":\"");
++    if (pos != std::string::npos) {
++        pos += 18;
++        auto end = line.find("\"", pos);
++        c.help_flag_name = line.substr(pos, end - pos);
++    }
++    pos = line.find("\"help_flag_desc\":\"");
++    if (pos != std::string::npos) {
++        pos += 18;
++        auto end = line.find("\"", pos);
++        c.help_flag_desc = line.substr(pos, end - pos);
++    }
++    for (int i = 0; i < c.num_groups; ++i) {
++        c.group_names.push_back(std::string(1, 'a' + i));
++    }
++    return c;
++}
++
++int main() {
++    const std::string corpus_path = "brata_corpus/corpus.jsonl";
++    const std::string results_path = "brata_results/case_results.jsonl";
++
++    std::ifstream infile(corpus_path);
++    if (!infile.is_open()) {
++        std::cerr << "ERROR: Could not open " << corpus_path << std::endl;
++        return 1;
++    }
++
++    system("mkdir -p brata_results");
++
++    std::ofstream outfile(results_path);
++    if (!outfile.is_open()) {
++        std::cerr << "ERROR: Could not open " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_num = 0;
++    while (std::getline(infile, line)) {
++        if (line.empty()) continue;
++
++        CorpusCase cc = parse_case(line);
++
++        // Build the App
++        CLI::App app{"My prog"};
++
++        // Set footer if non-empty
++        if (!cc.footer_text.empty()) {
++            app.footer(cc.footer_text);
++        }
++
++        // Set custom help flag if specified
++        if (!cc.help_flag_name.empty()) {
++            app.set_help_flag(cc.help_flag_name, cc.help_flag_desc);
++        }
++
++        // Add option groups and store pointers
++        std::vector<CLI::App *> groups;
++        for (int i = 0; i < cc.num_groups; ++i) {
++            std::string gname = (i < static_cast<int>(cc.group_names.size()))
++                                    ? cc.group_names[i]
++                                    : ("group-" + std::to_string(i));
++            groups.push_back(app.add_option_group(gname, ""));
++        }
++
++        // Get help string
++        std::string help_str;
++        try {
++            help_str = app.help();
++        } catch (const std::exception &e) {
++            outfile << "{"
++                    << "\"case_id\":" << "\"" << json_escape(cc.case_id) << "\","
++                    << "\"ok\":false,"
++                    << "\"exit_code\":1,"
++                    << "\"status\":\"error\","
++                    << "\"exception_type\":" << "\"" << json_escape(typeid(e).name()) << "\","
++                    << "\"exception_msg\":" << "\"" << json_escape(e.what()) << "\""
++                    << "}\n";
++            continue;
++        }
++
++        // === INVARIANT 1: Footer text appears exactly once in help output ===
++        bool footer_count_ok = true;
++        size_t footer_count = 0;
++        std::string footer_check_text = cc.footer_text;
++
++        if (!footer_check_text.empty()) {
++            footer_count = count_occurrences(help_str, footer_check_text);
++            footer_count_ok = (footer_count == 1);
++        }
++
++        // === INVARIANT 2: Footer text appears ONLY at the very end ===
++        bool footer_position_ok = true;
++        if (!footer_check_text.empty()) {
++            size_t last_pos = help_str.rfind(footer_check_text);
++            if (last_pos != std::string::npos) {
++                std::string after_footer = help_str.substr(last_pos + footer_check_text.size());
++                bool has_content_after = false;
++                for (char c : after_footer) {
++                    if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
++                        has_content_after = true;
++                        break;
++                    }
++                }
++                if (has_content_after) {
++                    footer_position_ok = false;
++                }
++            } else {
++                footer_position_ok = false;
++            }
++        }
++
++        // === INVARIANT 3: Help flag description appears exactly once ===
++        bool help_flag_ok = true;
++        size_t help_flag_count = 0;
++        std::string help_flag_check = cc.help_flag_desc;
++
++        if (!help_flag_check.empty() && !cc.help_flag_name.empty()) {
++            help_flag_count = count_occurrences(help_str, help_flag_check);
++            help_flag_ok = (help_flag_count == 1);
++        }
++
++        // === INVARIANT 4: Option groups must have empty footer ===
++        // Use the public get_footer() API to check that option groups
++        // do NOT inherit the parent's footer.
++        // Golden patch: footer_ is cleared (empty string)
++        // Mutant: footer_ is set to "x"
++        bool groups_footer_ok = true;
++        std::string group_footer_values;
++        for (size_t i = 0; i < groups.size(); ++i) {
++            std::string gf = groups[i]->get_footer();
++            if (!gf.empty()) {
++                groups_footer_ok = false;
++            }
++            if (i > 0) group_footer_values += ",";
++            group_footer_values += gf.empty() ? "(empty)" : gf;
++        }
++
++        // === INVARIANT 5: Option groups must NOT have a help flag ===
++        // The golden patch calls set_help_flag() which clears it.
++        // The mutant also calls set_help_flag() which clears it.
++        bool groups_help_flag_ok = true;
++        for (size_t i = 0; i < groups.size(); ++i) {
++            if (groups[i]->get_help_ptr() != nullptr) {
++                groups_help_flag_ok = false;
++            }
++        }
++
++        bool all_ok = footer_count_ok && footer_position_ok && help_flag_ok &&
++                      groups_footer_ok && groups_help_flag_ok;
++
++        // Build result JSON
++        outfile << "{"
++                << "\"case_id\":" << "\"" << json_escape(cc.case_id) << "\","
++                << "\"ok\":" << (all_ok ? "true" : "false") << ","
++                << "\"exit_code\":0,"
++                << "\"status\":" << (all_ok ? "\"pass\"" : "\"fail\"") << ","
++                << "\"num_groups\":" << cc.num_groups << ","
++                << "\"footer_count\":" << footer_count << ","
++                << "\"footer_position_ok\":" << (footer_position_ok ? "true" : "false") << ","
++                << "\"help_flag_count\":" << help_flag_count << ","
++                << "\"help_flag_ok\":" << (help_flag_ok ? "true" : "false") << ","
++                << "\"groups_footer_ok\":" << (groups_footer_ok ? "true" : "false") << ","
++                << "\"group_footer_values\":" << "\"" << json_escape(group_footer_values) << "\","
++                << "\"groups_help_flag_ok\":" << (groups_help_flag_ok ? "true" : "false") << ","
++                << "\"help_size\":" << help_str.size()
++                << "}\n";
++
++        ++case_num;
++    }
++
++    infile.close();
++    outfile.close();
++
++    std::cout << "Processed " << case_num << " cases, wrote " << results_path << std::endl;
++    return 0;
++}

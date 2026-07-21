@@ -1,0 +1,913 @@
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,320 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for curve/Z85 wrapper functions.
++
++Generates a JSONL corpus with boundary-focused test cases for:
++  - curve_keypair()  – keypair generation
++  - curve_public()   – derive public key from secret key
++  - z85_encode()     – encode binary data to Z85 string
++  - z85_decode()     – decode Z85 string to binary data
++  - round-trip: z85_decode(z85_encode(data)) == data
++  - round-trip: curve_public(curve_keypair().second) == curve_keypair().first
++
++Boundary families targeted:
++  - Empty / null / minimal inputs
++  - Size boundaries (multiples of 4/5, off-by-one)
++  - Invalid/malformed inputs
++  - Known valid inputs (from existing test)
++  - Multiple keypair generations (randomness stability)
++"""
++
++import json
++import os
++import sys
++
++
++def make_case(case_id, action, params, expected_behavior):
++    """Create a corpus entry."""
++    return {
++        "case_id": case_id,
++        "action": action,
++        "params": params,
++        "expected_behavior": expected_behavior,
++    }
++
++
++def generate_corpus():
++    cases = []
++
++    # =========================================================
++    # curve_keypair tests
++    # =========================================================
++    # Happy path: keypair generation should return non-empty strings
++    cases.append(make_case(
++        "curve_keypair_happy",
++        "curve_keypair",
++        {},
++        {"status": "pass", "check": "non_empty_pair"}
++    ))
++
++    # Multiple keypair generations to check stability
++    for i in range(3):
++        cases.append(make_case(
++            f"curve_keypair_multi_{i}",
++            "curve_keypair",
++            {},
++            {"status": "pass", "check": "non_empty_pair"}
++        ))
++
++    # =========================================================
++    # curve_public tests
++    # =========================================================
++    # Known valid secret key from existing test
++    cases.append(make_case(
++        "curve_public_known_valid",
++        "curve_public",
++        {"secret_key": "D:)Q[IlAW!ahhC2ac:9*A}h:p?([4%wOTJ%JR%cs"},
++        {
++            "status": "pass",
++            "check": "exact_string",
++            "expected_public_key": "Yne@$w-vo<fVvi]a<NY6T1ed:M$fCG*[IaLV{hID"
++        }
++    ))
++
++    # Boundary: empty secret key (size 0, not 40)
++    cases.append(make_case(
++        "curve_public_empty",
++        "curve_public",
++        {"secret_key": ""},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Boundary: secret key of size 39 (one short)
++    cases.append(make_case(
++        "curve_public_size_39",
++        "curve_public",
++        {"secret_key": "A" * 39},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Boundary: secret key of size 41 (one too long)
++    cases.append(make_case(
++        "curve_public_size_41",
++        "curve_public",
++        {"secret_key": "B" * 41},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Boundary: secret key of size 40 but invalid Z85 characters
++    cases.append(make_case(
++        "curve_public_invalid_z85",
++        "curve_public",
++        {"secret_key": "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
++                        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
++                        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
++                        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Boundary: size 40 but all '0' (valid Z85 chars but wrong key)
++    cases.append(make_case(
++        "curve_public_all_zeros",
++        "curve_public",
++        {"secret_key": "0" * 40},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # =========================================================
++    # z85_encode tests
++    # =========================================================
++    # Happy path: known data from existing test
++    cases.append(make_case(
++        "z85_encode_known",
++        "z85_encode",
++        {"data": [1, 2, 3, 4, 5, 6, 7, 8]},
++        {
++            "status": "pass",
++            "check": "exact_string",
++            "expected_encoded": "0rJua1Qkhq"
++        }
++    ))
++
++    # Boundary: empty data (size 0, not multiple of 4)
++    cases.append(make_case(
++        "z85_encode_empty",
++        "z85_encode",
++        {"data": []},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Boundary: data size 1 (not multiple of 4)
++    cases.append(make_case(
++        "z85_encode_size_1",
++        "z85_encode",
++        {"data": [1]},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Boundary: data size 2 (not multiple of 4)
++    cases.append(make_case(
++        "z85_encode_size_2",
++        "z85_encode",
++        {"data": [1, 2]},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Boundary: data size 3 (not multiple of 4)
++    cases.append(make_case(
++        "z85_encode_size_3",
++        "z85_encode",
++        {"data": [1, 2, 3]},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Boundary: data size 5 (not multiple of 4)
++    cases.append(make_case(
++        "z85_encode_size_5",
++        "z85_encode",
++        {"data": [1, 2, 3, 4, 5]},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Valid: data size 4 (minimal valid)
++    cases.append(make_case(
++        "z85_encode_size_4",
++        "z85_encode",
++        {"data": [0, 0, 0, 0]},
++        {"status": "pass", "check": "non_empty_string"}
++    ))
++
++    # Valid: data size 12
++    cases.append(make_case(
++        "z85_encode_size_12",
++        "z85_encode",
++        {"data": [255, 255, 255, 255, 0, 0, 0, 0, 1, 2, 3, 4]},
++        {"status": "pass", "check": "non_empty_string"}
++    ))
++
++    # =========================================================
++    # z85_decode tests
++    # =========================================================
++    # Happy path: known encoded string from existing test
++    cases.append(make_case(
++        "z85_decode_known",
++        "z85_decode",
++        {"encoded": "0rJua1Qkhq"},
++        {
++            "status": "pass",
++            "check": "exact_data",
++            "expected_decoded": [1, 2, 3, 4, 5, 6, 7, 8]
++        }
++    ))
++
++    # Boundary: empty string (size 0, not multiple of 5)
++    cases.append(make_case(
++        "z85_decode_empty",
++        "z85_decode",
++        {"encoded": ""},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Boundary: string of length 1 (not multiple of 5)
++    cases.append(make_case(
++        "z85_decode_size_1",
++        "z85_decode",
++        {"encoded": "a"},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Boundary: string of length 4 (not multiple of 5)
++    cases.append(make_case(
++        "z85_decode_size_4",
++        "z85_decode",
++        {"encoded": "abcd"},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Boundary: string of length 6 (not multiple of 5)
++    cases.append(make_case(
++        "z85_decode_size_6",
++        "z85_decode",
++        {"encoded": "abcdef"},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Boundary: valid length but invalid Z85 characters
++    cases.append(make_case(
++        "z85_decode_invalid_chars",
++        "z85_decode",
++        {"encoded": "\x00\x00\x00\x00\x00"},
++        {"status": "error", "check": "throws_exception"}
++    ))
++
++    # Valid: minimal valid encoded string (length 5)
++    cases.append(make_case(
++        "z85_decode_minimal",
++        "z85_decode",
++        {"encoded": "00000"},
++        {"status": "pass", "check": "non_empty_data"}
++    ))
++
++    # =========================================================
++    # Round-trip: z85_decode(z85_encode(data)) == data
++    # =========================================================
++    # Round-trip with size 4 (all zeros)
++    cases.append(make_case(
++        "z85_roundtrip_zeros_4",
++        "z85_roundtrip",
++        {"data": [0, 0, 0, 0]},
++        {"status": "pass", "check": "roundtrip_match"}
++    ))
++
++    # Round-trip with size 4 (all 255)
++    cases.append(make_case(
++        "z85_roundtrip_255_4",
++        "z85_roundtrip",
++        {"data": [255, 255, 255, 255]},
++        {"status": "pass", "check": "roundtrip_match"}
++    ))
++
++    # Round-trip with size 8
++    cases.append(make_case(
++        "z85_roundtrip_8",
++        "z85_roundtrip",
++        {"data": [1, 2, 3, 4, 5, 6, 7, 8]},
++        {"status": "pass", "check": "roundtrip_match"}
++    ))
++
++    # Round-trip with size 12 (repeating pattern)
++    cases.append(make_case(
++        "z85_roundtrip_repeat_12",
++        "z85_roundtrip",
++        {"data": [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4]},
++        {"status": "pass", "check": "roundtrip_match"}
++    ))
++
++    # =========================================================
++    # Round-trip: curve_public(curve_keypair().second) == curve_keypair().first
++    # =========================================================
++    cases.append(make_case(
++        "curve_keypair_roundtrip_0",
++        "curve_keypair_roundtrip",
++        {},
++        {"status": "pass", "check": "keypair_roundtrip_match"}
++    ))
++
++    cases.append(make_case(
++        "curve_keypair_roundtrip_1",
++        "curve_keypair_roundtrip",
++        {},
++        {"status": "pass", "check": "keypair_roundtrip_match"}
++    ))
++
++    return cases
++
++
++def main():
++    corpus_dir = os.environ.get("BRATA_CORPUS_DIR", "brata_corpus")
++    os.makedirs(corpus_dir, exist_ok=True)
++    corpus_path = os.path.join(corpus_dir, "corpus.jsonl")
++
++    cases = generate_corpus()
++    with open(corpus_path, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus entries -> {corpus_path}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+--- a/tests/brata_replay_harness.cpp
++++ b/tests/brata_replay_harness.cpp
+@@ -0,0 +1,587 @@
++#include <zmq.hpp>
++
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++// -------------------------------------------------------------------
++// Minimal JSON escape helper (avoids hand-splicing raw strings into JSON)
++// -------------------------------------------------------------------
++static std::string json_escape(const std::string &s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x",
++                             static_cast<unsigned>(static_cast<unsigned char>(c)));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// -------------------------------------------------------------------
++// Simple JSON value builder (enough for our output format)
++// -------------------------------------------------------------------
++class JsonWriter
++{
++    std::ostringstream os_;
++    bool first_field_;
++
++  public:
++    JsonWriter() : first_field_(true) { os_ << "{"; }
++
++    void add_string(const std::string &key, const std::string &val)
++    {
++        if (!first_field_)
++            os_ << ",";
++        os_ << "\"" << json_escape(key) << "\":\"" << json_escape(val) << "\"";
++        first_field_ = false;
++    }
++
++    void add_bool(const std::string &key, bool val)
++    {
++        if (!first_field_)
++            os_ << ",";
++        os_ << "\"" << json_escape(key) << "\":" << (val ? "true" : "false");
++        first_field_ = false;
++    }
++
++    void add_int(const std::string &key, int val)
++    {
++        if (!first_field_)
++            os_ << ",";
++        os_ << "\"" << json_escape(key) << "\":" << val;
++        first_field_ = false;
++    }
++
++    void add_raw(const std::string &key, const std::string &raw_json_val)
++    {
++        if (!first_field_)
++            os_ << ",";
++        os_ << "\"" << json_escape(key) << "\":" << raw_json_val;
++        first_field_ = false;
++    }
++
++    std::string str() const
++    {
++        std::string s = os_.str();
++        s += "}";
++        return s;
++    }
++};
++
++// -------------------------------------------------------------------
++// Helper: read entire file into string
++// -------------------------------------------------------------------
++static std::string read_file(const std::string &path)
++{
++    std::ifstream ifs(path);
++    if (!ifs.is_open())
++        throw std::runtime_error("cannot open " + path);
++    std::ostringstream oss;
++    oss << ifs.rdbuf();
++    return oss.str();
++}
++
++// -------------------------------------------------------------------
++// Helper: parse a simple JSON string value from a key:value context
++// Very minimal parser - enough for our controlled corpus format.
++// -------------------------------------------------------------------
++static std::string parse_json_string(const std::string &json, const std::string &key)
++{
++    // Search for "\"key\":\""
++    std::string search = "\"" + key + "\":\"";
++    auto pos = json.find(search);
++    if (pos == std::string::npos)
++        return "";
++    pos += search.size();
++    std::string val;
++    while (pos < json.size()) {
++        char c = json[pos];
++        if (c == '\\') {
++            if (pos + 1 < json.size()) {
++                char next = json[pos + 1];
++                if (next == '"')
++                    val += '"';
++                else if (next == '\\')
++                    val += '\\';
++                else if (next == 'n')
++                    val += '\n';
++                else if (next == 't')
++                    val += '\t';
++                else
++                    val += next;
++                pos += 2;
++                continue;
++            }
++        } else if (c == '"') {
++            break;
++        } else {
++            val += c;
++        }
++        ++pos;
++    }
++    return val;
++}
++
++static std::vector<int> parse_json_int_array(const std::string &json,
++                                             const std::string &key)
++{
++    std::vector<int> result;
++    std::string search = "\"" + key + "\":[";
++    auto pos = json.find(search);
++    if (pos == std::string::npos)
++        return result;
++    pos += search.size();
++    while (pos < json.size()) {
++        // skip whitespace
++        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
++                                     json[pos] == '\n' || json[pos] == '\r'))
++            ++pos;
++        if (pos >= json.size() || json[pos] == ']')
++            break;
++        // parse integer
++        int sign = 1;
++        if (json[pos] == '-') {
++            sign = -1;
++            ++pos;
++        }
++        int val = 0;
++        while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
++            val = val * 10 + (json[pos] - '0');
++            ++pos;
++        }
++        result.push_back(sign * val);
++        // skip to next comma or ]
++        while (pos < json.size() && json[pos] != ',' && json[pos] != ']')
++            ++pos;
++        if (pos < json.size() && json[pos] == ',')
++            ++pos;
++    }
++    return result;
++}
++
++static std::string parse_json_string_or_null(const std::string &json,
++                                             const std::string &key)
++{
++    std::string search = "\"" + key + "\":\"";
++    auto pos = json.find(search);
++    if (pos != std::string::npos)
++        return parse_json_string(json, key);
++    // maybe it's null
++    search = "\"" + key + "\":null";
++    if (json.find(search) != std::string::npos)
++        return "__NULL__";
++    return "";
++}
++
++// -------------------------------------------------------------------
++// Main: read corpus, execute cases, write results
++// -------------------------------------------------------------------
++int main(int argc, char *argv[])
++{
++    // Determine corpus path
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    if (argc > 1)
++        corpus_path = argv[1];
++
++    std::string results_path = "brata_results/case_results.jsonl";
++    if (argc > 2)
++        results_path = argv[2];
++
++    // Read corpus
++    std::string corpus_content;
++    try {
++        corpus_content = read_file(corpus_path);
++    } catch (const std::exception &e) {
++        std::cerr << "{\"case_id\":\"init\",\"ok\":false,\"exit_code\":1,"
++                  << "\"status\":\"error\",\"exception_msg\":\""
++                  << json_escape(e.what()) << "\"}" << std::endl;
++        return 1;
++    }
++
++    // Ensure results directory exists
++    std::string results_dir = results_path;
++    auto slash_pos = results_dir.rfind('/');
++    if (slash_pos != std::string::npos) {
++        results_dir = results_dir.substr(0, slash_pos);
++        std::string mkdir_cmd = "mkdir -p " + results_dir;
++        system(mkdir_cmd.c_str());
++    }
++
++    std::ofstream ofs(results_path);
++    if (!ofs.is_open()) {
++        std::cerr << "{\"case_id\":\"init\",\"ok\":false,\"exit_code\":1,"
++                  << "\"status\":\"error\",\"exception_msg\":\"cannot open "
++                  << json_escape(results_path) << "\"}" << std::endl;
++        return 1;
++    }
++
++    // Process each line
++    std::istringstream corpus_stream(corpus_content);
++    std::string line;
++    int case_index = 0;
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++
++    while (std::getline(corpus_stream, line)) {
++        if (line.empty())
++            continue;
++
++        std::string case_id = parse_json_string(line, "case_id");
++        if (case_id.empty()) {
++            case_id = "case_" + std::to_string(case_index);
++        }
++        std::string action = parse_json_string(line, "action");
++
++        JsonWriter jw;
++        jw.add_string("case_id", case_id);
++        jw.add_int("exit_code", 0);
++
++        try {
++            if (action == "curve_keypair") {
++                // curve_keypair()
++                auto keys = zmq::curve_keypair();
++                std::string pub = keys.first;
++                std::string sec = keys.second;
++                if (pub.empty() || sec.empty()) {
++                    jw.add_bool("ok", false);
++                    jw.add_string("status", "fail");
++                    jw.add_string("exception_msg",
++                                  "empty key in keypair");
++                    fail_count++;
++                } else {
++                    jw.add_bool("ok", true);
++                    jw.add_string("status", "pass");
++                    jw.add_raw("serialized_outputs",
++                               "{\"public_key\":\"" + json_escape(pub) +
++                                 "\",\"secret_key\":\"" + json_escape(sec) +
++                                 "\"}");
++                    pass_count++;
++                }
++            } else if (action == "curve_public") {
++                // curve_public(secret_key)
++                std::string secret_key =
++                    parse_json_string(line, "secret_key");
++                std::string public_key = zmq::curve_public(secret_key);
++                // Check expected behavior
++                std::string expected_behavior =
++                    parse_json_string(line, "expected_behavior");
++                std::string check =
++                    parse_json_string(line, "check");
++
++                if (check == "exact_string") {
++                    std::string expected_pub =
++                        parse_json_string(line, "expected_public_key");
++                    if (public_key == expected_pub) {
++                        jw.add_bool("ok", true);
++                        jw.add_string("status", "pass");
++                        jw.add_raw("serialized_outputs",
++                                   "{\"public_key\":\"" +
++                                     json_escape(public_key) + "\"}");
++                        pass_count++;
++                    } else {
++                        jw.add_bool("ok", false);
++                        jw.add_string("status", "fail");
++                        jw.add_string("exception_msg",
++                                      "public key mismatch: got " +
++                                        public_key + " expected " +
++                                        expected_pub);
++                        fail_count++;
++                    }
++                } else if (check == "throws_exception") {
++                    // We got here without exception - that's a failure
++                    jw.add_bool("ok", false);
++                    jw.add_string("status", "fail");
++                    jw.add_string("exception_msg",
++                                  "expected exception but got public_key=" +
++                                    public_key);
++                    fail_count++;
++                } else {
++                    jw.add_bool("ok", true);
++                    jw.add_string("status", "pass");
++                    jw.add_raw("serialized_outputs",
++                               "{\"public_key\":\"" +
++                                 json_escape(public_key) + "\"}");
++                    pass_count++;
++                }
++            } else if (action == "z85_encode") {
++                // z85_encode(data)
++                std::vector<int> data_ints =
++                    parse_json_int_array(line, "data");
++                std::vector<uint8_t> data;
++                for (int v : data_ints)
++                    data.push_back(static_cast<uint8_t>(v));
++                std::string encoded = zmq::z85_encode(data);
++
++                std::string check = parse_json_string(line, "check");
++                if (check == "exact_string") {
++                    std::string expected =
++                        parse_json_string(line, "expected_encoded");
++                    if (encoded == expected) {
++                        jw.add_bool("ok", true);
++                        jw.add_string("status", "pass");
++                        jw.add_raw("serialized_outputs",
++                                   "{\"encoded\":\"" +
++                                     json_escape(encoded) + "\"}");
++                        pass_count++;
++                    } else {
++                        jw.add_bool("ok", false);
++                        jw.add_string("status", "fail");
++                        jw.add_string("exception_msg",
++                                      "encoded mismatch: got " + encoded +
++                                        " expected " + expected);
++                        fail_count++;
++                    }
++                } else if (check == "non_empty_string") {
++                    if (!encoded.empty()) {
++                        jw.add_bool("ok", true);
++                        jw.add_string("status", "pass");
++                        jw.add_raw("serialized_outputs",
++                                   "{\"encoded\":\"" +
++                                     json_escape(encoded) +
++                                     "\",\"encoded_length\":" +
++                                     std::to_string(encoded.size()) + "}");
++                        pass_count++;
++                    } else {
++                        jw.add_bool("ok", false);
++                        jw.add_string("status", "fail");
++                        jw.add_string("exception_msg",
++                                      "encoded string is empty");
++                        fail_count++;
++                    }
++                } else if (check == "throws_exception") {
++                    jw.add_bool("ok", false);
++                    jw.add_string("status", "fail");
++                    jw.add_string("exception_msg",
++                                  "expected exception but got encoded=" +
++                                    encoded);
++                    fail_count++;
++                } else {
++                    jw.add_bool("ok", true);
++                    jw.add_string("status", "pass");
++                    jw.add_raw("serialized_outputs",
++                               "{\"encoded\":\"" +
++                                 json_escape(encoded) + "\"}");
++                    pass_count++;
++                }
++            } else if (action == "z85_decode") {
++                // z85_decode(encoded)
++                std::string encoded =
++                    parse_json_string(line, "encoded");
++                auto decoded = zmq::z85_decode(encoded);
++
++                std::string check = parse_json_string(line, "check");
++                if (check == "exact_data") {
++                    std::vector<int> expected_ints =
++                        parse_json_int_array(line, "expected_decoded");
++                    bool match = (decoded.size() == expected_ints.size());
++                    if (match) {
++                        for (size_t i = 0; i < decoded.size(); ++i) {
++                            if (decoded[i] !=
++                                static_cast<uint8_t>(expected_ints[i])) {
++                                match = false;
++                                break;
++                            }
++                        }
++                    }
++                    if (match) {
++                        jw.add_bool("ok", true);
++                        jw.add_string("status", "pass");
++                        std::string data_json = "[";
++                        for (size_t i = 0; i < decoded.size(); ++i) {
++                            if (i > 0)
++                                data_json += ",";
++                            data_json += std::to_string(decoded[i]);
++                        }
++                        data_json += "]";
++                        jw.add_raw("serialized_outputs",
++                                   "{\"decoded\":" + data_json + "}");
++                        pass_count++;
++                    } else {
++                        jw.add_bool("ok", false);
++                        jw.add_string("status", "fail");
++                        jw.add_string("exception_msg",
++                                      "decoded data mismatch");
++                        fail_count++;
++                    }
++                } else if (check == "non_empty_data") {
++                    if (!decoded.empty()) {
++                        jw.add_bool("ok", true);
++                        jw.add_string("status", "pass");
++                        std::string data_json = "[";
++                        for (size_t i = 0; i < decoded.size(); ++i) {
++                            if (i > 0)
++                                data_json += ",";
++                            data_json += std::to_string(decoded[i]);
++                        }
++                        data_json += "]";
++                        jw.add_raw("serialized_outputs",
++                                   "{\"decoded\":" + data_json + "}");
++                        pass_count++;
++                    } else {
++                        jw.add_bool("ok", false);
++                        jw.add_string("status", "fail");
++                        jw.add_string("exception_msg",
++                                      "decoded data is empty");
++                        fail_count++;
++                    }
++                } else if (check == "throws_exception") {
++                    jw.add_bool("ok", false);
++                    jw.add_string("status", "fail");
++                    jw.add_string("exception_msg",
++                                  "expected exception but got decoded data");
++                    fail_count++;
++                } else {
++                    jw.add_bool("ok", true);
++                    jw.add_string("status", "pass");
++                    pass_count++;
++                }
++            } else if (action == "z85_roundtrip") {
++                // z85_decode(z85_encode(data)) == data
++                std::vector<int> data_ints =
++                    parse_json_int_array(line, "data");
++                std::vector<uint8_t> data;
++                for (int v : data_ints)
++                    data.push_back(static_cast<uint8_t>(v));
++
++                std::string encoded = zmq::z85_encode(data);
++                auto decoded = zmq::z85_decode(encoded);
++
++                bool match = (decoded.size() == data.size());
++                if (match) {
++                    for (size_t i = 0; i < data.size(); ++i) {
++                        if (decoded[i] != data[i]) {
++                            match = false;
++                            break;
++                        }
++                    }
++                }
++                if (match) {
++                    jw.add_bool("ok", true);
++                    jw.add_string("status", "pass");
++                    std::string data_json = "[";
++                    for (size_t i = 0; i < data.size(); ++i) {
++                        if (i > 0)
++                            data_json += ",";
++                        data_json += std::to_string(data[i]);
++                    }
++                    data_json += "]";
++                    jw.add_raw("serialized_outputs",
++                               "{\"original\":" + data_json +
++                                 ",\"roundtrip\":\"match\"}");
++                    pass_count++;
++                } else {
++                    jw.add_bool("ok", false);
++                    jw.add_string("status", "fail");
++                    jw.add_string("exception_msg",
++                                  "round-trip mismatch: encode/decode "
++                                  "did not return original data");
++                    fail_count++;
++                }
++            } else if (action == "curve_keypair_roundtrip") {
++                // curve_public(curve_keypair().second) ==
++                // curve_keypair().first
++                auto keys = zmq::curve_keypair();
++                std::string pub_from_keypair = keys.first;
++                std::string secret = keys.second;
++
++                std::string pub_from_public =
++                    zmq::curve_public(secret);
++
++                if (pub_from_keypair == pub_from_public) {
++                    jw.add_bool("ok", true);
++                    jw.add_string("status", "pass");
++                    jw.add_raw("serialized_outputs",
++                               "{\"public_key\":\"" +
++                                 json_escape(pub_from_keypair) +
++                                 "\",\"roundtrip\":\"match\"}");
++                    pass_count++;
++                } else {
++                    jw.add_bool("ok", false);
++                    jw.add_string("status", "fail");
++                    jw.add_string("exception_msg",
++                                  "keypair round-trip mismatch: "
++                                  "curve_public(secret)=" +
++                                    pub_from_public +
++                                    " != curve_keypair().first=" +
++                                    pub_from_keypair);
++                    fail_count++;
++                }
++            } else {
++                jw.add_bool("ok", false);
++                jw.add_string("status", "error");
++                jw.add_string("exception_msg",
++                              "unknown action: " + action);
++                error_count++;
++            }
++        } catch (const zmq::error_t &e) {
++            // Expected exception for error cases
++            std::string check = parse_json_string(line, "check");
++            if (check == "throws_exception") {
++                jw.add_bool("ok", true);
++                jw.add_string("status", "pass");
++                jw.add_string("exception_type", "zmq::error_t");
++                jw.add_int("exception_errno", e.num());
++                jw.add_string("exception_msg", e.what());
++                pass_count++;
++            } else {
++                jw.add_bool("ok", false);
++                jw.add_string("status", "error");
++                jw.add_string("exception_type", "zmq::error_t");
++                jw.add_int("exception_errno", e.num());
++                jw.add_string("exception_msg", e.what());
++                error_count++;
++            }
++        } catch (const std::exception &e) {
++            std::string check = parse_json_string(line, "check");
++            if (check == "throws_exception") {
++                jw.add_bool("ok", true);
++                jw.add_string("status", "pass");
++                jw.add_string("exception_type", "std::exception");
++                jw.add_string("exception_msg", e.what());
++                pass_count++;
++            } else {
++                jw.add_bool("ok", false);
++                jw.add_string("status", "error");
++                jw.add_string("exception_type", "std::exception");
++                jw.add_string("exception_msg", e.what());
++                error_count++;
++            }
++        }
++
++        ofs << jw.str() << "\n";
++        case_index++;
++    }
++
++    ofs.close();
++
++    // Print summary to stderr
++    std::cerr << "BRATA replay complete: " << case_index << " cases, "
++              << pass_count << " pass, " << fail_count << " fail, "
++              << error_count << " error" << std::endl;
++
++    // Return non-zero if any failures or errors
++    return (fail_count > 0 || error_count > 0) ? 1 : 0;
++}

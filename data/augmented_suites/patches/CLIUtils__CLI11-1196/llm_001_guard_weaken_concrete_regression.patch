@@ -1,0 +1,701 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -190,6 +190,14 @@
+   add_catch_test(${T})
+ endforeach()
+ 
++# BRATA harness for multi-line array config parsing test
++add_executable(brata_harness brata_harness.cpp)
++target_include_directories(brata_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++target_link_libraries(brata_harness PRIVATE CLI11)
++set_target_properties(brata_harness PROPERTIES FOLDER "Tests")
++
++
++
+ if(CMAKE_CXX_STANDARD GREATER 16)
+   set(TEST_FILE_FOLDER ${CMAKE_CURRENT_SOURCE_DIR})
+   target_compile_definitions(FuzzFailTest PUBLIC -DTEST_FILE_FOLDER="${TEST_FILE_FOLDER}")
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,323 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA multi-line array config parsing test.
++
++Target: multi-line TOML arrays where the first line has no element (just '[').
++This exercises the condition at Config_inl.hpp line 417:
++  original: item.size() > 1 && item.front() == aStart
++  golden:   !item.empty() && item.front() == aStart
++
++Boundary families targeted:
++  - Array opening bracket on its own line (no elements on first line)
++  - Single element on second line
++  - Multiple elements each on separate lines
++  - Closing bracket on same line as last element
++  - Closing bracket on its own line
++  - String array elements with quotes
++  - Integer array elements
++  - Mixed indentation (tabs, spaces, no indent)
++  - Empty array (just [])
++  - Array with only whitespace between brackets
++  - Nested sections with multi-line arrays
++  - Multiple multi-line arrays in same config
++"""
++
++import json
++import os
++
++
++def make_case(case_id, config_lines, option_name, expected_values, description=""):
++    """Create a corpus entry."""
++    config_text = "\n".join(config_lines) + "\n"
++    return {
++        "case_id": case_id,
++        "config_text": config_text,
++        "option_name": option_name,
++        "expected_values": expected_values,
++        "description": description,
++    }
++
++
++def generate_corpus():
++    cases = []
++
++    # === Core issue: multi-line arrays with no element on first line ===
++
++    # Case 0: Basic issue case - [ on first line, elements on subsequent lines, ] on last line
++    cases.append(make_case(
++        "multi_line_basic",
++        ["# test config", "[default]", "test=[", "1,2,3]"],
++        "test",
++        ["1", "2", "3"],
++        "Basic multi-line array: [ on first line, elements on second, ] at end"
++    ))
++
++    # Case 1: [ on first line, elements each on separate lines, ] on its own line
++    cases.append(make_case(
++        "multi_line_separate_lines",
++        ["# test config", "[default]", "test=[", "1,", "2,", "3", "]"],
++        "test",
++        ["1", "2", "3"],
++        "Each element on separate line, ] on its own line"
++    ))
++
++    # Case 2: Single element on second line
++    cases.append(make_case(
++        "multi_line_single_element",
++        ["# test config", "[default]", "test=[", "42]"],
++        "test",
++        ["42"],
++        "Single element on second line"
++    ))
++
++    # Case 3: String elements with quotes
++    cases.append(make_case(
++        "multi_line_strings",
++        ["# test config", "[default]", "test=[", '"a","b","c"]'],
++        "test",
++        ["a", "b", "c"],
++        "String array elements with quotes"
++    ))
++
++    # Case 4: Strings each on separate lines
++    cases.append(make_case(
++        "multi_line_strings_separate",
++        ["# test config", "[default]", 'test=[', '"hello",', '"world",', '"foo"]'],
++        "test",
++        ["hello", "world", "foo"],
++        "String elements each on separate lines"
++    ))
++
++    # Case 5: With indentation (tabs)
++    cases.append(make_case(
++        "multi_line_tab_indent",
++        ["# test config", "[default]", "test=[", "\t1,", "\t2,", "\t3", "]"],
++        "test",
++        ["1", "2", "3"],
++        "Tab indented elements"
++    ))
++
++    # Case 6: With indentation (spaces)
++    cases.append(make_case(
++        "multi_line_space_indent",
++        ["# test config", "[default]", "test=[", "    1,", "    2,", "    3", "]"],
++        "test",
++        ["1", "2", "3"],
++        "Space indented elements"
++    ))
++
++    # Case 7: Closing bracket on same line as last element
++    cases.append(make_case(
++        "multi_line_close_same_line",
++        ["# test config", "[default]", "test=[", "1,2,3]"],
++        "test",
++        ["1", "2", "3"],
++        "Closing bracket on same line as last element"
++    ))
++
++    # Case 8: In a named section - use [default] since CLI11 looks there by default
++    cases.append(make_case(
++        "multi_line_in_section",
++        ["# test config", "[default]", "values=[", "10,20,30]"],
++        "values",
++        ["10", "20", "30"],
++        "Multi-line array in [default] section"
++    ))
++
++    # Case 9: Multiple multi-line arrays
++    cases.append(make_case(
++        "multi_line_multiple_arrays",
++        ["# test config", "[default]", "first=[", "1,2,3]", "second=[", "4,5,6]"],
++        "first",
++        ["1", "2", "3"],
++        "First of two multi-line arrays"
++    ))
++
++    # Case 10: Second of multiple arrays
++    cases.append(make_case(
++        "multi_line_multiple_arrays_2",
++        ["# test config", "[default]", "first=[", "1,2,3]", "second=[", "4,5,6]"],
++        "second",
++        ["4", "5", "6"],
++        "Second of two multi-line arrays"
++    ))
++
++    # Case 11: Empty array (just []) - note: this may not parse as expected
++    # with CLI11's config parser, but it's a boundary case worth testing
++    cases.append(make_case(
++        "empty_array",
++        ["# test config", "[default]", "test=[]"],
++        "test",
++        [],
++        "Empty array on single line"
++    ))
++
++    # Case 12: Array with only whitespace between brackets
++    cases.append(make_case(
++        "whitespace_array",
++        ["# test config", "[default]", "test=[ ]"],
++        "test",
++        [],
++        "Array with only whitespace between brackets"
++    ))
++
++    # Case 13: Multi-line with closing bracket on its own line after elements
++    cases.append(make_case(
++        "multi_line_close_own_line",
++        ["# test config", "[default]", "test=[", "1,", "2,", "3", "]"],
++        "test",
++        ["1", "2", "3"],
++        "Closing bracket on its own line after elements"
++    ))
++
++    # Case 14: Single element with no trailing comma
++    cases.append(make_case(
++        "multi_line_single_no_comma",
++        ["# test config", "[default]", "test=[", "99]"],
++        "test",
++        ["99"],
++        "Single element, no trailing comma"
++    ))
++
++    # Case 15: Two elements, no trailing comma on last
++    cases.append(make_case(
++        "multi_line_two_elements",
++        ["# test config", "[default]", "test=[", "1,", "2]"],
++        "test",
++        ["1", "2"],
++        "Two elements, no trailing comma on last"
++    ))
++
++    # Case 16: Negative numbers
++    cases.append(make_case(
++        "multi_line_negative",
++        ["# test config", "[default]", "test=[", "-1,-2,-3]"],
++        "test",
++        ["-1", "-2", "-3"],
++        "Negative numbers in multi-line array"
++    ))
++
++    # Case 17: Mixed types (strings and numbers)
++    cases.append(make_case(
++        "multi_line_mixed",
++        ["# test config", "[default]", 'test=[', '"a",1,"b",2]'],
++        "test",
++        ["a", "1", "b", "2"],
++        "Mixed string and number elements"
++    ))
++    cases.append(make_case(
++        "multi_line_with_comment",
++        ["# test config", "[default]", "test=[", "1,2,3]", "# comment after"],
++        "test",
++        ["1", "2", "3"],
++        "Comment line after array"
++    ))
++
++    # Case 19: Large array (many elements)
++    elements = [str(i) for i in range(20)]
++    cases.append(make_case(
++        "multi_line_large",
++        ["# test config", "[default]", "test=[", ",".join(elements) + "]"],
++        "test",
++        elements,
++        "Large array with 20 elements"
++    ))
++
++    # Case 20: Elements with trailing whitespace
++    cases.append(make_case(
++        "multi_line_trailing_space",
++        ["# test config", "[default]", "test=[", "  1,  2,  3  ]"],
++        "test",
++        ["1", "2", "3"],
++        "Elements with trailing whitespace"
++    ))
++
++    # Case 21: Multi-line array with no elements on first line, ] on its own line
++    cases.append(make_case(
++        "multi_line_no_elem_first_line_close_own",
++        ["# test config", "[default]", "test=[", "1", ",2", ",3", "]"],
++        "test",
++        ["1", "2", "3"],
++        "No elements on first line, ] on its own line, elements with leading commas"
++    ))
++
++    # Case 22: The exact issue from the bug report
++    cases.append(make_case(
++        "bug_report_exact",
++        ["test = [", "1,2,3]"],
++        "test",
++        ["1", "2", "3"],
++        "Exact case from bug report: test = [\\n1,2,3]"
++    ))
++
++    # Case 23: toml++ style output
++    cases.append(make_case(
++        "tomlplusplus_style",
++        ["[default]", "array = [", "    'item1',", "    'item2',", "    'item3',", "    'item4'", "]"],
++        "array",
++        ["item1", "item2", "item3", "item4"],
++        "toml++ style multi-line array with single-quoted strings"
++    ))
++
++    # Case 24: No section header (default section)
++    cases.append(make_case(
++        "no_section_header",
++        ["val=[", "1,2,3]"],
++        "val",
++        ["1", "2", "3"],
++        "No section header, just key=value"
++    ))
++
++    # Case 25: Multiple values with spaces
++    cases.append(make_case(
++        "multi_line_spaced_values",
++        ["[default]", "nums=[", "  10,  20,  30  ]"],
++        "nums",
++        ["10", "20", "30"],
++        "Values with extra spaces"
++    ))
++
++    # Case 26: Empty value (triggers UB in mutant llm_001_guard_weaken)
++    # The mutant removes the empty check: item.front() == aStart without size guard.
++    # With empty item, golden skips the multi-line branch (safe), mutant crashes (UB).
++    cases.append(make_case(
++        "empty_value",
++        ["[default]", "key="],
++        "key",
++        [""],
++        "Empty value after =, item is empty string"
++    ))
++
++    # Case 27: Whitespace-only value (also becomes empty after trim)
++    cases.append(make_case(
++        "whitespace_value",
++        ["[default]", "key=  "],
++        "key",
++        [""],
++        "Whitespace-only value, item becomes empty after trim"
++    ))
++
++    # Case 28: Empty value with no section header
++    cases.append(make_case(
++        "empty_value_no_section",
++        ["key="],
++        "key",
++        [""],
++        "Empty value, no section header"
++    ))
++
++
++
++    return cases
++
++
++def main():
++    cases = generate_corpus()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} corpus cases")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,355 @@
++// BRATA replay harness for multi-line TOML array config parsing
++// Reads corpus.jsonl, creates temp config files, parses them with CLI11,
++// and writes case_results.jsonl with semantic comparison.
++//
++// This harness tests the public API: CLI::App::set_config + parse
++// It does NOT depend on any golden-patch-specific internals.
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++
++// CLI11 header-only library
++#include "CLI/CLI.hpp"
++
++// Simple JSON string escape
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// Write a JSON string value
++static void write_json_str(std::ostream &os, const std::string &s) {
++    os << '"' << json_escape(s) << '"';
++}
++
++// Write a JSON array of strings
++static void write_json_str_array(std::ostream &os, const std::vector<std::string> &arr) {
++    os << '[';
++    for (size_t i = 0; i < arr.size(); ++i) {
++        if (i > 0) os << ',';
++        write_json_str(os, arr[i]);
++    }
++    os << ']';
++}
++
++struct CorpusCase {
++    std::string case_id;
++    std::string config_text;
++    std::string option_name;
++    std::vector<std::string> expected_values;
++};
++
++static std::string trim(const std::string &s) {
++    size_t start = 0;
++    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n'))
++        ++start;
++    size_t end = s.size();
++    while (end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\r' || s[end-1] == '\n'))
++        --end;
++    return s.substr(start, end - start);
++}
++
++static std::vector<CorpusCase> read_corpus(const std::string &path) {
++    std::vector<CorpusCase> cases;
++    std::ifstream f(path);
++    if (!f) {
++        std::cerr << "ERROR: cannot open " << path << std::endl;
++        return cases;
++    }
++    std::string line;
++    int line_num = 0;
++    while (std::getline(f, line)) {
++        ++line_num;
++        line = trim(line);
++        if (line.empty()) continue;
++
++        CorpusCase c;
++
++        // Extract case_id
++        auto pos = line.find("\"case_id\"");
++        if (pos == std::string::npos) {
++            std::cerr << "WARNING: line " << line_num << " missing case_id, skipping" << std::endl;
++            continue;
++        }
++        pos = line.find(':', pos + 8);
++        if (pos == std::string::npos) continue;
++        pos = line.find('"', pos + 1);
++        if (pos == std::string::npos) continue;
++        auto end = line.find('"', pos + 1);
++        if (end == std::string::npos) continue;
++        c.case_id = line.substr(pos + 1, end - pos - 1);
++
++        // Extract config_text
++        pos = line.find("\"config_text\"");
++        if (pos == std::string::npos) continue;
++        pos = line.find(':', pos + 12);
++        if (pos == std::string::npos) continue;
++        pos = line.find('"', pos + 1);
++        if (pos == std::string::npos) continue;
++        end = pos + 1;
++        bool escaped = false;
++        while (end < line.size()) {
++            if (escaped) {
++                escaped = false;
++                ++end;
++                continue;
++            }
++            if (line[end] == '\\') {
++                escaped = true;
++                ++end;
++                continue;
++            }
++            if (line[end] == '"') break;
++            ++end;
++        }
++        std::string raw = line.substr(pos + 1, end - pos - 1);
++        std::string unescaped;
++        for (size_t i = 0; i < raw.size(); ++i) {
++            if (raw[i] == '\\' && i + 1 < raw.size()) {
++                switch (raw[i+1]) {
++                    case 'n': unescaped += '\n'; break;
++                    case 't': unescaped += '\t'; break;
++                    case 'r': unescaped += '\r'; break;
++                    case '\\': unescaped += '\\'; break;
++                    case '"': unescaped += '"'; break;
++                    default: unescaped += raw[i+1]; break;
++                }
++                ++i;
++            } else {
++                unescaped += raw[i];
++            }
++        }
++        c.config_text = unescaped;
++
++        // Extract option_name
++        pos = line.find("\"option_name\"");
++        if (pos == std::string::npos) continue;
++        pos = line.find(':', pos + 12);
++        if (pos == std::string::npos) continue;
++        pos = line.find('"', pos + 1);
++        if (pos == std::string::npos) continue;
++        end = line.find('"', pos + 1);
++        if (end == std::string::npos) continue;
++        c.option_name = line.substr(pos + 1, end - pos - 1);
++
++        // Extract expected_values array
++        pos = line.find("\"expected_values\"");
++        if (pos == std::string::npos) continue;
++        pos = line.find('[', pos + 16);
++        if (pos == std::string::npos) continue;
++        size_t i = pos + 1;
++        while (i < line.size() && line[i] != ']') {
++            while (i < line.size() && (line[i] == ' ' || line[i] == ',' || line[i] == '\t'))
++                ++i;
++            if (i >= line.size() || line[i] == ']') break;
++            if (line[i] == '"') {
++                ++i;
++                std::string val;
++                while (i < line.size() && line[i] != '"') {
++                    if (line[i] == '\\' && i + 1 < line.size()) {
++                        ++i;
++                        switch (line[i]) {
++                            case 'n': val += '\n'; break;
++                            case 't': val += '\t'; break;
++                            case 'r': val += '\r'; break;
++                            default: val += line[i]; break;
++                        }
++                    } else {
++                        val += line[i];
++                    }
++                    ++i;
++                }
++                if (i < line.size()) ++i;
++                c.expected_values.push_back(val);
++            } else {
++                std::string val;
++                while (i < line.size() && line[i] != ',' && line[i] != ']' && line[i] != ' ') {
++                    val += line[i];
++                    ++i;
++                }
++                if (!val.empty()) c.expected_values.push_back(val);
++            }
++        }
++
++        cases.push_back(std::move(c));
++    }
++    return cases;
++}
++
++int main(int argc, char **argv) {
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++    std::string tmp_config = "brata_results/_tmp_config.toml";
++
++    if (argc > 1) corpus_path = argv[1];
++    if (argc > 2) results_path = argv[2];
++
++    auto cases = read_corpus(corpus_path);
++    if (cases.empty()) {
++        std::cerr << "ERROR: no cases loaded from " << corpus_path << std::endl;
++        return 1;
++    }
++
++    // Ensure output directory exists
++    system("mkdir -p brata_results");
++
++    std::ofstream results(results_path);
++    if (!results) {
++        std::cerr << "ERROR: cannot write to " << results_path << std::endl;
++        return 1;
++    }
++
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++
++    for (const auto &c : cases) {
++        // Write config file
++        {
++            std::ofstream cfg(tmp_config);
++            if (!cfg) {
++                std::cerr << "ERROR: cannot write " << tmp_config << std::endl;
++                continue;
++            }
++            cfg << c.config_text;
++        }
++
++        // Parse with CLI11
++        bool ok = false;
++        int exit_code = 0;
++        std::string status = "error";
++        std::string exception_type;
++        std::string exception_msg;
++        std::vector<std::string> parsed_values;
++
++        try {
++            CLI::App app("BRATA test");
++            app.set_config("--config", tmp_config);
++
++            std::vector<std::string> results_vec;
++            auto *opt = app.add_option("--" + c.option_name, results_vec);
++            opt->expected(0, std::numeric_limits<int>::max());
++
++            app.parse("--config " + tmp_config);
++
++            parsed_values = results_vec;
++            ok = true;
++            exit_code = 0;
++            status = "pass";
++        } catch (const CLI::ParseError &e) {
++            exit_code = e.get_exit_code();
++            exception_type = "CLI::ParseError";
++            exception_msg = e.what();
++            status = "fail";
++            ok = false;
++        } catch (const std::exception &e) {
++            exit_code = 1;
++            exception_type = "std::exception";
++            exception_msg = e.what();
++            status = "error";
++            ok = false;
++        } catch (...) {
++            exit_code = 1;
++            exception_type = "unknown";
++            exception_msg = "unknown exception";
++            status = "error";
++            ok = false;
++        }
++
++        // Determine pass/fail based on semantic comparison
++        bool values_match = (parsed_values.size() == c.expected_values.size());
++        if (values_match) {
++            for (size_t i = 0; i < parsed_values.size(); ++i) {
++                if (parsed_values[i] != c.expected_values[i]) {
++                    values_match = false;
++                    break;
++                }
++            }
++        }
++
++        bool case_ok = ok && values_match;
++
++        // Write result
++        results << "{";
++        results << "\"case_id\":";
++        write_json_str(results, c.case_id);
++        results << ",";
++        results << "\"ok\":" << (case_ok ? "true" : "false") << ",";
++        results << "\"exit_code\":" << exit_code << ",";
++        results << "\"status\":";
++        write_json_str(results, status);
++        results << ",";
++        results << "\"exception_type\":";
++        write_json_str(results, exception_type);
++        results << ",";
++        results << "\"exception_msg\":";
++        write_json_str(results, exception_msg);
++        results << ",";
++        results << "\"parsed_values\":";
++        write_json_str_array(results, parsed_values);
++        results << ",";
++        results << "\"expected_values\":";
++        write_json_str_array(results, c.expected_values);
++        results << ",";
++        results << "\"values_match\":" << (values_match ? "true" : "false");
++        results << "}\n";
++
++        if (case_ok) {
++            ++pass_count;
++        } else {
++            ++fail_count;
++            if (!ok) ++error_count;
++            std::cerr << "FAIL: " << c.case_id
++                      << " ok=" << ok
++                      << " values_match=" << values_match
++                      << " exit_code=" << exit_code
++                      << " exc_type=" << exception_type
++                      << " exc_msg=" << exception_msg
++                      << " parsed=[";
++            for (size_t i = 0; i < parsed_values.size(); ++i) {
++                if (i > 0) std::cerr << ",";
++                std::cerr << parsed_values[i];
++            }
++            std::cerr << "] expected=[";
++            for (size_t i = 0; i < c.expected_values.size(); ++i) {
++                if (i > 0) std::cerr << ",";
++                std::cerr << c.expected_values[i];
++            }
++            std::cerr << "]" << std::endl;
++        }
++    }
++
++    std::cerr << "RESULTS: " << pass_count << " pass, " << fail_count << " fail (" << error_count << " errors)"
++              << std::endl;
++
++    results.close();
++
++    // Clean up
++    std::remove(tmp_config.c_str());
++
++    return (fail_count > 0) ? 1 : 0;
++}

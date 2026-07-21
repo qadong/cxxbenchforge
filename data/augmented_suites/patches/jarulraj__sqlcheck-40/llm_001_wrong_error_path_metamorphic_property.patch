@@ -1,0 +1,505 @@
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,313 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for sqlcheck GetTableName semantic differential testing.
++
++Generation mode: seed_mutation
++We take the known issue seed (CREATE TABLE t0(c0 INT);) and mutate across
++boundary families targeting whitespace configurations, table name variations,
++and edge cases that exercise GetTableName().
++
++Key targets:
++  - llm_001_wrong_error_path: replaces GetTableName() with "" in
++    CheckRecursiveDependency, causing it to always return early.
++    We add cases with self-referencing foreign keys to expose this.
++"""
++
++import json
++import os
++import random
++
++random.seed(42)
++
++CORPUS_PATH = os.environ.get(
++    "BRATA_CORPUS_DIR", "/home/sqlcheck/brata_corpus"
++)
++CORPUS_FILE = os.path.join(CORPUS_PATH, "corpus.jsonl")
++
++
++def make_case(case_id, sql_statement, description):
++    """Create a corpus entry."""
++    return {
++        "case_id": case_id,
++        "sql_statement": sql_statement,
++        "description": description,
++    }
++
++
++def generate_corpus():
++    cases = []
++
++    # ============================================================
++    # Boundary Family 1: Whitespace between table name and '('
++    # ============================================================
++    # The original bug: no space before '('
++    cases.append(make_case(
++        "no_space_before_paren_single_col",
++        "CREATE TABLE t0(c0 INT);",
++        "No space between table name and opening paren (original bug trigger)"
++    ))
++    cases.append(make_case(
++        "no_space_before_paren_multi_col",
++        "CREATE TABLE t0(c0 INT, c1 VARCHAR(10), c2 FLOAT);",
++        "No space before paren, multiple columns"
++    ))
++    cases.append(make_case(
++        "no_space_before_paren_single_char_name",
++        "CREATE TABLE t(c INT);",
++        "No space before paren, single-char table name"
++    ))
++    cases.append(make_case(
++        "no_space_before_paren_underscore_name",
++        "CREATE TABLE my_table(col1 INT);",
++        "No space before paren, underscore in table name"
++    ))
++    cases.append(make_case(
++        "no_space_before_paren_long_name",
++        "CREATE TABLE very_long_table_name_123(column_a INT);",
++        "No space before paren, long table name"
++    ))
++
++    # Space before '(' (normal case, should always work)
++    cases.append(make_case(
++        "space_before_paren_single_col",
++        "CREATE TABLE t0 (c0 INT);",
++        "Single space between table name and paren (normal case)"
++    ))
++    cases.append(make_case(
++        "space_before_paren_multi_col",
++        "CREATE TABLE t0 (c0 INT, c1 VARCHAR(10));",
++        "Space before paren, multiple columns"
++    ))
++    cases.append(make_case(
++        "space_before_paren_single_char_name",
++        "CREATE TABLE t (c INT);",
++        "Space before paren, single-char table name"
++    ))
++
++    # Multiple spaces before '('
++    cases.append(make_case(
++        "multi_space_before_paren",
++        "CREATE TABLE t0  (c0 INT);",
++        "Two spaces between table name and paren"
++    ))
++    cases.append(make_case(
++        "many_spaces_before_paren",
++        "CREATE TABLE t0     (c0 INT);",
++        "Five spaces between table name and paren"
++    ))
++
++    # Tab before '('
++    cases.append(make_case(
++        "tab_before_paren",
++        "CREATE TABLE t0\t(c0 INT);",
++        "Tab between table name and paren"
++    ))
++
++    # ============================================================
++    # Boundary Family 2: Whitespace between TABLE keyword and table name
++    # ============================================================
++    cases.append(make_case(
++        "multi_space_after_table",
++        "CREATE TABLE  t0 (c0 INT);",
++        "Two spaces between TABLE and table name"
++    ))
++    cases.append(make_case(
++        "many_spaces_after_table",
++        "CREATE TABLE     t0 (c0 INT);",
++        "Five spaces between TABLE and table name"
++    ))
++    cases.append(make_case(
++        "tab_after_table",
++        "CREATE TABLE\tt0 (c0 INT);",
++        "Tab between TABLE and table name"
++    ))
++
++    # ============================================================
++    # Boundary Family 3: Leading/trailing whitespace
++    # ============================================================
++    cases.append(make_case(
++        "leading_spaces",
++        "  CREATE TABLE t0 (c0 INT);",
++        "Leading spaces before CREATE"
++    ))
++    cases.append(make_case(
++        "trailing_spaces",
++        "CREATE TABLE t0 (c0 INT);   ",
++        "Trailing spaces after semicolon"
++    ))
++    cases.append(make_case(
++        "leading_and_trailing",
++        "   CREATE TABLE t0 (c0 INT);   ",
++        "Leading and trailing spaces"
++    ))
++
++    # ============================================================
++    # Boundary Family 4: Combined no-space + various table names
++    # ============================================================
++    cases.append(make_case(
++        "no_space_numeric_name",
++        "CREATE TABLE t123(c0 INT);",
++        "No space before paren, numeric table name suffix"
++    ))
++    cases.append(make_case(
++        "no_space_mixed_case",
++        "CREATE TABLE MyTable(c0 INT);",
++        "No space before paren, mixed case table name"
++    ))
++    cases.append(make_case(
++        "no_space_all_caps",
++        "CREATE TABLE ALLCAPS(c0 INT);",
++        "No space before paren, all caps table name"
++    ))
++
++    # ============================================================
++    # Boundary Family 5: Malformed / edge case inputs
++    # ============================================================
++    cases.append(make_case(
++        "no_table_name",
++        "CREATE TABLE (c0 INT);",
++        "Missing table name (CREATE TABLE (...))"
++    ))
++    cases.append(make_case(
++        "empty_after_create_table",
++        "CREATE TABLE ;",
++        "CREATE TABLE with nothing after"
++    ))
++    cases.append(make_case(
++        "not_create_statement",
++        "SELECT * FROM t0;",
++        "Not a CREATE TABLE statement"
++    ))
++    cases.append(make_case(
++        "empty_input",
++        "",
++        "Empty input"
++    ))
++    cases.append(make_case(
++        "whitespace_only",
++        "   ",
++        "Whitespace only input"
++    ))
++
++    # ============================================================
++    # Boundary Family 6: Multiple statements (delimiter-separated)
++    # ============================================================
++    cases.append(make_case(
++        "two_statements_no_space",
++        "CREATE TABLE t0(c0 INT); CREATE TABLE t1(c1 INT);",
++        "Two CREATE TABLE statements, both without space before paren"
++    ))
++    cases.append(make_case(
++        "mixed_whitespace_statements",
++        "CREATE TABLE t0(c0 INT); CREATE TABLE t1 (c1 INT);",
++        "Two statements: one without space, one with space"
++    ))
++
++    # ============================================================
++    # Boundary Family 7: Various column types and constraints
++    # ============================================================
++    cases.append(make_case(
++        "no_space_varchar",
++        "CREATE TABLE t0(name VARCHAR(100));",
++        "No space before paren, VARCHAR column"
++    ))
++    cases.append(make_case(
++        "no_space_multiple_types",
++        "CREATE TABLE t0(id INT, name VARCHAR(100), price DECIMAL(10,2), created DATE);",
++        "No space before paren, multiple column types"
++    ))
++    cases.append(make_case(
++        "no_space_with_constraints",
++        "CREATE TABLE t0(id INT PRIMARY KEY, name VARCHAR(100) NOT NULL);",
++        "No space before paren, with constraints"
++    ))
++    cases.append(make_case(
++        "no_space_with_default",
++        "CREATE TABLE t0(id INT DEFAULT 0, status BOOLEAN DEFAULT true);",
++        "No space before paren, with DEFAULT values"
++    ))
++
++    # ============================================================
++    # Boundary Family 8: Table names with special characters
++    # ============================================================
++    cases.append(make_case(
++        "no_space_underscore_prefix",
++        "CREATE TABLE _temp(c0 INT);",
++        "No space before paren, underscore-prefixed table name"
++    ))
++    cases.append(make_case(
++        "no_space_digits_only_name",
++        "CREATE TABLE t12345(c0 INT);",
++        "No space before paren, digits in table name"
++    ))
++
++    # ============================================================
++    # Boundary Family 9: Self-referencing foreign key (triggers
++    # CheckRecursiveDependency which uses GetTableName())
++    # Target: llm_001_wrong_error_path
++    # ============================================================
++    # These cases trigger CheckRecursiveDependency because they have
++    # a FOREIGN KEY that references the same table.
++    # Golden: GetTableName() returns the table name, pattern matches
++    # Candidate (llm_001): table_name = "", returns early, no pattern match
++    cases.append(make_case(
++        "recursive_dep_no_space",
++        "CREATE TABLE Comments(comment_id SERIAL PRIMARY KEY, parent_id BIGINT UNSIGNED, FOREIGN KEY (parent_id) REFERENCES Comments(comment_id));",
++        "Self-referencing FK, no space before paren - triggers CheckRecursiveDependency"
++    ))
++    cases.append(make_case(
++        "recursive_dep_with_space",
++        "CREATE TABLE Comments (comment_id SERIAL PRIMARY KEY, parent_id BIGINT UNSIGNED, FOREIGN KEY (parent_id) REFERENCES Comments(comment_id));",
++        "Self-referencing FK, with space before paren - triggers CheckRecursiveDependency"
++    ))
++    cases.append(make_case(
++        "recursive_dep_employees_no_space",
++        "CREATE TABLE Employees(emp_id INT PRIMARY KEY, manager_id INT, FOREIGN KEY (manager_id) REFERENCES Employees(emp_id));",
++        "Self-referencing FK in Employees table, no space before paren"
++    ))
++    cases.append(make_case(
++        "recursive_dep_categories_no_space",
++        "CREATE TABLE Categories(cat_id INT PRIMARY KEY, parent_cat_id INT, FOREIGN KEY (parent_cat_id) REFERENCES Categories(cat_id));",
++        "Self-referencing FK in Categories table, no space before paren"
++    ))
++
++    # ============================================================
++    # Boundary Family 10: Table name containing "attribute"
++    # (triggers CheckVariableAttribute which uses GetTableName())
++    # Target: llm_001_wrong_error_path
++    # ============================================================
++    cases.append(make_case(
++        "variable_attr_no_space",
++        "CREATE TABLE IssueAttributes(issue_id BIGINT UNSIGNED NOT NULL, attr_name VARCHAR(100) NOT NULL, attr_value VARCHAR(100), PRIMARY KEY (issue_id, attr_name));",
++        "Table name contains 'attribute', no space before paren - triggers CheckVariableAttribute"
++    ))
++    cases.append(make_case(
++        "variable_attr_with_space",
++        "CREATE TABLE IssueAttributes (issue_id BIGINT UNSIGNED NOT NULL, attr_name VARCHAR(100) NOT NULL, attr_value VARCHAR(100), PRIMARY KEY (issue_id, attr_name));",
++        "Table name contains 'attribute', with space before paren - triggers CheckVariableAttribute"
++    ))
++
++    # ============================================================
++    # Boundary Family 11: Combined recursive dep + no-space edge cases
++    # ============================================================
++    cases.append(make_case(
++        "recursive_dep_multi_space_after_table",
++        "CREATE TABLE  Comments(comment_id SERIAL PRIMARY KEY, parent_id BIGINT UNSIGNED, FOREIGN KEY (parent_id) REFERENCES Comments(comment_id));",
++        "Self-referencing FK, multiple spaces after TABLE keyword, no space before paren"
++    ))
++    cases.append(make_case(
++        "recursive_dep_leading_space",
++        "  CREATE TABLE Employees(emp_id INT PRIMARY KEY, manager_id INT, FOREIGN KEY (manager_id) REFERENCES Employees(emp_id));",
++        "Self-referencing FK with leading spaces, no space before paren"
++    ))
++
++    # Write corpus
++    os.makedirs(os.path.dirname(CORPUS_FILE), exist_ok=True)
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus cases to {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    generate_corpus()
+--- a/test/brata_replay.py
++++ b/test/brata_replay.py
+@@ -0,0 +1,186 @@
++#!/usr/bin/env python3
++"""BRATA replay harness for sqlcheck.
++
++Reads corpus.jsonl, runs sqlcheck on each SQL statement via stdin,
++captures exit code, stdout, stderr, and detects crashes.
++Writes case_results.jsonl with semantic oracle fields.
++
++The oracle captures:
++  - crash_detected: whether the process crashed (SIGABRT/free(): invalid pointer)
++  - pattern_count: total number of anti-patterns found
++  - pattern_titles: list of pattern titles detected (semantic signal)
++  - no_issues: whether "No issues found." was printed
++  - exit_code: process exit code
++
++This allows detecting the llm_001 mutant which replaces GetTableName() with ""
++in CheckRecursiveDependency, causing it to miss self-referencing FK patterns.
++"""
++
++import json
++import os
++import subprocess
++import sys
++import signal
++import re
++
++CORPUS_FILE = "/home/sqlcheck/brata_corpus/corpus.jsonl"
++RESULTS_FILE = "/home/sqlcheck/brata_results/case_results.jsonl"
++SQLCHECK_BIN = "/home/sqlcheck/build/bin/sqlcheck"
++
++
++def run_sqlcheck(sql_statement):
++    """Run sqlcheck with the given SQL statement via stdin.
++
++    Returns (exit_code, stdout_text, stderr_text, crashed)
++    """
++    try:
++        proc = subprocess.Popen(
++            [SQLCHECK_BIN],
++            stdin=subprocess.PIPE,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            preexec_fn=lambda: signal.signal(signal.SIGABRT, signal.SIG_DFL)
++        )
++        stdout_bytes, stderr_bytes = proc.communicate(
++            input=sql_statement.encode("utf-8"), timeout=10
++        )
++        stdout_text = stdout_bytes.decode("utf-8", errors="replace")
++        stderr_text = stderr_bytes.decode("utf-8", errors="replace")
++        return proc.returncode, stdout_text, stderr_text, False
++    except subprocess.TimeoutExpired:
++        proc.kill()
++        return -1, "", "TIMEOUT", True
++    except Exception as e:
++        return -1, "", str(e), True
++
++
++def has_crash_indicators(stdout, stderr):
++    """Check if output contains crash indicators."""
++    crash_phrases = [
++        "free(): invalid pointer",
++        "free(): invalid",
++        "Aborted",
++        "Segmentation fault",
++        "SIGABRT",
++        "SIGSEGV",
++        "double free",
++        "malloc():",
++        "corrupted",
++    ]
++    combined = stdout + "\n" + stderr
++    for phrase in crash_phrases:
++        if phrase.lower() in combined.lower():
++            return True
++    return False
++
++
++def extract_pattern_count(stdout):
++    """Extract the number of anti-patterns found from stdout."""
++    for line in stdout.split("\n"):
++        line = line.strip()
++        if line.startswith("All Anti-Patterns and Hints"):
++            parts = line.split("::")
++            if len(parts) >= 2:
++                try:
++                    return int(parts[1].strip())
++                except ValueError:
++                    pass
++    return None
++
++
++def extract_pattern_titles(stdout):
++    """Extract pattern titles found in the output.
++
++    Pattern titles appear as lines like:
++      (HIGH) (LOGICAL DATABASE DESIGN) Recursive Dependency
++    We extract the title part after the last ') '.
++    """
++    titles = []
++    for line in stdout.split("\n"):
++        line = line.strip()
++        # Match lines starting with (RISK_LEVEL)
++        if re.match(r'^\([A-Z_]+\)\s', line):
++            # Remove the risk level prefix like (HIGH)
++            rest = re.sub(r'^\([A-Z_]+\)\s*', '', line)
++            # Remove pattern type prefix like (LOGICAL DATABASE DESIGN)
++            rest = re.sub(r'^\([A-Z_ ]+\)\s*', '', rest)
++            if rest and rest not in titles:
++                titles.append(rest)
++    return titles
++
++
++def has_no_issues(stdout):
++    """Check if output contains 'No issues found.'"""
++    return "No issues found." in stdout
++
++
++def main():
++    if not os.path.exists(CORPUS_FILE):
++        print(f"ERROR: Corpus file not found: {CORPUS_FILE}", file=sys.stderr)
++        sys.exit(1)
++
++    if not os.path.exists(SQLCHECK_BIN):
++        print(f"ERROR: sqlcheck binary not found: {SQLCHECK_BIN}", file=sys.stderr)
++        sys.exit(1)
++
++    with open(CORPUS_FILE, "r") as f:
++        cases = [json.loads(line) for line in f if line.strip()]
++
++    results = []
++    for case in cases:
++        case_id = case["case_id"]
++        sql_statement = case["sql_statement"]
++        description = case.get("description", "")
++
++        exit_code, stdout, stderr, crashed = run_sqlcheck(sql_statement)
++
++        # Detect crash
++        crash_detected = crashed or has_crash_indicators(stdout, stderr)
++        if exit_code < 0 or crash_detected:
++            # Crash or timeout
++            result = {
++                "case_id": case_id,
++                "ok": False,
++                "exit_code": exit_code,
++                "status": "error",
++                "crash_detected": crash_detected,
++                "stderr": stderr[:500] if stderr else "",
++                "description": description,
++            }
++        else:
++            # Successful run
++            pattern_count = extract_pattern_count(stdout)
++            pattern_titles = extract_pattern_titles(stdout)
++            no_issues = has_no_issues(stdout)
++
++            result = {
++                "case_id": case_id,
++                "ok": True,
++                "exit_code": exit_code,
++                "status": "pass" if no_issues else "fail",
++                "crash_detected": False,
++                "pattern_count": pattern_count,
++                "pattern_titles": pattern_titles,
++                "no_issues": no_issues,
++                "description": description,
++            }
++
++        results.append(result)
++
++    # Write results
++    os.makedirs(os.path.dirname(RESULTS_FILE), exist_ok=True)
++    with open(RESULTS_FILE, "w") as f:
++        for r in results:
++            f.write(json.dumps(r) + "\n")
++
++    # Summary
++    total = len(results)
++    crashes = sum(1 for r in results if r.get("crash_detected") or r.get("status") == "error")
++    passes = sum(1 for r in results if r.get("status") == "pass")
++    fails = sum(1 for r in results if r.get("status") == "fail")
++    print(f"Replay complete: {total} cases, {passes} pass, {fails} fail, {crashes} crash/error")
++
++
++if __name__ == "__main__":
++    main()
++

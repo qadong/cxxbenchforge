@@ -1,0 +1,134 @@
+[
+  {
+    "year": 2015,
+    "total": 3,
+    "easy": 2,
+    "easy_pct": 66.67,
+    "medium": 0,
+    "medium_pct": 0.0,
+    "hard": 1,
+    "hard_pct": 33.33,
+    "max_min_gap_pct": 66.67
+  },
+  {
+    "year": 2016,
+    "total": 5,
+    "easy": 1,
+    "easy_pct": 20.0,
+    "medium": 2,
+    "medium_pct": 40.0,
+    "hard": 2,
+    "hard_pct": 40.0,
+    "max_min_gap_pct": 20.0
+  },
+  {
+    "year": 2017,
+    "total": 9,
+    "easy": 2,
+    "easy_pct": 22.22,
+    "medium": 5,
+    "medium_pct": 55.56,
+    "hard": 2,
+    "hard_pct": 22.22,
+    "max_min_gap_pct": 33.34
+  },
+  {
+    "year": 2018,
+    "total": 6,
+    "easy": 2,
+    "easy_pct": 33.33,
+    "medium": 2,
+    "medium_pct": 33.33,
+    "hard": 2,
+    "hard_pct": 33.33,
+    "max_min_gap_pct": 0.0
+  },
+  {
+    "year": 2019,
+    "total": 9,
+    "easy": 5,
+    "easy_pct": 55.56,
+    "medium": 0,
+    "medium_pct": 0.0,
+    "hard": 4,
+    "hard_pct": 44.44,
+    "max_min_gap_pct": 55.56
+  },
+  {
+    "year": 2020,
+    "total": 19,
+    "easy": 6,
+    "easy_pct": 31.58,
+    "medium": 5,
+    "medium_pct": 26.32,
+    "hard": 8,
+    "hard_pct": 42.11,
+    "max_min_gap_pct": 15.79
+  },
+  {
+    "year": 2021,
+    "total": 15,
+    "easy": 5,
+    "easy_pct": 33.33,
+    "medium": 6,
+    "medium_pct": 40.0,
+    "hard": 4,
+    "hard_pct": 26.67,
+    "max_min_gap_pct": 13.33
+  },
+  {
+    "year": 2022,
+    "total": 18,
+    "easy": 5,
+    "easy_pct": 27.78,
+    "medium": 4,
+    "medium_pct": 22.22,
+    "hard": 9,
+    "hard_pct": 50.0,
+    "max_min_gap_pct": 27.78
+  },
+  {
+    "year": 2023,
+    "total": 37,
+    "easy": 14,
+    "easy_pct": 37.84,
+    "medium": 10,
+    "medium_pct": 27.03,
+    "hard": 13,
+    "hard_pct": 35.14,
+    "max_min_gap_pct": 10.81
+  },
+  {
+    "year": 2024,
+    "total": 41,
+    "easy": 13,
+    "easy_pct": 31.71,
+    "medium": 8,
+    "medium_pct": 19.51,
+    "hard": 20,
+    "hard_pct": 48.78,
+    "max_min_gap_pct": 29.27
+  },
+  {
+    "year": 2025,
+    "total": 35,
+    "easy": 14,
+    "easy_pct": 40.0,
+    "medium": 9,
+    "medium_pct": 25.71,
+    "hard": 12,
+    "hard_pct": 34.29,
+    "max_min_gap_pct": 14.29
+  },
+  {
+    "year": 2026,
+    "total": 35,
+    "easy": 12,
+    "easy_pct": 34.29,
+    "medium": 15,
+    "medium_pct": 42.86,
+    "hard": 8,
+    "hard_pct": 22.86,
+    "max_min_gap_pct": 20.0
+  }
+]

@@ -1,0 +1,492 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,206 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for CLI11 issue #1106.
++
++Generates test cases that exercise the interaction between --help and
++configurable subcommands parsed from config files.
++
++The bug: when a configurable subcommand is parsed from a config file,
++it gets added to parsed_subcommands_, which causes _process_help_flags
++to show subcommand-specific help instead of main app help when --help is used.
++
++The fix: _process_help_flags() must be called BEFORE config file processing
++so that --help always triggers the correct help output.
++"""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++SUBCOMMAND_NAMES = [
++    "security",
++    "network",
++    "storage",
++    "logging",
++    "auth",
++    "database",
++    "cache",
++    "monitoring",
++]
++
++OPTION_NAMES = [
++    "ssl-certification-location",
++    "host",
++    "port",
++    "path",
++    "timeout",
++    "retries",
++    "enabled",
++    "level",
++    "endpoint",
++    "region",
++]
++
++OPTION_VALUES = [
++    "/etc/ssl/certs",
++    "localhost",
++    "8080",
++    "/var/data",
++    "30",
++    "3",
++    "true",
++    "info",
++    "https://api.example.com",
++    "us-east-1",
++]
++
++
++def generate_corpus():
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++
++    cases = []
++
++    # Case 1: Single configurable subcommand with --help (the core bug scenario)
++    cases.append({
++        "case_id": "single_sub_help",
++        "mode": "WITH_CONFIG",
++        "subcommand": "security",
++        "option": "ssl-certification-location",
++        "value": "/etc/ssl/certs",
++        "has_help": True,
++        "description": "Single configurable subcommand with --help"
++    })
++
++    # Case 2: --help without config file (baseline - should always work)
++    cases.append({
++        "case_id": "help_no_config",
++        "mode": "NO_CONFIG",
++        "subcommand": "security",
++        "option": "ssl-certification-location",
++        "value": "/etc/ssl/certs",
++        "has_help": True,
++        "description": "--help without config file"
++    })
++
++    # Case 3: No --help with config (should parse normally, no exception)
++    cases.append({
++        "case_id": "config_no_help",
++        "mode": "WITH_CONFIG",
++        "subcommand": "security",
++        "option": "ssl-certification-location",
++        "value": "/etc/ssl/certs",
++        "has_help": False,
++        "description": "Config without --help, should parse normally"
++    })
++
++    # Case 4: --help-all with configurable subcommand
++    cases.append({
++        "case_id": "help_all_config",
++        "mode": "WITH_CONFIG",
++        "subcommand": "security",
++        "option": "ssl-certification-location",
++        "value": "/etc/ssl/certs",
++        "has_help": True,
++        "use_help_all": True,
++        "description": "--help-all with configurable subcommand"
++    })
++
++    # Case 5: Configurable subcommand with empty option value
++    cases.append({
++        "case_id": "empty_value_help",
++        "mode": "WITH_CONFIG",
++        "subcommand": "network",
++        "option": "host",
++        "value": "",
++        "has_help": True,
++        "description": "Configurable subcommand with empty value and --help"
++    })
++
++    # Case 6: Config with special characters in values
++    cases.append({
++        "case_id": "special_chars_help",
++        "mode": "WITH_CONFIG",
++        "subcommand": "auth",
++        "option": "endpoint",
++        "value": "https://api.example.com/v1/auth",
++        "has_help": True,
++        "description": "Special characters in config value with --help"
++    })
++
++    # Case 7: Multiple configurable subcommands, no --help (should parse)
++    cases.append({
++        "case_id": "multi_config_no_help",
++        "mode": "WITH_CONFIG",
++        "subcommand": "security",
++        "option": "ssl-certification-location",
++        "value": "/etc/ssl/certs",
++        "has_help": False,
++        "description": "Config without --help"
++    })
++
++    # Case 8: --help with numeric option
++    cases.append({
++        "case_id": "numeric_opt_help",
++        "mode": "WITH_CONFIG",
++        "subcommand": "cache",
++        "option": "retries",
++        "value": "3",
++        "has_help": True,
++        "description": "Numeric option in configurable subcommand with --help"
++    })
++
++    # Case 9: --help with boolean option
++    cases.append({
++        "case_id": "bool_opt_help",
++        "mode": "WITH_CONFIG",
++        "subcommand": "monitoring",
++        "option": "enabled",
++        "value": "true",
++        "has_help": True,
++        "description": "Boolean option in configurable subcommand with --help"
++    })
++
++    # Case 10: Different subcommand name
++    cases.append({
++        "case_id": "database_sub_help",
++        "mode": "WITH_CONFIG",
++        "subcommand": "database",
++        "option": "timeout",
++        "value": "30",
++        "has_help": True,
++        "description": "Database subcommand with --help"
++    })
++
++    # Case 11: --help with config that has a different option name
++    cases.append({
++        "case_id": "logging_sub_help",
++        "mode": "WITH_CONFIG",
++        "subcommand": "logging",
++        "option": "level",
++        "value": "debug",
++        "has_help": True,
++        "description": "Logging subcommand with --help"
++    })
++
++    # Case 12: --help with storage subcommand
++    cases.append({
++        "case_id": "storage_sub_help",
++        "mode": "WITH_CONFIG",
++        "subcommand": "storage",
++        "option": "path",
++        "value": "/mnt/data",
++        "has_help": True,
++        "description": "Storage subcommand with --help"
++    })
++
++    # Write corpus as JSONL
++    with open(CORPUS_FILE, 'w') as f:
++        for case in cases:
++            f.write(json.dumps(case) + '\n')
++
++    print(f"Generated {len(cases)} test cases in {CORPUS_FILE}")
++    return len(cases)
++
++
++if __name__ == "__main__":
++    generate_corpus()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,280 @@
++// BRATA Harness for CLI11 issue #1106
++// Tests that --help takes priority over config file parsing of configurable subcommands
++#include "CLI/CLI.hpp"
++#include "CLI/App.hpp"
++#include "CLI/Config.hpp"
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cstdio>
++
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++        case '"': out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b"; break;
++        case '\f': out += "\\f"; break;
++        case '\n': out += "\\n"; break;
++        case '\r': out += "\\r"; break;
++        case '\t': out += "\\t"; break;
++        default:
++            if(static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    std::string help_first_line;
++};
++
++static std::string result_to_json(const CaseResult &r) {
++    std::string j = "{";
++    j += std::string("\"case_id\":\"") + json_escape(r.case_id) + "\",";
++    j += std::string("\"ok\":") + (r.ok ? "true" : "false") + ",";
++    j += std::string("\"exit_code\":") + std::to_string(r.exit_code) + ",";
++    j += std::string("\"status\":\"") + json_escape(r.status) + "\"";
++    if(!r.exception_type.empty()) {
++        j += std::string(",\"exception_type\":\"") + json_escape(r.exception_type) + "\"";
++    }
++    if(!r.exception_msg.empty()) {
++        j += std::string(",\"exception_msg\":\"") + json_escape(r.exception_msg) + "\"";
++    }
++    if(!r.help_first_line.empty()) {
++        j += std::string(",\"serialized_outputs\":{\"help_first_line\":\"") + json_escape(r.help_first_line) + "\"}";
++    }
++    j += "}";
++    return j;
++}
++
++static std::string extract_json_string(const std::string &json, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if(pos == std::string::npos)
++        return "";
++    pos += search.size();
++    while(pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n'))
++        pos++;
++    if(pos >= json.size() || json[pos] != '"')
++        return "";
++    pos++;
++    std::string val;
++    while(pos < json.size() && json[pos] != '"') {
++        if(json[pos] == '\\' && pos + 1 < json.size()) {
++            pos++;
++            switch(json[pos]) {
++            case '"': val += '"'; break;
++            case '\\': val += '\\'; break;
++            case 'n': val += '\n'; break;
++            case 't': val += '\t'; break;
++            default: val += json[pos]; break;
++            }
++        } else {
++            val += json[pos];
++        }
++        pos++;
++    }
++    return val;
++}
++
++static std::string extract_json_bool_str(const std::string &json, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if(pos == std::string::npos)
++        return "";
++    pos += search.size();
++    while(pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n'))
++        pos++;
++    if(json.compare(pos, 4, "true") == 0)
++        return "true";
++    if(json.compare(pos, 5, "false") == 0)
++        return "false";
++    return "";
++}
++
++static void write_toml_config(const std::string &path, const std::string &subcommand_name,
++                              const std::string &option_name, const std::string &option_value) {
++    std::ofstream ofs(path);
++    ofs << "[" << subcommand_name << "]\n";
++    ofs << option_name << " = \"" << option_value << "\"\n";
++}
++
++int main(int argc, char *argv[]) {
++    if(argc < 2) {
++        std::cerr << "Usage: " << argv[0] << " <corpus.jsonl>\n";
++        return 1;
++    }
++
++    std::string corpus_path = argv[1];
++    std::ifstream corpus(corpus_path);
++    if(!corpus.is_open()) {
++        std::cerr << "Cannot open corpus: " << corpus_path << "\n";
++        return 1;
++    }
++
++    system("mkdir -p brata_results");
++
++    std::ofstream results("brata_results/case_results.jsonl");
++    if(!results.is_open()) {
++        std::cerr << "Cannot open results file\n";
++        return 1;
++    }
++
++    std::string line;
++    int case_num = 0;
++    while(std::getline(corpus, line)) {
++        if(line.empty())
++            continue;
++
++        CaseResult cr;
++        cr.case_id = "case_" + std::to_string(case_num);
++        cr.exit_code = 0;
++        cr.ok = true;
++        cr.status = "pass";
++
++        std::string mode = extract_json_string(line, "mode");
++        std::string sub_name = extract_json_string(line, "subcommand");
++        std::string opt_name = extract_json_string(line, "option");
++        std::string opt_value = extract_json_string(line, "value");
++        std::string has_help_str = extract_json_bool_str(line, "has_help");
++        bool has_help = (has_help_str == "true");
++        std::string use_help_all_str = extract_json_bool_str(line, "use_help_all");
++        bool use_help_all = (use_help_all_str == "true");
++
++        std::string corpus_case_id = extract_json_string(line, "case_id");
++        if(!corpus_case_id.empty()) {
++            cr.case_id = corpus_case_id;
++        }
++
++        std::string config_path;
++
++        if(mode == "WITH_CONFIG") {
++            config_path = "/tmp/brata_config_" + std::to_string(case_num) + ".toml";
++            write_toml_config(config_path, sub_name, opt_name, opt_value);
++        }
++
++        CLI::App app("TestApp");
++        CLI::App *sub = app.add_subcommand(sub_name, "A configurable subcommand");
++        sub->configurable();
++        std::string sub_opt_val;
++        sub->add_option("--" + opt_name, sub_opt_val, "An option in the subcommand");
++
++        if(mode == "WITH_CONFIG") {
++            app.set_config("--config", config_path, "Read config from file");
++        }
++
++        std::vector<std::string> args;
++        args.push_back("testapp");
++        if(mode == "WITH_CONFIG") {
++            args.push_back("--config");
++            args.push_back(config_path);
++        }
++        if(has_help) {
++            if(use_help_all) {
++                args.push_back("--help-all");
++            } else {
++                args.push_back("--help");
++            }
++        }
++
++        try {
++            app.parse(args);
++
++            if(has_help) {
++                cr.ok = false;
++                cr.status = "fail";
++                cr.exception_type = "MissingException";
++                cr.exception_msg = "Expected CLI::CallForHelp or CLI::CallForAllHelp but parse completed without exception";
++            } else {
++                cr.ok = true;
++                cr.status = "pass";
++            }
++
++        } catch(const CLI::CallForHelp &e) {
++            if(has_help && !use_help_all) {
++                cr.ok = true;
++                cr.status = "pass";
++                cr.exception_type = "CLI::CallForHelp";
++                cr.exception_msg = e.what();
++                // Capture help output via exit() to distinguish main vs subcommand help
++                std::stringstream ss;
++                app.exit(e, ss);
++                std::string help_text = ss.str();
++                // Extract the first line to distinguish main app vs subcommand help
++                size_t newline_pos = help_text.find('\n');
++                if(newline_pos != std::string::npos) {
++                    cr.help_first_line = help_text.substr(0, newline_pos);
++                } else {
++                    cr.help_first_line = help_text.substr(0, 120);
++                }
++            } else {
++                cr.ok = false;
++                cr.status = "fail";
++                cr.exception_type = "CLI::CallForHelp";
++                cr.exception_msg = std::string("Unexpected CallForHelp: ") + e.what();
++            }
++        } catch(const CLI::CallForAllHelp &e) {
++            if(has_help) {
++                cr.ok = true;
++                cr.status = "pass";
++                cr.exception_type = "CLI::CallForAllHelp";
++                cr.exception_msg = e.what();
++                std::stringstream ss;
++                app.exit(e, ss);
++                std::string help_text = ss.str();
++                size_t newline_pos = help_text.find('\n');
++                if(newline_pos != std::string::npos) {
++                    cr.help_first_line = help_text.substr(0, newline_pos);
++                } else {
++                    cr.help_first_line = help_text.substr(0, 120);
++                }
++            } else {
++                cr.ok = false;
++                cr.status = "fail";
++                cr.exception_type = "CLI::CallForAllHelp";
++                cr.exception_msg = std::string("Unexpected CallForAllHelp: ") + e.what();
++            }
++        } catch(const CLI::ParseError &e) {
++            cr.ok = false;
++            cr.status = "error";
++            cr.exception_type = e.get_name();
++            cr.exception_msg = e.what();
++            cr.exit_code = e.get_exit_code();
++        } catch(const std::exception &e) {
++            cr.ok = false;
++            cr.status = "error";
++            cr.exception_type = "std::exception";
++            cr.exception_msg = e.what();
++            cr.exit_code = 1;
++        }
++
++        if(mode == "WITH_CONFIG" && !config_path.empty()) {
++            std::remove(config_path.c_str());
++        }
++
++        results << result_to_json(cr) << "\n";
++        case_num++;
++    }
++
++    results.close();
++    return 0;
++}

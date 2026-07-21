@@ -1,0 +1,840 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -298,6 +298,8 @@
+ 
+ set(CLI11_PACKAGE_SEARCH_LOC "")
+ 
++set(CLI11_PACKAGE_SEARCH_LOC "")
++
+ # tests of the cmake package and pkg-config package
+ if(CLI11_INSTALL_PACKAGE_TESTS)
+   if(NOT MSVC)
+--- a/tests/brata_build.sh
++++ b/tests/brata_build.sh
+@@ -0,0 +1,14 @@
++#!/bin/bash
++# Build the BRATA replay harness directly
++set -euo pipefail
++
++cd /home/CLI11
++
++# Compile the harness directly using the CLI11 header-only library
++g++ -std=c++17 -O0 -g \
++    -I include \
++    -o build/tests/brata_replay_harness \
++    tests/brata_replay_harness.cpp \
++    -lstdc++
++
++echo "Build successful: build/tests/brata_replay_harness"
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,149 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA round-trip config testing.
++
++Tests the invariant: For any option with a default string parseable as an array
++(i.e., starts with '[' and ends with ']'), config_to_str must produce output
++that, when fed back to parse_from_stream, yields the same option values.
++
++Targets the changed surface in:
++  - Config_inl.hpp: to_config uses ini_join(results) instead of convert_arg_for_ini(default_str)
++  - Option_inl.hpp: _add_result bracket-splitting condition includes get_type_size() > 1
++
++Key mutant targets:
++  - rule_3: flips get_expected_max() > 1 to get_expected_max() < 1
++    Difference: when expected_max > 1 but type_size == 1 (e.g., vector<int> with expected(2)),
++    golden splits bracket values, mutant does not.
++"""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++cases = []
++
++# ============================================================
++# Case families targeting the changed surface
++# ============================================================
++
++# Family 1: std::array<float,2> - the original issue case
++cases.append({
++    "case_id": "array_float_2_default",
++    "option_type": "std::array<float,2>",
++    "default_values": [-1.0, 1.0],
++    "option_name": "--dummy-array",
++    "expected_count": 2,
++    "type_size": 2,
++    "description": "Original issue: std::array<float,2> with capture_default_str"
++})
++
++# Family 2: std::array<int,3> - different type, size > 1
++cases.append({
++    "case_id": "array_int_3_default",
++    "option_type": "std::array<int,3>",
++    "default_values": [10, 20, 30],
++    "option_name": "--int-array",
++    "expected_count": 3,
++    "type_size": 3,
++    "description": "std::array<int,3> with capture_default_str"
++})
++
++# Family 3: std::pair<int,double> - type_size > 1 non-array
++cases.append({
++    "case_id": "pair_int_double_default",
++    "option_type": "std::pair<int,double>",
++    "default_values": [42, 3.14],
++    "option_name": "--pair-option",
++    "expected_count": 2,
++    "type_size": 2,
++    "description": "std::pair<int,double> with capture_default_str"
++})
++
++# Family 4: std::vector<int> with expected(2) - KEY for rule_3
++# type_size=1, expected_max=2
++# Golden: bracket splitting happens (expected_max > 1)
++# Mutant rule_3: bracket splitting does NOT happen (expected_max < 1 is false, type_size > 1 is false)
++cases.append({
++    "case_id": "vector_int_expected_2",
++    "option_type": "std::vector<int>",
++    "default_values": [100, 200],
++    "option_name": "--vec-expected",
++    "expected_count": 2,
++    "type_size": 1,
++    "use_expected": True,
++    "description": "std::vector<int> with expected(2) - KEY for rule_3"
++})
++
++# Family 5: std::vector<int> without expected - type_size=1, expected_max=1
++cases.append({
++    "case_id": "vector_int_no_expected",
++    "option_type": "std::vector<int>",
++    "default_values": [5, 10, 15],
++    "option_name": "--vec-no-expected",
++    "expected_count": 3,
++    "type_size": 1,
++    "description": "std::vector<int> without expected - baseline"
++})
++
++# Family 6: std::array<float,2> with expected(2)
++cases.append({
++    "case_id": "array_float_2_with_expected",
++    "option_type": "std::array<float,2>",
++    "default_values": [-2.5, 3.5],
++    "option_name": "--array-expected",
++    "expected_count": 2,
++    "type_size": 2,
++    "use_expected": True,
++    "description": "std::array<float,2> with both type_size=2 and expected(2)"
++})
++
++# Family 7: std::array<int,4> with negative values
++cases.append({
++    "case_id": "array_int_4_negative",
++    "option_type": "std::array<int,4>",
++    "default_values": [-5, -1, 0, 7],
++    "option_name": "--neg-array",
++    "expected_count": 4,
++    "type_size": 4,
++    "description": "std::array<int,4> with negative and zero values"
++})
++
++# Family 8: std::array<float,2> spacing test
++cases.append({
++    "case_id": "array_float_spaces",
++    "option_type": "std::array<float,2>",
++    "default_values": [1.5, 2.5],
++    "option_name": "--spaced-array",
++    "expected_count": 2,
++    "type_size": 2,
++    "description": "std::array<float,2> testing spacing in serialization"
++})
++
++# Family 9: DIRECT BRACKET SPLITTING TEST for rule_3
++# This directly tests the _add_result condition by constructing a config string
++# with bracket-enclosed values and parsing it.
++# vector<int> with expected(2): type_size=1, expected_max=2
++# Golden: splits [100,200] -> 2 values
++# Mutant rule_3: no split -> ParseError
++cases.append({
++    "case_id": "bracket_split_vec_expected_2",
++    "option_type": "bracket_splitting_direct",
++    "description": "Direct bracket-splitting test: vector<int> expected(2), config [100,200]"
++})
++
++# Family 10: DIRECT BRACKET SPLITTING TEST for type_size > 1
++# array<float,2>: type_size=2, expected_max=1
++# Both golden and mutant rule_3: splits (type_size > 1 is true in both)
++cases.append({
++    "case_id": "bracket_split_array_float_2",
++    "option_type": "bracket_splitting_type_size",
++    "description": "Direct bracket-splitting test: array<float,2>, config [1.5,2.5]"
++})
++
++# Write corpus
++with open(os.path.join(CORPUS_DIR, "corpus.jsonl"), "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} corpus cases in {CORPUS_DIR}/corpus.jsonl")
+--- a/tests/brata_debug.sh
++++ b/tests/brata_debug.sh
+@@ -0,0 +1,37 @@
++#!/bin/bash
++# Build the BRATA replay harness directly
++set -euo pipefail
++
++cd /home/CLI11
++
++# Compile a quick debug test
++cat > /tmp/debug_test.cpp << 'EOF'
++#include "CLI/CLI.hpp"
++#include <iostream>
++#include <sstream>
++#include <vector>
++
++int main() {
++    CLI::App app;
++    std::vector<int> vals;
++    app.add_option("--vec", vals)->expected(2);
++    
++    std::string config = "vec=[100, 200]\n";
++    std::cout << "Config: " << config;
++    std::cout << "Option expected_max: " << app.get_option("--vec")->get_expected_max() << std::endl;
++    std::cout << "Option type_size: " << app.get_option("--vec")->get_type_size() << std::endl;
++    
++    std::stringstream config_stream(config);
++    try {
++        app.parse_from_stream(config_stream);
++        std::cout << "Parse OK, vals.size() = " << vals.size() << std::endl;
++        for (auto v : vals) std::cout << "  val = " << v << std::endl;
++    } catch (const std::exception &e) {
++        std::cout << "Parse error: " << e.what() << std::endl;
++    }
++    return 0;
++}
++EOF
++
++g++ -std=c++17 -O0 -g -I include -o /tmp/debug_test /tmp/debug_test.cpp
++/tmp/debug_test
+--- a/tests/brata_replay_harness.cpp
++++ b/tests/brata_replay_harness.cpp
+@@ -0,0 +1,617 @@
++// BRATA Replay Harness for CLI11 config round-trip testing
++//
++// Tests the invariant: For any option with a default string parseable as an array
++// (i.e., starts with '[' and ends with ']'), config_to_str must produce output
++// that, when fed back to parse_from_stream, yields the same option values.
++//
++// Targets the changed surface in:
++//   - Config_inl.hpp: to_config uses ini_join(results) instead of convert_arg_for_ini(default_str)
++//   - Option_inl.hpp: _add_result bracket-splitting condition includes get_type_size() > 1
++//
++// Key mutant targets:
++//   - rule_3: flips get_expected_max() > 1 to get_expected_max() < 1
++//     Difference: when expected_max > 1 but type_size == 1 (e.g., vector<int> with expected(2)),
++//     golden splits bracket values, mutant does not -> causes ParseError
++
++#include "CLI/CLI.hpp"
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <utility>
++#include <vector>
++
++// Simple JSON string escape helper
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++        case '"': out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b"; break;
++        case '\f': out += "\\f"; break;
++        case '\n': out += "\\n"; break;
++        case '\r': out += "\\r"; break;
++        case '\t': out += "\\t"; break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++// Write a JSONL result line
++static void write_result(std::ostream &os,
++                         const std::string &case_id,
++                         bool ok,
++                         int exit_code,
++                         const std::string &status,
++                         const std::string &exception_type = "",
++                         const std::string &exception_msg = "",
++                         const std::string &serialized_output = "",
++                         const std::string &numeric_outputs = "") {
++    os << "{";
++    os << "\"case_id\":\"" << json_escape(case_id) << "\",";
++    os << "\"ok\":" << (ok ? "true" : "false") << ",";
++    os << "\"exit_code\":" << exit_code << ",";
++    os << "\"status\":\"" << json_escape(status) << "\"";
++    if (!exception_type.empty()) {
++        os << ",\"exception_type\":\"" << json_escape(exception_type) << "\"";
++    }
++    if (!exception_msg.empty()) {
++        os << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++    }
++    if (!serialized_output.empty()) {
++        os << ",\"serialized_outputs\":{" << serialized_output << "}";
++    }
++    if (!numeric_outputs.empty()) {
++        os << ",\"numeric_outputs\":{" << numeric_outputs << "}";
++    }
++    os << "}\n";
++}
++
++// Helper to check if two floats are approximately equal
++static bool approx_equal(float a, float b, float eps = 1e-5f) {
++    return std::fabs(a - b) < eps;
++}
++static bool approx_equal(double a, double b, double eps = 1e-10) {
++    return std::fabs(a - b) < eps;
++}
++
++// Test case runner base
++struct TestResult {
++    bool ok = true;
++    int exit_code = 0;
++    std::string status = "pass";
++    std::string exception_type;
++    std::string exception_msg;
++    std::string serialized_outputs;
++    std::string numeric_outputs;
++};
++
++// Check config output for extra quotes and extract the value
++static void check_config_output(const std::string &config_out, TestResult &r) {
++    auto eq_pos = config_out.find('=');
++    if (eq_pos != std::string::npos) {
++        std::string val_part = config_out.substr(eq_pos + 1);
++        while (!val_part.empty() &&
++               (val_part.back() == '\n' || val_part.back() == '\r' || val_part.back() == ' ')) {
++            val_part.pop_back();
++        }
++        r.serialized_outputs = "\"config_value\":\"" + json_escape(val_part) + "\"";
++        if (val_part.size() >= 2 && val_part.front() == '"' && val_part.back() == '"') {
++            r.numeric_outputs = "\"has_extra_quotes\":1";
++        } else {
++            r.numeric_outputs = "\"has_extra_quotes\":0";
++        }
++    }
++}
++
++// ============================================================
++// Test: std::array<float, N> round-trip
++// ============================================================
++template <std::size_t N>
++TestResult test_array_float_roundtrip(const std::string &case_id,
++                                       const std::string &option_name,
++                                       const std::array<float, N> &default_vals,
++                                       bool use_expected = false) {
++    TestResult r;
++    try {
++        CLI::App app;
++        std::array<float, N> vals = default_vals;
++        auto *opt = app.add_option(option_name, vals);
++        if (use_expected) opt->expected(static_cast<int>(N));
++        opt->capture_default_str();
++
++        std::string config_out = app.config_to_str(true, true);
++        check_config_output(config_out, r);
++
++        app.clear();
++        for (auto &v : vals) v = -9999.0f;
++        opt = app.add_option(option_name, vals);
++        if (use_expected) opt->expected(static_cast<int>(N));
++
++        std::stringstream config_stream(config_out);
++        app.parse_from_stream(config_stream);
++
++        bool values_match = true;
++        std::string vals_str;
++        for (std::size_t i = 0; i < N; ++i) {
++            if (i > 0) vals_str += ",";
++            vals_str += std::to_string(vals[i]);
++            if (!approx_equal(vals[i], default_vals[i])) values_match = false;
++        }
++        r.numeric_outputs += (r.numeric_outputs.empty() ? "" : ",");
++        r.numeric_outputs += "\"values\":\"" + json_escape(vals_str) + "\"";
++        r.numeric_outputs += ",\"values_match\":" + std::string(values_match ? "1" : "0");
++
++        if (!values_match) {
++            r.ok = false;
++            r.status = "fail";
++            r.exception_msg = "Round-trip values mismatch: got " + vals_str;
++        }
++    } catch (const CLI::ParseError &e) {
++        r.ok = false;
++        r.exit_code = e.get_exit_code();
++        r.status = "error";
++        r.exception_type = "CLI::ParseError";
++        r.exception_msg = e.what();
++    } catch (const std::exception &e) {
++        r.ok = false;
++        r.exit_code = 1;
++        r.status = "error";
++        r.exception_type = "std::exception";
++        r.exception_msg = e.what();
++    }
++    return r;
++}
++
++// ============================================================
++// Test: std::array<int, N> round-trip
++// ============================================================
++template <std::size_t N>
++TestResult test_array_int_roundtrip(const std::string &case_id,
++                                     const std::string &option_name,
++                                     const std::array<int, N> &default_vals,
++                                     bool use_expected = false) {
++    TestResult r;
++    try {
++        CLI::App app;
++        std::array<int, N> vals = default_vals;
++        auto *opt = app.add_option(option_name, vals);
++        if (use_expected) opt->expected(static_cast<int>(N));
++        opt->capture_default_str();
++
++        std::string config_out = app.config_to_str(true, true);
++        check_config_output(config_out, r);
++
++        app.clear();
++        for (auto &v : vals) v = -9999;
++        opt = app.add_option(option_name, vals);
++        if (use_expected) opt->expected(static_cast<int>(N));
++
++        std::stringstream config_stream(config_out);
++        app.parse_from_stream(config_stream);
++
++        bool values_match = true;
++        std::string vals_str;
++        for (std::size_t i = 0; i < N; ++i) {
++            if (i > 0) vals_str += ",";
++            vals_str += std::to_string(vals[i]);
++            if (vals[i] != default_vals[i]) values_match = false;
++        }
++        r.numeric_outputs += (r.numeric_outputs.empty() ? "" : ",");
++        r.numeric_outputs += "\"values\":\"" + json_escape(vals_str) + "\"";
++        r.numeric_outputs += ",\"values_match\":" + std::string(values_match ? "1" : "0");
++
++        if (!values_match) {
++            r.ok = false;
++            r.status = "fail";
++            r.exception_msg = "Round-trip values mismatch: got " + vals_str;
++        }
++    } catch (const CLI::ParseError &e) {
++        r.ok = false;
++        r.exit_code = e.get_exit_code();
++        r.status = "error";
++        r.exception_type = "CLI::ParseError";
++        r.exception_msg = e.what();
++    } catch (const std::exception &e) {
++        r.ok = false;
++        r.exit_code = 1;
++        r.status = "error";
++        r.exception_type = "std::exception";
++        r.exception_msg = e.what();
++    }
++    return r;
++}
++
++// ============================================================
++// Test: std::pair<int, double> round-trip
++// ============================================================
++TestResult test_pair_int_double_roundtrip(const std::string &case_id,
++                                           const std::string &option_name,
++                                           int default_first,
++                                           double default_second) {
++    TestResult r;
++    try {
++        CLI::App app;
++        std::pair<int, double> vals{default_first, default_second};
++        auto *opt = app.add_option(option_name, vals);
++        opt->capture_default_str();
++
++        std::string config_out = app.config_to_str(true, true);
++        check_config_output(config_out, r);
++
++        app.clear();
++        vals = {default_first, default_second};
++        vals.first = -9999;
++        vals.second = -9999.0;
++        app.add_option(option_name, vals);
++
++        std::stringstream config_stream(config_out);
++        app.parse_from_stream(config_stream);
++
++        bool values_match = (vals.first == default_first && approx_equal(vals.second, default_second));
++        std::string vals_str = std::to_string(vals.first) + "," + std::to_string(vals.second);
++
++        r.numeric_outputs += (r.numeric_outputs.empty() ? "" : ",");
++        r.numeric_outputs += "\"values\":\"" + json_escape(vals_str) + "\"";
++        r.numeric_outputs += ",\"values_match\":" + std::string(values_match ? "1" : "0");
++
++        if (!values_match) {
++            r.ok = false;
++            r.status = "fail";
++            r.exception_msg = "Round-trip values mismatch: got " + vals_str;
++        }
++    } catch (const CLI::ParseError &e) {
++        r.ok = false;
++        r.exit_code = e.get_exit_code();
++        r.status = "error";
++        r.exception_type = "CLI::ParseError";
++        r.exception_msg = e.what();
++    } catch (const std::exception &e) {
++        r.ok = false;
++        r.exit_code = 1;
++        r.status = "error";
++        r.exception_type = "std::exception";
++        r.exception_msg = e.what();
++    }
++    return r;
++}
++
++// ============================================================
++// Test: std::vector<int> round-trip
++// This is the KEY test for rule_3: when expected_max > 1 but type_size == 1,
++// golden splits bracket values, mutant rule_3 does not.
++// ============================================================
++TestResult test_vector_int_roundtrip(const std::string &case_id,
++                                      const std::string &option_name,
++                                      const std::vector<int> &default_vals,
++                                      bool use_expected = false) {
++    TestResult r;
++    try {
++        CLI::App app;
++        std::vector<int> vals = default_vals;
++        auto *opt = app.add_option(option_name, vals);
++        if (use_expected) opt->expected(static_cast<int>(default_vals.size()));
++        opt->capture_default_str();
++
++        std::string config_out = app.config_to_str(true, true);
++        check_config_output(config_out, r);
++
++        app.clear();
++        vals.clear();
++        opt = app.add_option(option_name, vals);
++        if (use_expected) opt->expected(static_cast<int>(default_vals.size()));
++
++        std::stringstream config_stream(config_out);
++        app.parse_from_stream(config_stream);
++
++        bool values_match = (vals.size() == default_vals.size());
++        std::string vals_str;
++        for (std::size_t i = 0; i < vals.size() && i < default_vals.size(); ++i) {
++            if (i > 0) vals_str += ",";
++            vals_str += std::to_string(vals[i]);
++            if (vals[i] != default_vals[i]) values_match = false;
++        }
++
++        r.numeric_outputs += (r.numeric_outputs.empty() ? "" : ",");
++        r.numeric_outputs += "\"values\":\"" + json_escape(vals_str) + "\"";
++        r.numeric_outputs += ",\"values_match\":" + std::string(values_match ? "1" : "0");
++        r.numeric_outputs += ",\"result_count\":" + std::to_string(vals.size());
++
++        if (!values_match) {
++            r.ok = false;
++            r.status = "fail";
++            r.exception_msg = "Round-trip values mismatch: got " + vals_str;
++        }
++    } catch (const CLI::ParseError &e) {
++        r.ok = false;
++        r.exit_code = e.get_exit_code();
++        r.status = "error";
++        r.exception_type = "CLI::ParseError";
++        r.exception_msg = e.what();
++        r.numeric_outputs += (r.numeric_outputs.empty() ? "" : ",");
++        r.numeric_outputs += "\"result_count\":0";
++    } catch (const std::exception &e) {
++        r.ok = false;
++        r.exit_code = 1;
++        r.status = "error";
++        r.exception_type = "std::exception";
++        r.exception_msg = e.what();
++        r.numeric_outputs += (r.numeric_outputs.empty() ? "" : ",");
++        r.numeric_outputs += "\"result_count\":0";
++    }
++    return r;
++}
++
++// ============================================================
++// DIRECT BRACKET SPLITTING TEST for rule_3
++//
++// This test directly exercises the _add_result bracket-splitting condition
++// by constructing a config string with bracket-enclosed values and parsing it.
++//
++// For std::vector<int> with expected(2) (type_size=1, expected_max=2):
++//   Golden: (allow_extra_args_ || expected_max > 1 || type_size > 1)
++//         = (false || true || false) = true  -> splits [100,200] -> 2 values
++//   Mutant rule_3: (allow_extra_args_ || expected_max < 1 || type_size > 1)
++//                = (false || false || false) = false -> no split -> ParseError
++// ============================================================
++TestResult test_bracket_splitting_direct(const std::string &case_id) {
++    TestResult r;
++    try {
++        CLI::App app;
++        std::vector<int> vals;
++
++        // Add option with expected(2) -> expected_max = 2, type_size = 1
++        app.add_option("--vec", vals)->expected(2);
++
++        // Construct config with bracket-enclosed value
++        std::string config = "vec=[100, 200]\n";
++        std::stringstream config_stream(config);
++        app.parse_from_stream(config_stream);
++
++        // Check results
++        bool ok = (vals.size() == 2);
++        std::string vals_str;
++        if (vals.size() >= 1) vals_str += std::to_string(vals[0]);
++        if (vals.size() >= 2) vals_str += "," + std::to_string(vals[1]);
++
++        r.numeric_outputs = "\"result_count\":" + std::to_string(vals.size());
++        r.numeric_outputs += ",\"values\":\"" + json_escape(vals_str) + "\"";
++        r.numeric_outputs += ",\"expected_count\":2";
++
++        if (!ok) {
++            r.ok = false;
++            r.status = "fail";
++            r.exception_msg = "Expected 2 results, got " + std::to_string(vals.size());
++        }
++    } catch (const CLI::ParseError &e) {
++        r.ok = false;
++        r.exit_code = e.get_exit_code();
++        r.status = "error";
++        r.exception_type = "CLI::ParseError";
++        r.exception_msg = e.what();
++        r.numeric_outputs = "\"result_count\":0,\"expected_count\":2";
++    } catch (const std::exception &e) {
++        r.ok = false;
++        r.exit_code = 1;
++        r.status = "error";
++        r.exception_type = "std::exception";
++        r.exception_msg = e.what();
++        r.numeric_outputs = "\"result_count\":0,\"expected_count\":2";
++    }
++    return r;
++}
++
++// ============================================================
++// DIRECT BRACKET SPLITTING TEST for type_size > 1
++//
++// For std::array<float,2> (type_size=2, expected_max=1):
++//   Golden: (allow_extra_args_ || expected_max > 1 || type_size > 1)
++//         = (false || false || true) = true  -> splits [1.5,2.5] -> 2 values
++//   Mutant rule_3: (allow_extra_args_ || expected_max < 1 || type_size > 1)
++//                = (false || false || true) = true -> also splits (same as golden!)
++// So this tests the golden patch's type_size addition, not rule_3 specifically.
++// ============================================================
++TestResult test_bracket_splitting_type_size(const std::string &case_id) {
++    TestResult r;
++    try {
++        CLI::App app;
++        std::array<float, 2> vals = {0.0f, 0.0f};
++
++        app.add_option("--arr", vals);
++
++        // Construct config with bracket-enclosed value
++        std::string config = "arr=[1.5, 2.5]\n";
++        std::stringstream config_stream(config);
++        app.parse_from_stream(config_stream);
++
++        bool ok = approx_equal(vals[0], 1.5f) && approx_equal(vals[1], 2.5f);
++        std::string vals_str = std::to_string(vals[0]) + "," + std::to_string(vals[1]);
++
++        r.numeric_outputs = "\"values\":\"" + json_escape(vals_str) + "\"";
++        r.numeric_outputs += ",\"values_match\":" + std::string(ok ? "1" : "0");
++
++        if (!ok) {
++            r.ok = false;
++            r.status = "fail";
++            r.exception_msg = "Values mismatch: got " + vals_str;
++        }
++    } catch (const CLI::ParseError &e) {
++        r.ok = false;
++        r.exit_code = e.get_exit_code();
++        r.status = "error";
++        r.exception_type = "CLI::ParseError";
++        r.exception_msg = e.what();
++    } catch (const std::exception &e) {
++        r.ok = false;
++        r.exit_code = 1;
++        r.status = "error";
++        r.exception_type = "std::exception";
++        r.exception_msg = e.what();
++    }
++    return r;
++}
++
++// ============================================================
++// JSON parsing helpers
++// ============================================================
++static std::string find_json_value(const std::string &line, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    auto pos = line.find(search);
++    if (pos == std::string::npos) return "";
++    pos += search.size();
++    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++    if (pos >= line.size()) return "";
++    return line.substr(pos);
++}
++
++static std::string json_get_string(const std::string &line, const std::string &field) {
++    std::string rest = find_json_value(line, field);
++    if (rest.empty() || rest[0] != '"') return "";
++    std::string result;
++    std::size_t i = 1;
++    while (i < rest.size()) {
++        if (rest[i] == '\\' && i + 1 < rest.size()) { result += rest[i + 1]; i += 2; }
++        else if (rest[i] == '"') break;
++        else { result += rest[i]; i++; }
++    }
++    return result;
++}
++
++static bool json_get_bool(const std::string &line, const std::string &field) {
++    std::string rest = find_json_value(line, field);
++    if (rest.empty()) return false;
++    return (rest.compare(0, 4, "true") == 0);
++}
++
++static std::vector<std::string> json_get_array(const std::string &line, const std::string &field) {
++    std::string rest = find_json_value(line, field);
++    if (rest.empty() || rest[0] != '[') return {};
++    auto arr_end = rest.find(']');
++    if (arr_end == std::string::npos) return {};
++    std::string content = rest.substr(1, arr_end - 1);
++    std::vector<std::string> result;
++    std::stringstream ss(content);
++    std::string token;
++    while (std::getline(ss, token, ',')) {
++        auto s = token.find_first_not_of(" \t");
++        auto e = token.find_last_not_of(" \t");
++        if (s != std::string::npos && e != std::string::npos)
++            result.push_back(token.substr(s, e - s + 1));
++    }
++    return result;
++}
++
++int main() {
++    std::ofstream result_file("brata_results/case_results.jsonl");
++    if (!result_file.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ifstream corpus_file("brata_corpus/corpus.jsonl");
++    if (!corpus_file.is_open()) {
++        std::cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_count = 0;
++    while (std::getline(corpus_file, line)) {
++        if (line.empty()) continue;
++
++        std::string case_id = json_get_string(line, "case_id");
++        std::string option_type = json_get_string(line, "option_type");
++        std::string option_name = json_get_string(line, "option_name");
++        bool use_expected = json_get_bool(line, "use_expected");
++
++        if (case_id.empty()) {
++            std::cerr << "WARNING: Skipping line without case_id: " << line << std::endl;
++            continue;
++        }
++
++        TestResult r;
++
++        if (option_type == "std::array<float,2>") {
++            auto vals_list = json_get_array(line, "default_values");
++            std::array<float, 2> vals = {-1.0f, 1.0f};
++            if (vals_list.size() >= 2) {
++                vals[0] = std::stof(vals_list[0]);
++                vals[1] = std::stof(vals_list[1]);
++            }
++            r = test_array_float_roundtrip<2>(case_id, option_name, vals, use_expected);
++
++        } else if (option_type == "std::array<int,3>") {
++            auto vals_list = json_get_array(line, "default_values");
++            std::array<int, 3> vals = {10, 20, 30};
++            if (vals_list.size() >= 3) {
++                vals[0] = std::stoi(vals_list[0]);
++                vals[1] = std::stoi(vals_list[1]);
++                vals[2] = std::stoi(vals_list[2]);
++            }
++            r = test_array_int_roundtrip<3>(case_id, option_name, vals, use_expected);
++
++        } else if (option_type == "std::pair<int,double>") {
++            auto vals_list = json_get_array(line, "default_values");
++            int first = 42;
++            double second = 3.14;
++            if (vals_list.size() >= 2) {
++                first = std::stoi(vals_list[0]);
++                second = std::stod(vals_list[1]);
++            }
++            r = test_pair_int_double_roundtrip(case_id, option_name, first, second);
++
++        } else if (option_type == "std::vector<int>") {
++            auto vals_list = json_get_array(line, "default_values");
++            std::vector<int> vals;
++            for (const auto &v : vals_list) vals.push_back(std::stoi(v));
++            r = test_vector_int_roundtrip(case_id, option_name, vals, use_expected);
++
++        } else if (option_type == "std::array<int,4>") {
++            auto vals_list = json_get_array(line, "default_values");
++            std::array<int, 4> vals = {-5, -1, 0, 7};
++            for (std::size_t i = 0; i < vals_list.size() && i < 4; ++i)
++                vals[i] = std::stoi(vals_list[i]);
++            r = test_array_int_roundtrip<4>(case_id, option_name, vals, use_expected);
++
++        } else if (option_type == "bracket_splitting_direct") {
++            r = test_bracket_splitting_direct(case_id);
++
++        } else if (option_type == "bracket_splitting_type_size") {
++            r = test_bracket_splitting_type_size(case_id);
++
++        } else {
++            r.ok = false;
++            r.exit_code = 1;
++            r.status = "error";
++            r.exception_msg = "Unknown option_type: " + option_type;
++        }
++
++        write_result(result_file, case_id, r.ok, r.exit_code, r.status,
++                     r.exception_type, r.exception_msg,
++                     r.serialized_outputs, r.numeric_outputs);
++        case_count++;
++    }
++
++    if (case_count == 0) {
++        std::cerr << "ERROR: No cases processed from corpus" << std::endl;
++        write_result(result_file, "no_cases", false, 1, "error", "", "No cases found in corpus", "", "");
++        return 1;
++    }
++
++    std::cout << "Processed " << case_count << " cases" << std::endl;
++    return 0;
++}

@@ -1,0 +1,6 @@
+pattern,instances,tests,killed_rows,valid_rows,exposed_agents,unique_agents
+RR,20,33,28,170,25,10
+VIG,22,34,19,163,16,1
+RC,22,32,20,157,20,7
+IEC,20,36,22,166,18,3
+Union,31,135,89,656,41,

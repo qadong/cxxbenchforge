@@ -1,0 +1,58 @@
+{
+  "input_roots": [
+    "results/eval_augmented_alltools_on_14",
+    "results/eval_augmented_alltools_on_manifest_missing10",
+    "results/eval_augmented_alltools_on_remaining75_retry2_killed",
+    "results/eval_augmented_new19_agent_union_killed"
+  ],
+  "result_files": 38,
+  "total_rows": 807,
+  "valid_rows": 656,
+  "pattern_contribution": [
+    {
+      "pattern": "RR",
+      "instances": 20,
+      "tests": 33,
+      "killed_rows": 28,
+      "valid_rows": 170,
+      "exposed_agents": 25,
+      "unique_agents": 10
+    },
+    {
+      "pattern": "VIG",
+      "instances": 22,
+      "tests": 34,
+      "killed_rows": 19,
+      "valid_rows": 163,
+      "exposed_agents": 16,
+      "unique_agents": 1
+    },
+    {
+      "pattern": "RC",
+      "instances": 22,
+      "tests": 32,
+      "killed_rows": 20,
+      "valid_rows": 157,
+      "exposed_agents": 20,
+      "unique_agents": 7
+    },
+    {
+      "pattern": "IEC",
+      "instances": 20,
+      "tests": 36,
+      "killed_rows": 22,
+      "valid_rows": 166,
+      "exposed_agents": 18,
+      "unique_agents": 3
+    },
+    {
+      "pattern": "Union",
+      "instances": 31,
+      "tests": 135,
+      "killed_rows": 89,
+      "valid_rows": 656,
+      "exposed_agents": 41,
+      "unique_agents": null
+    }
+  ]
+}

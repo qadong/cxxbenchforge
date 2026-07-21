@@ -1,0 +1,396 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,120 @@
++#!/usr/bin/env python3
++"""
++BRATA corpus generator for CLI11 expected-range positional parsing.
++
++Generates test cases targeting the boundary between expected_min and expected_max
++for positional options. The key semantic behavior tested is whether the parsing
++loop consumes arguments up to expected_max (correct) or stops at expected_min (buggy).
++
++Boundary families targeted:
++  - Exactly at expected_min (e.g., 2 for expected(2,4))
++  - Between min and max (e.g., 3 for expected(2,4))
++  - Exactly at expected_max (e.g., 4 for expected(2,4))  ← CRITICAL: this is where the mutant diverges
++  - Exceeding max (e.g., 5 for expected(2,4))
++  - Below min (e.g., 1 for expected(2,4))
++  - Various min/max combinations
++  - With and without allow_extra_args
++  - Edge: expected(1,1), expected(0,0), expected(1,3), expected(3,5)
++"""
++import json
++import os
++
++def generate_cases():
++    cases = []
++
++    case_id = 0
++
++    # Define expected ranges to test
++    ranges = [
++        (1, 1),   # single required
++        (1, 3),   # range
++        (2, 2),   # exactly 2
++        (2, 4),   # the issue's range
++        (3, 5),   # another range
++        (0, 2),   # zero min
++        (1, 5),   # wider range
++    ]
++
++    for emin, emax in ranges:
++        # Test at each boundary point
++        for nargs in range(0, emax + 3):  # 0 to emax+2
++            # Skip if nargs is way beyond what's interesting
++            if nargs > emax + 2:
++                continue
++
++            args = [f"val{i}" for i in range(nargs)]
++
++            # Without allow_extra_args
++            cases.append({
++                "case_id": f"case_{case_id}",
++                "expected_min": emin,
++                "expected_max": emax,
++                "args": args,
++                "allow_extra_args": False,
++                "boundary_family": "exact_max" if nargs == emax else
++                                   "exact_min" if nargs == emin else
++                                   "between" if emin < nargs < emax else
++                                   "below_min" if nargs < emin else
++                                   "above_max"
++            })
++            case_id += 1
++
++            # With allow_extra_args
++            cases.append({
++                "case_id": f"case_{case_id}",
++                "expected_min": emin,
++                "expected_max": emax,
++                "args": args,
++                "allow_extra_args": True,
++                "boundary_family": "exact_max_allow_extra" if nargs == emax else
++                                   "exact_min_allow_extra" if nargs == emin else
++                                   "between_allow_extra" if emin < nargs < emax else
++                                   "below_min_allow_extra" if nargs < emin else
++                                   "above_max_allow_extra"
++            })
++            case_id += 1
++
++    # Additional edge cases: empty args
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "expected_min": 2,
++        "expected_max": 4,
++        "args": [],
++        "allow_extra_args": False,
++        "boundary_family": "empty"
++    })
++    case_id += 1
++
++    # Single arg with range
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "expected_min": 2,
++        "expected_max": 4,
++        "args": ["only_one"],
++        "allow_extra_args": False,
++        "boundary_family": "below_min"
++    })
++    case_id += 1
++
++    return cases
++
++def main():
++    os.makedirs("brata_corpus", exist_ok=True)
++    cases = generate_cases()
++
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for c in cases:
++            # Write only the fields the harness needs
++            out = {
++                "case_id": c["case_id"],
++                "expected_min": c["expected_min"],
++                "expected_max": c["expected_max"],
++                "args": c["args"],
++                "allow_extra_args": c["allow_extra_args"],
++            }
++            f.write(json.dumps(out) + "\n")
++
++    print(f"Generated {len(cases)} test cases to brata_corpus/corpus.jsonl")
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,270 @@
++// Copyright (c) 2024, BRATA harness for CLI11 expected-range positional parsing
++//
++// This harness tests Option::expected(min, max) on positional arguments.
++// It reads test cases from brata_corpus/corpus.jsonl and writes results
++// to brata_results/case_results.jsonl.
++//
++// The key semantic behavior tested: when a positional option has
++// expected(min, max), the parsing loop must consume arguments until
++// the count reaches max (or until arguments are exhausted), not stop at min.
++//
++// This is patch-agnostic: it uses only public CLI11 API.
++
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++
++// Simple JSON string escape
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// Simple JSON value writer
++struct JsonWriter {
++    std::ostringstream os;
++
++    void start_object() { os << '{'; }
++    void end_object() { os << '}'; }
++    void key(const std::string &k) {
++        os << '"' << json_escape(k) << "\":";
++    }
++    void string_value(const std::string &v) {
++        os << '"' << json_escape(v) << '"';
++    }
++    void int_value(int v) { os << v; }
++    void bool_value(bool v) { os << (v ? "true" : "false"); }
++    void comma() { os << ','; }
++
++    std::string str() const { return os.str(); }
++};
++
++struct TestCase {
++    std::string case_id;
++    int expected_min;
++    int expected_max;
++    std::vector<std::string> args;
++    bool allow_extra_args;
++};
++
++static TestCase parse_case(const std::string &line) {
++    // Minimal JSON parser for our corpus format
++    TestCase tc;
++    tc.expected_min = 1;
++    tc.expected_max = 1;
++    tc.allow_extra_args = false;
++
++    // Find fields by simple search
++    auto find_str = [&](const std::string &key) -> std::string {
++        auto pos = line.find('"' + key + '"');
++        if (pos == std::string::npos) return "";
++        pos = line.find('"', pos + key.size() + 3);
++        if (pos == std::string::npos) return "";
++        auto end = line.find('"', pos + 1);
++        if (end == std::string::npos) return "";
++        return line.substr(pos + 1, end - pos - 1);
++    };
++    auto find_int = [&](const std::string &key) -> int {
++        auto pos = line.find('"' + key + '"');
++        if (pos == std::string::npos) return 0;
++        pos = line.find(':', pos + key.size() + 2);
++        if (pos == std::string::npos) return 0;
++        // skip whitespace
++        while (pos + 1 < line.size() && (line[pos+1] == ' ' || line[pos+1] == '\t')) ++pos;
++        auto end = line.find_first_of(",}", pos + 1);
++        if (end == std::string::npos) return 0;
++        return std::stoi(line.substr(pos + 1, end - pos - 1));
++    };
++    auto find_bool = [&](const std::string &key) -> bool {
++        auto pos = line.find('"' + key + '"');
++        if (pos == std::string::npos) return false;
++        pos = line.find(':', pos + key.size() + 2);
++        if (pos == std::string::npos) return false;
++        return line.find("true", pos + 1) != std::string::npos;
++    };
++    // Parse args array
++    auto parse_args = [&]() -> std::vector<std::string> {
++        std::vector<std::string> result;
++        auto pos = line.find("\"args\"");
++        if (pos == std::string::npos) return result;
++        pos = line.find('[', pos);
++        if (pos == std::string::npos) return result;
++        ++pos;
++        while (pos < line.size()) {
++            // skip whitespace/comma
++            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == ',' || line[pos] == '\n' || line[pos] == '\r'))
++                ++pos;
++            if (pos >= line.size() || line[pos] == ']') break;
++            if (line[pos] == '"') {
++                auto end = line.find('"', pos + 1);
++                if (end == std::string::npos) break;
++                result.push_back(line.substr(pos + 1, end - pos - 1));
++                pos = end + 1;
++            } else {
++                break;
++            }
++        }
++        return result;
++    };
++
++    tc.case_id = find_str("case_id");
++    if (tc.case_id.empty()) tc.case_id = "unknown";
++    tc.expected_min = find_int("expected_min");
++    tc.expected_max = find_int("expected_max");
++    tc.args = parse_args();
++    tc.allow_extra_args = find_bool("allow_extra_args");
++    return tc;
++}
++
++static std::string run_test(const TestCase &tc) {
++    JsonWriter jw;
++    jw.start_object();
++
++    jw.key("case_id"); jw.string_value(tc.case_id); jw.comma();
++    jw.key("expected_min"); jw.int_value(tc.expected_min); jw.comma();
++    jw.key("expected_max"); jw.int_value(tc.expected_max); jw.comma();
++
++    std::string exception_type;
++    std::string exception_msg;
++    bool parse_ok = false;
++    int exit_code = 0;
++    std::vector<std::string> results_vec;
++
++    try {
++        CLI::App app("BRATA test harness");
++
++        // Add positional option
++        auto *opt = app.add_option("arg")->required()->expected(tc.expected_min, tc.expected_max);
++        if (tc.allow_extra_args) {
++            opt->allow_extra_args();
++        }
++
++        // Build argv
++        std::vector<std::string> all_args = {"app"};
++        all_args.insert(all_args.end(), tc.args.begin(), tc.args.end());
++
++        app.parse(all_args);
++
++        parse_ok = true;
++        results_vec = opt->results();
++    } catch (const CLI::ExtrasError &e) {
++        exception_type = "CLI::ExtrasError";
++        exception_msg = e.what();
++        exit_code = 1;
++    } catch (const CLI::ArgumentMismatch &e) {
++        exception_type = "CLI::ArgumentMismatch";
++        exception_msg = e.what();
++        exit_code = 1;
++    } catch (const CLI::Error &e) {
++        exception_type = "CLI::Error";
++        exception_msg = e.what();
++        exit_code = 1;
++    } catch (const std::exception &e) {
++        exception_type = "std::exception";
++        exception_msg = e.what();
++        exit_code = 1;
++    } catch (...) {
++        exception_type = "unknown";
++        exception_msg = "unknown exception";
++        exit_code = 1;
++    }
++
++    jw.key("ok"); jw.bool_value(parse_ok); jw.comma();
++    jw.key("exit_code"); jw.int_value(exit_code); jw.comma();
++    jw.key("status"); jw.string_value(parse_ok ? "pass" : "fail"); jw.comma();
++
++    if (!exception_type.empty()) {
++        jw.key("exception_type"); jw.string_value(exception_type); jw.comma();
++    }
++    if (!exception_msg.empty()) {
++        jw.key("exception_msg"); jw.string_value(exception_msg); jw.comma();
++    }
++
++    // Serialize the results (number of arguments consumed)
++    jw.key("numeric_outputs");
++    jw.start_object();
++    jw.key("count"); jw.int_value(static_cast<int>(results_vec.size()));
++    jw.end_object();
++
++    jw.comma();
++    // Also include the actual results as serialized_outputs
++    jw.key("serialized_outputs");
++    jw.start_object();
++    jw.key("results");
++    jw.start_object();
++    for (size_t i = 0; i < results_vec.size(); ++i) {
++        if (i > 0) jw.comma();
++        jw.key(std::to_string(i));
++        jw.string_value(results_vec[i]);
++    }
++    jw.end_object();
++    jw.end_object();
++
++    jw.end_object();
++    return jw.str();
++}
++
++int main() {
++    // Read corpus
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    // Ensure output directory exists
++    system("mkdir -p brata_results");
++
++    std::ofstream results("brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        std::cerr << "ERROR: could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_count = 0;
++    while (std::getline(corpus, line)) {
++        if (line.empty() || line[0] == '#') continue;
++        // Trim whitespace
++        auto first = line.find_first_not_of(" \t\r\n");
++        if (first == std::string::npos) continue;
++        line = line.substr(first);
++        if (line.empty()) continue;
++
++        TestCase tc = parse_case(line);
++        std::string result = run_test(tc);
++        results << result << "\n";
++        ++case_count;
++    }
++
++    if (case_count == 0) {
++        std::cerr << "ERROR: no test cases found in corpus" << std::endl;
++        return 1;
++    }
++
++    results.close();
++    std::cout << "Processed " << case_count << " test cases" << std::endl;
++    return 0;
++}

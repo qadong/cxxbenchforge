@@ -1,0 +1,845 @@
+--- a/tests/brata_debug.cpp
++++ b/tests/brata_debug.cpp
+@@ -0,0 +1,58 @@
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/functions.h>
++#include <symengine/integer.h>
++#include <symengine/rational.h>
++#include <symengine/symbol.h>
++#include <symengine/constants.h>
++#include <iostream>
++
++using namespace SymEngine;
++
++int main() {
++    auto x = symbol("x");
++    auto half = Rational::from_mpq(rational_class(1, 2));
++
++    // Test sin(x - 7*pi)
++    auto arg1 = add(x, mul(integer(-7), pi));
++    auto r1 = sin(arg1);
++    std::cout << "sin(x - 7*pi) = " << r1->__str__() << std::endl;
++
++    // Test sin(x - 7*pi/2)
++    auto arg2 = add(x, mul(integer(-7), mul(pi, half)));
++    auto r2 = sin(arg2);
++    std::cout << "sin(x - 7*pi/2) = " << r2->__str__() << std::endl;
++
++    // Test sin(x + 7*pi/2)
++    auto arg3 = add(x, mul(integer(7), mul(pi, half)));
++    auto r3 = sin(arg3);
++    std::cout << "sin(x + 7*pi/2) = " << r3->__str__() << std::endl;
++
++    // Test sin(x - 3*pi)
++    auto arg4 = add(x, mul(integer(-3), pi));
++    auto r4 = sin(arg4);
++    std::cout << "sin(x - 3*pi) = " << r4->__str__() << std::endl;
++
++    // Test sin(-3*pi - y)
++    auto y = symbol("y");
++    auto arg5 = sub(mul(integer(-3), pi), y);
++    auto r5 = sin(arg5);
++    std::cout << "sin(-3*pi - y) = " << r5->__str__() << std::endl;
++    std::cout << "sin(y) = " << sin(y)->__str__() << std::endl;
++    std::cout << "eq = " << (eq(*r5, *sin(y)) ? "true" : "false") << std::endl;
++
++    // Test cos(x - 7*pi/2)
++    auto arg6 = add(x, mul(integer(-7), mul(pi, half)));
++    auto r6 = cos(arg6);
++    std::cout << "cos(x - 7*pi/2) = " << r6->__str__() << std::endl;
++
++    // Test what eq returns for sin(x) vs sin(x)
++    std::cout << "eq(sin(x), sin(x)) = " << (eq(*sin(x), *sin(x)) ? "true" : "false") << std::endl;
++
++    // Test what eq returns for sin(x) vs -sin(-x)
++    std::cout << "eq(sin(x), -sin(-x)) = " << (eq(*sin(x), *neg(sin(neg(x)))) ? "true" : "false") << std::endl;
++
++    return 0;
++}
+--- a/tests/brata_debug2.cpp
++++ b/tests/brata_debug2.cpp
+@@ -0,0 +1,80 @@
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/functions.h>
++#include <symengine/integer.h>
++#include <symengine/rational.h>
++#include <symengine/symbol.h>
++#include <symengine/constants.h>
++#include <iostream>
++
++using namespace SymEngine;
++
++void test_case(const std::string &func, int k, const std::string &var) {
++    auto x = symbol("x");
++    auto half = Rational::from_mpq(rational_class(1, 2));
++
++    RCP<const Basic> var_expr;
++    if (var == "-x") {
++        var_expr = neg(x);
++    } else {
++        var_expr = x;
++    }
++
++    RCP<const Basic> k_pi_over_2 = mul(integer(k), mul(pi, half));
++    RCP<const Basic> arg = add(var_expr, k_pi_over_2);
++
++    RCP<const Basic> result;
++    if (func == "sin") {
++        result = sin(arg);
++    } else {
++        result = cos(arg);
++    }
++
++    int k_mod_4 = ((k % 4) + 4) % 4;
++    bool use_neg_x = (var == "-x");
++
++    RCP<const Basic> expected;
++    if (func == "sin") {
++        switch (k_mod_4) {
++            case 0: expected = use_neg_x ? sin(neg(x)) : sin(x); break;
++            case 1: expected = use_neg_x ? cos(neg(x)) : cos(x); break;
++            case 2: expected = use_neg_x ? neg(sin(neg(x))) : neg(sin(x)); break;
++            case 3: expected = use_neg_x ? neg(cos(neg(x))) : neg(cos(x)); break;
++        }
++    } else {
++        switch (k_mod_4) {
++            case 0: expected = use_neg_x ? cos(neg(x)) : cos(x); break;
++            case 1: expected = use_neg_x ? neg(sin(neg(x))) : neg(sin(x)); break;
++            case 2: expected = use_neg_x ? neg(cos(neg(x))) : neg(cos(x)); break;
++            case 3: expected = use_neg_x ? sin(neg(x)) : sin(x); break;
++        }
++    }
++
++    std::cout << func << "(" << arg->__str__() << ") = " << result->__str__()
++              << "  expected=" << expected->__str__()
++              << "  eq=" << (eq(*result, *expected) ? "true" : "false")
++              << "  k=" << k << " k_mod_4=" << k_mod_4
++              << std::endl;
++}
++
++int main() {
++    // Test various k values
++    for (int k : {-15, -14, -13, -11, -9, -7, -5, -3, -1, 0, 1, 3, 5, 7, 9, 11, 13, 15}) {
++        test_case("sin", k, "x");
++    }
++    std::cout << "---" << std::endl;
++    for (int k : {-15, -14, -13, -11, -9, -7, -5, -3, -1, 0, 1, 3, 5, 7, 9, 11, 13, 15}) {
++        test_case("cos", k, "x");
++    }
++    std::cout << "---" << std::endl;
++    for (int k : {-15, -14, -13, -11, -9, -7, -5, -3, -1, 0, 1, 3, 5, 7, 9, 11, 13, 15}) {
++        test_case("sin", k, "-x");
++    }
++    std::cout << "---" << std::endl;
++    for (int k : {-15, -14, -13, -11, -9, -7, -5, -3, -1, 0, 1, 3, 5, 7, 9, 11, 13, 15}) {
++        test_case("cos", k, "-x");
++    }
++    return 0;
++}
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,89 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for trig_simplify negative odd k behavior-gap test.
++
++Generation mode: seed_mutation (with boundary expansion)
++We generate test cases for sin/cos(x + k*pi/2) where k ranges over
++negative odd integers, plus boundary cases (0, positive, even, etc.)
++to ensure the harness is not overfitted.
++
++Each case specifies:
++  - case_id
++  - func: "sin" or "cos"
++  - expr_type: "x_plus_k_pi_over_2" or "x_minus_k_pi_over_2" or "neg_x_plus_k_pi_over_2" or "neg_x_minus_k_pi_over_2"
++  - k: integer coefficient
++  - expected: expected simplified form as a string (for reference)
++  - expected_eq_target: expression that the simplified result should equal
++"""
++import json
++import os
++import itertools
++
++def generate_cases():
++    cases = []
++
++    # Boundary families:
++    # 1. Negative odd integers (the bug territory): k = -1, -3, -5, -7, -9, -11, -13, -15
++    # 2. Positive odd integers (should already work): k = 1, 3, 5, 7, 9, 11, 13, 15
++    # 3. Negative even integers (should work): k = -2, -4, -6, -8, -10, -12, -14
++    # 4. Positive even integers (should work): k = 2, 4, 6, 8, 10, 12, 14
++    # 5. Zero: k = 0
++    # 6. Large values: k = -99, -101, 99, 101
++
++    k_values = {
++        "neg_odd": [-1, -3, -5, -7, -9, -11, -13, -15],
++        "pos_odd": [1, 3, 5, 7, 9, 11, 13, 15],
++        "neg_even": [-2, -4, -6, -8, -10, -12, -14],
++        "pos_even": [2, 4, 6, 8, 10, 12, 14],
++        "zero": [0],
++        "large_neg_odd": [-99, -101],
++        "large_pos_odd": [99, 101],
++        "large_neg_even": [-100, -102],
++        "large_pos_even": [100, 102],
++    }
++
++    # For each k, we test sin and cos with various expression forms
++    # The argument is always x + k*pi/2 (where k can be negative)
++    # We test both sin and cos
++
++    case_id = 0
++    for family_name, ks in k_values.items():
++        for k in ks:
++            for func in ["sin", "cos"]:
++                # Form: func(x + k*pi/2)
++                case = {
++                    "case_id": f"case_{case_id}",
++                    "func": func,
++                    "k": k,
++                    "family": family_name,
++                    "expr_form": "x_plus_k_pi_over_2",
++                    "var": "x",
++                    "sign": "+" if k >= 0 else "-",
++                }
++                cases.append(case)
++                case_id += 1
++
++                # Form: func(-x + k*pi/2)
++                case = {
++                    "case_id": f"case_{case_id}",
++                    "func": func,
++                    "k": k,
++                    "family": family_name,
++                    "expr_form": "neg_x_plus_k_pi_over_2",
++                    "var": "-x",
++                    "sign": "+" if k >= 0 else "-",
++                }
++                cases.append(case)
++                case_id += 1
++
++    return cases
++
++def main():
++    cases = generate_cases()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} test cases to brata_corpus/corpus.jsonl")
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,215 @@
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/functions.h>
++#include <symengine/integer.h>
++#include <symengine/rational.h>
++#include <symengine/symbol.h>
++#include <symengine/constants.h>
++
++#include <iostream>
++#include <fstream>
++#include <string>
++#include <sstream>
++#include <cstdlib>
++
++using namespace SymEngine;
++
++std::string json_escape(const std::string &s)
++{
++    std::ostringstream oss;
++    for (size_t i = 0; i < s.size(); i++) {
++        char c = s[i];
++        switch (c) {
++            case '"': oss << "\\\""; break;
++            case '\\': oss << "\\\\"; break;
++            case '\n': oss << "\\n"; break;
++            case '\r': oss << "\\r"; break;
++            case '\t': oss << "\\t"; break;
++            default: oss << c;
++        }
++    }
++    return oss.str();
++}
++
++void write_result(std::ostream &out, const std::string &case_id,
++                  bool ok, int exit_code, const std::string &status,
++                  const std::string &simplified_str,
++                  const std::string &expected_str,
++                  const std::string &exception_type = "",
++                  const std::string &exception_msg = "")
++{
++    out << "{";
++    out << "\"case_id\":\"" << json_escape(case_id) << "\",";
++    out << "\"ok\":" << (ok ? "true" : "false") << ",";
++    out << "\"exit_code\":" << exit_code << ",";
++    out << "\"status\":\"" << json_escape(status) << "\",";
++    out << "\"serialized_outputs\":{";
++    out << "\"simplified\":\"" << json_escape(simplified_str) << "\",";
++    out << "\"expected\":\"" << json_escape(expected_str) << "\"";
++    out << "}";
++    if (!exception_type.empty()) {
++        out << ",\"exception_type\":\"" << json_escape(exception_type) << "\"";
++    }
++    if (!exception_msg.empty()) {
++        out << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++    }
++    out << "}\n";
++    out.flush();
++}
++
++std::string get_field(const std::string &line, const std::string &key)
++{
++    std::string search = "\"" + key + "\":\"";
++    size_t pos = line.find(search);
++    if (pos == std::string::npos) return "";
++    pos += search.size();
++    size_t end = line.find("\"", pos);
++    if (end == std::string::npos) return "";
++    return line.substr(pos, end - pos);
++}
++
++int get_int_field(const std::string &line, const std::string &key)
++{
++    std::string search = "\"" + key + "\":";
++    size_t pos = line.find(search);
++    if (pos == std::string::npos) return 0;
++    pos += search.size();
++    while (pos < line.size() && line[pos] == ' ') pos++;
++    bool neg = false;
++    if (pos < line.size() && line[pos] == '-') { neg = true; pos++; }
++    int val = 0;
++    while (pos < line.size() && line[pos] >= '0' && line[pos] <= '9') {
++        val = val * 10 + (line[pos] - '0');
++        pos++;
++    }
++    return neg ? -val : val;
++}
++
++int main(int argc, char *argv[])
++{
++    std::string corpus_path = "/home/symengine/brata_corpus/corpus.jsonl";
++    std::string results_path = "/home/symengine/brata_results/case_results.jsonl";
++
++
++    std::cerr << "DEBUG: corpus_path=" << corpus_path << std::endl;
++    std::cerr << "DEBUG: results_path=" << results_path << std::endl;
++
++    std::ifstream corpus(corpus_path.c_str());
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: Could not open " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::ofstream results(results_path.c_str());
++    if (!results.is_open()) {
++        std::cerr << "ERROR: Could not open " << results_path << std::endl;
++        return 1;
++    }
++
++    RCP<const Basic> x = symbol("x");
++    RCP<const Basic> half = Rational::from_mpq(rational_class(1, 2));
++
++    std::string line;
++    int line_num = 0;
++    int total_cases = 0;
++    int passed = 0;
++    int failed = 0;
++
++        std::cerr << "DEBUG: line=" << line.substr(0, 100) << std::endl;
++
++
++    while (std::getline(corpus, line)) {
++        line_num++;
++        if (line.empty()) continue;
++
++        std::string case_id = get_field(line, "case_id");
++        std::string func_name = get_field(line, "func");
++        int k = get_int_field(line, "k");
++        std::string var_name = get_field(line, "var");
++
++        if (case_id.empty() || func_name.empty()) {
++            write_result(results, "parse_error_" + std::to_string(line_num),
++                         false, 1, "error", "", "",
++                         "ParseError", "Could not parse case fields");
++            failed++;
++            continue;
++        }
++
++        total_cases++;
++
++        try {
++            RCP<const Basic> var_expr;
++            if (var_name == "-x") {
++                var_expr = neg(x);
++            } else {
++                var_expr = x;
++            }
++
++            RCP<const Basic> k_pi_over_2 = mul(integer(k), mul(pi, half));
++            RCP<const Basic> arg = add(var_expr, k_pi_over_2);
++
++            RCP<const Basic> result;
++            if (func_name == "sin") {
++                result = sin(arg);
++            } else if (func_name == "cos") {
++                result = cos(arg);
++            } else {
++                write_result(results, case_id, false, 1, "error",
++                             "", "", "UnknownFunc",
++                             "Unknown function: " + func_name);
++                failed++;
++                continue;
++            }
++
++            std::string simplified_str = result->__str__();
++
++            int k_mod_4 = ((k % 4) + 4) % 4;
++            bool use_neg_x = (var_name == "-x");
++
++            RCP<const Basic> expected;
++            if (func_name == "sin") {
++                switch (k_mod_4) {
++                    case 0: expected = use_neg_x ? sin(neg(x)) : sin(x); break;
++                    case 1: expected = use_neg_x ? cos(neg(x)) : cos(x); break;
++                    case 2: expected = use_neg_x ? neg(sin(neg(x))) : neg(sin(x)); break;
++                    case 3: expected = use_neg_x ? neg(cos(neg(x))) : neg(cos(x)); break;
++                }
++            } else {
++                switch (k_mod_4) {
++                    case 0: expected = use_neg_x ? cos(neg(x)) : cos(x); break;
++                    case 1: expected = use_neg_x ? neg(sin(neg(x))) : neg(sin(x)); break;
++                    case 2: expected = use_neg_x ? neg(cos(neg(x))) : neg(cos(x)); break;
++                    case 3: expected = use_neg_x ? sin(neg(x)) : sin(x); break;
++                }
++            }
++
++            std::string expected_str = expected->__str__();
++            bool ok = eq(*result, *expected);
++
++            if (ok) {
++                write_result(results, case_id, true, 0, "pass",
++                             simplified_str, expected_str);
++                passed++;
++            } else {
++                write_result(results, case_id, false, 0, "fail",
++                             simplified_str, expected_str);
++                failed++;
++            }
++
++        } catch (const std::exception &e) {
++            write_result(results, case_id, false, 1, "error",
++                         "", "", "Exception", e.what());
++            failed++;
++        }
++    }
++
++    corpus.close();
++    results.close();
++
++    std::cerr << "Total: " << total_cases << " Passed: " << passed
++              << " Failed: " << failed << std::endl;
++
++    return failed > 0 ? 1 : 0;
++}
+--- a/tests/brata_replay.py
++++ b/tests/brata_replay.py
+@@ -0,0 +1,189 @@
++#!/usr/bin/env python3
++"""Replay harness for trig_simplify negative odd k behavior-gap test.
++
++Reads corpus.jsonl, evaluates trig expressions using SymEngine C++ library
++via a compiled helper, and writes case_results.jsonl.
++"""
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import shutil
++
++def main():
++    corpus_path = "/home/symengine/brata_corpus/corpus.jsonl"
++    results_path = "/home/symengine/brata_results/case_results.jsonl"
++
++    if not os.path.exists(corpus_path):
++        print(f"ERROR: Corpus not found at {corpus_path}", file=sys.stderr)
++        sys.exit(1)
++
++    os.makedirs(os.path.dirname(results_path), exist_ok=True)
++
++    cases = []
++    with open(corpus_path, 'r') as f:
++        for line in f:
++            line = line.strip()
++            if line:
++                cases.append(json.loads(line))
++
++    print(f"Loaded {len(cases)} test cases", file=sys.stderr)
++
++    # Build a single C++ program that processes all cases
++    # We'll generate the C++ code with all cases embedded
++    cpp_lines = [
++        '#include <symengine/basic.h>',
++        '#include <symengine/add.h>',
++        '#include <symengine/mul.h>',
++        '#include <symengine/pow.h>',
++        '#include <symengine/functions.h>',
++        '#include <symengine/integer.h>',
++        '#include <symengine/rational.h>',
++        '#include <symengine/symbol.h>',
++        '#include <symengine/constants.h>',
++        '#include <iostream>',
++        '#include <string>',
++        '#include <sstream>',
++        '',
++        'using namespace SymEngine;',
++        '',
++        'std::string json_escape(const std::string &s) {',
++        '    std::ostringstream oss;',
++        '    for (size_t i = 0; i < s.size(); i++) {',
++        '        char c = s[i];',
++        '        switch (c) {',
++        '            case \'"\': oss << "\\\\\\""; break;',
++        '            case \'\\\\\': oss << "\\\\\\\\"; break;',
++        '            case \'\\n\': oss << "\\\\n"; break;',
++        '            case \'\\r\': oss << "\\\\r"; break;',
++        '            case \'\\t\': oss << "\\\\t"; break;',
++        '            default: oss << c;',
++        '        }',
++        '    }',
++        '    return oss.str();',
++        '}',
++        '',
++        'int main() {',
++        '    auto x = symbol("x");',
++        '    auto half = Rational::from_mpq(rational_class(1, 2));',
++        '',
++    ]
++
++    for case in cases:
++        case_id = case.get("case_id", "unknown")
++        func_name = case.get("func", "")
++        k = case.get("k", 0)
++        var_name = case.get("var", "x")
++
++        cpp_lines.append(f'    {{ // {case_id}')
++        cpp_lines.append(f'    RCP<const Basic> var_expr;')
++        if var_name == "-x":
++            cpp_lines.append(f'    var_expr = neg(x);')
++        else:
++            cpp_lines.append(f'    var_expr = x;')
++        cpp_lines.append(f'    RCP<const Basic> k_pi_over_2 = mul(integer({k}), mul(pi, half));')
++        cpp_lines.append(f'    RCP<const Basic> arg = add(var_expr, k_pi_over_2);')
++        cpp_lines.append(f'    RCP<const Basic> result;')
++        if func_name == "sin":
++            cpp_lines.append(f'    result = sin(arg);')
++        else:
++            cpp_lines.append(f'    result = cos(arg);')
++
++        # Compute expected
++        k_mod_4 = ((k % 4) + 4) % 4
++        use_neg_x = (var_name == "-x")
++
++        if func_name == "sin":
++            if k_mod_4 == 0:
++                expected_str = "sin(neg(x))" if use_neg_x else "sin(x)"
++            elif k_mod_4 == 1:
++                expected_str = "cos(neg(x))" if use_neg_x else "cos(x)"
++            elif k_mod_4 == 2:
++                expected_str = "neg(sin(neg(x)))" if use_neg_x else "neg(sin(x))"
++            else:
++                expected_str = "neg(cos(neg(x)))" if use_neg_x else "neg(cos(x))"
++        else:
++            if k_mod_4 == 0:
++                expected_str = "cos(neg(x))" if use_neg_x else "cos(x)"
++            elif k_mod_4 == 1:
++                expected_str = "neg(sin(neg(x)))" if use_neg_x else "neg(sin(x))"
++            elif k_mod_4 == 2:
++                expected_str = "neg(cos(neg(x)))" if use_neg_x else "neg(cos(x))"
++            else:
++                expected_str = "sin(neg(x))" if use_neg_x else "sin(x)"
++
++        cpp_lines.append(f'    RCP<const Basic> expected = {expected_str};')
++        cpp_lines.append(f'    std::cout << "{case_id}|" << result->__str__() << "|" << expected->__str__() << "|" << (eq(*result, *expected) ? "true" : "false") << std::endl;')
++        cpp_lines.append('    }')
++
++    cpp_lines.append('    return 0;')
++    cpp_lines.append('}')
++
++    cpp_code = '\n'.join(cpp_lines)
++
++    # Write and compile
++    tmp_dir = tempfile.mkdtemp()
++    cpp_file = os.path.join(tmp_dir, "harness.cpp")
++    bin_file = os.path.join(tmp_dir, "harness")
++    with open(cpp_file, 'w') as f:
++        f.write(cpp_code)
++
++    compile_cmd = [
++        "g++", "-std=c++11",
++        "-I", "/home/symengine",
++        "-I", "/home/symengine/build/symengine",
++        "-I", "/home/symengine/build",
++        "-o", bin_file, cpp_file,
++        "/home/symengine/build/symengine/libsymengine.a",
++        "/usr/lib/x86_64-linux-gnu/libgmp.so"
++    ]
++    result = subprocess.run(compile_cmd, capture_output=True, text=True)
++    if result.returncode != 0:
++        print(f"Compile error: {result.stderr}", file=sys.stderr)
++        shutil.rmtree(tmp_dir, ignore_errors=True)
++        sys.exit(1)
++
++    # Run
++    run_result = subprocess.run([bin_file], capture_output=True, text=True)
++    if run_result.returncode != 0:
++        print(f"Runtime error: {run_result.stderr}", file=sys.stderr)
++        shutil.rmtree(tmp_dir, ignore_errors=True)
++        sys.exit(1)
++
++    # Parse output
++    results = []
++    for line in run_result.stdout.strip().split('\n'):
++        if not line:
++            continue
++        parts = line.split('|')
++        if len(parts) >= 4:
++            case_id = parts[0]
++            simplified = parts[1]
++            expected = parts[2]
++            eq_result = parts[3] == "true"
++            results.append({
++                "case_id": case_id,
++                "ok": eq_result,
++                "exit_code": 0,
++                "status": "pass" if eq_result else "fail",
++                "serialized_outputs": {
++                    "simplified": simplified,
++                    "expected": expected
++                }
++            })
++
++    # Write results
++    with open(results_path, 'w') as f:
++        for r in results:
++            f.write(json.dumps(r) + "\n")
++
++    passed = sum(1 for r in results if r.get("status") == "pass")
++    failed = sum(1 for r in results if r.get("status") != "pass")
++    print(f"Total: {len(results)} Passed: {passed} Failed: {failed}", file=sys.stderr)
++
++    shutil.rmtree(tmp_dir, ignore_errors=True)
++    return 0 if failed == 0 else 1
++
++if __name__ == "__main__":
++    sys.exit(main())
+--- a/tests/brata_verify_bug.py
++++ b/tests/brata_verify_bug.py
+@@ -0,0 +1,97 @@
++#!/usr/bin/env python3
++"""Test that the harness detects the bug by running against old (unfixed) code."""
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import shutil
++
++def build_and_run(cpp_code, description):
++    tmp_dir = tempfile.mkdtemp()
++    cpp_file = os.path.join(tmp_dir, "test.cpp")
++    bin_file = os.path.join(tmp_dir, "test")
++    with open(cpp_file, 'w') as f:
++        f.write(cpp_code)
++
++    compile_cmd = [
++        "g++", "-std=c++11",
++        "-I", "/home/symengine",
++        "-I", "/home/symengine/build/symengine",
++        "-I", "/home/symengine/build",
++        "-o", bin_file, cpp_file,
++        "/home/symengine/build/symengine/libsymengine.a",
++        "/usr/lib/x86_64-linux-gnu/libgmp.so"
++    ]
++    result = subprocess.run(compile_cmd, capture_output=True, text=True)
++    if result.returncode != 0:
++        print(f"COMPILE ERROR ({description}): {result.stderr[:500]}", file=sys.stderr)
++        shutil.rmtree(tmp_dir, ignore_errors=True)
++        return None
++
++    run_result = subprocess.run([bin_file], capture_output=True, text=True)
++    shutil.rmtree(tmp_dir, ignore_errors=True)
++    
++    if run_result.returncode != 0:
++        print(f"RUNTIME ERROR ({description}): {run_result.stderr[:500]}", file=sys.stderr)
++        return None
++    
++    return run_result.stdout.strip()
++
++# Test cases that should expose the bug
++test_cases = [
++    ("sin(x - 7*pi)", "sin", -14, "x"),
++    ("sin(x - 5*pi)", "sin", -10, "x"),
++    ("sin(x - 3*pi)", "sin", -6, "x"),
++    ("sin(x - pi)", "sin", -2, "x"),
++    ("cos(x - 7*pi)", "cos", -14, "x"),
++    ("cos(x - 5*pi)", "cos", -10, "x"),
++]
++
++for desc, func, k, var in test_cases:
++    cpp = f'''
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/functions.h>
++#include <symengine/integer.h>
++#include <symengine/rational.h>
++#include <symengine/symbol.h>
++#include <symengine/constants.h>
++#include <iostream>
++using namespace SymEngine;
++int main() {{
++    auto x = symbol("x");
++    auto half = Rational::from_mpq(rational_class(1, 2));
++    RCP<const Basic> var_expr = x;
++    RCP<const Basic> k_pi_over_2 = mul(integer({k}), mul(pi, half));
++    RCP<const Basic> arg = add(var_expr, k_pi_over_2);
++    RCP<const Basic> result;
++    if (std::string("{func}") == "sin") result = sin(arg);
++    else result = cos(arg);
++    std::cout << result->__str__() << std::endl;
++    return 0;
++}}
++'''
++    result = build_and_run(cpp, desc)
++    if result:
++        print(f"{desc} = {result}")
++    else:
++        print(f"{desc} = FAILED")
++
++# Now test what the expected values should be
++print("\n--- Expected values (using eq with golden patch) ---")
++for desc, func, k, var in test_cases:
++    k_mod_4 = ((k % 4) + 4) % 4
++    if func == "sin":
++        if k_mod_4 == 0: exp = "sin(x)"
++        elif k_mod_4 == 1: exp = "cos(x)"
++        elif k_mod_4 == 2: exp = "-sin(x)"
++        else: exp = "-cos(x)"
++    else:
++        if k_mod_4 == 0: exp = "cos(x)"
++        elif k_mod_4 == 1: exp = "-sin(x)"
++        elif k_mod_4 == 2: exp = "-cos(x)"
++        else: exp = "sin(x)"
++    print(f"{desc} expected = {exp}")
+--- a/tests/brata_verify_golden.py
++++ b/tests/brata_verify_golden.py
+@@ -0,0 +1,96 @@
++#!/usr/bin/env python3
++"""Test the harness against the original buggy code (without mp_abs fix)."""
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import shutil
++
++def build_and_run(cpp_code, description):
++    tmp_dir = tempfile.mkdtemp()
++    cpp_file = os.path.join(tmp_dir, "test.cpp")
++    bin_file = os.path.join(tmp_dir, "test")
++    with open(cpp_file, 'w') as f:
++        f.write(cpp_code)
++
++    compile_cmd = [
++        "g++", "-std=c++11",
++        "-I", "/home/symengine",
++        "-I", "/home/symengine/build/symengine",
++        "-I", "/home/symengine/build",
++        "-o", bin_file, cpp_file,
++        "/home/symengine/build/symengine/libsymengine.a",
++        "/usr/lib/x86_64-linux-gnu/libgmp.so"
++    ]
++    result = subprocess.run(compile_cmd, capture_output=True, text=True)
++    if result.returncode != 0:
++        print(f"COMPILE ERROR ({description}): {result.stderr[:500]}", file=sys.stderr)
++        shutil.rmtree(tmp_dir, ignore_errors=True)
++        return None
++
++    run_result = subprocess.run([bin_file], capture_output=True, text=True)
++    shutil.rmtree(tmp_dir, ignore_errors=True)
++    
++    if run_result.returncode != 0:
++        print(f"RUNTIME ERROR ({description}): {run_result.stderr[:500]}", file=sys.stderr)
++        return None
++    
++    return run_result.stdout.strip()
++
++# Test the ORIGINAL code (without mp_abs) by directly implementing the old behavior
++# The original code does: m = n (no mp_abs)
++# We can test this by checking what sin(x - 7*pi) produces WITHOUT the fix
++
++# Actually, the golden patch IS applied. Let me check if we can detect the difference
++# by looking at what the code produces for specific inputs.
++
++# Test cases that should FAIL with the original buggy code
++test_cases = [
++    ("sin(x - 7*pi/2)", "sin", -7, "x", "cos(x)"),       # k=-7, k_mod_4=1
++    ("sin(x - 5*pi/2)", "sin", -5, "x", "-cos(x)"),      # k=-5, k_mod_4=3
++    ("sin(x - 3*pi/2)", "sin", -3, "x", "cos(x)"),       # k=-3, k_mod_4=1
++    ("sin(x - pi/2)", "sin", -1, "x", "-cos(x)"),        # k=-1, k_mod_4=3
++    ("cos(x - 7*pi/2)", "cos", -7, "x", "-sin(x)"),      # k=-7, k_mod_4=1
++    ("cos(x - 5*pi/2)", "cos", -5, "x", "sin(x)"),       # k=-5, k_mod_4=3
++    ("cos(x - 3*pi/2)", "cos", -3, "x", "-sin(x)"),      # k=-3, k_mod_4=1
++    ("cos(x - pi/2)", "cos", -1, "x", "sin(x)"),         # k=-1, k_mod_4=3
++]
++
++print("Testing with GOLDEN patch (mp_abs fix applied):")
++for desc, func, k, var, expected in test_cases:
++    cpp = f'''
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/functions.h>
++#include <symengine/integer.h>
++#include <symengine/rational.h>
++#include <symengine/symbol.h>
++#include <symengine/constants.h>
++#include <iostream>
++using namespace SymEngine;
++int main() {{
++    auto x = symbol("x");
++    auto half = Rational::from_mpq(rational_class(1, 2));
++    RCP<const Basic> var_expr = x;
++    RCP<const Basic> k_pi_over_2 = mul(integer({k}), mul(pi, half));
++    RCP<const Basic> arg = add(var_expr, k_pi_over_2);
++    RCP<const Basic> result;
++    if (std::string("{func}") == "sin") result = sin(arg);
++    else result = cos(arg);
++    std::cout << result->__str__() << std::endl;
++    return 0;
++}}
++'''
++    result = build_and_run(cpp, desc)
++    if result:
++        match = "PASS" if result == expected else "FAIL"
++        print(f"  {desc} = {result} (expected {expected}) [{match}]")
++    else:
++        print(f"  {desc} = ERROR")
++
++print()
++print("Note: The golden patch IS applied to the code. To test the ORIGINAL buggy behavior,")
++print("we would need to rebuild without the patch. The above shows the FIXED behavior.")

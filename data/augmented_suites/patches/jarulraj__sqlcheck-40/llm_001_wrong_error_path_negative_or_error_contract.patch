@@ -1,0 +1,773 @@
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -15,6 +15,15 @@
+ )
+ add_test(NAME TestSuite COMMAND test_suite)
+ 
++# ---[ BRATA HARNESS
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness sqlcheck_library
++${GTEST_BOTH_LIBRARIES}
++googletest
++${GLOG_LIBRARIES}
++${CMAKE_THREAD_LIBS_INIT}
++)
++
+ # --[ Add "make check" target
+ 
+ set(CTEST_FLAGS "")
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,217 @@
++// BRATA Replay Harness — Direct GetTableName + CheckStatement
++//
++// Reads corpus.jsonl, for each SQL statement:
++// 1. Lowercases the statement (as CheckStatement does internally)
++// 2. Calls GetTableName() directly and records the result
++// 3. Calls CheckStatement() and records checker_stats
++//
++// This exercises GetTableName() through both direct and indirect paths,
++// so mutants affecting either GetTableName or its callers are observable.
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <cstdlib>
++#include <map>
++#include <memory>
++#include <algorithm>
++#include <cctype>
++
++#include "checker.h"
++#include "configuration.h"
++#include "list.h"
++
++// Forward declaration of GetTableName (defined in list.cpp, not in list.h)
++namespace sqlcheck {
++std::string GetTableName(const std::string& sql_statement);
++}
++
++static std::string json_escape(const std::string& s) {
++    std::ostringstream oss;
++    for (char c : s) {
++        switch (c) {
++            case '\\': oss << "\\\\"; break;
++            case '"':  oss << "\\\""; break;
++            case '\n': oss << "\\n"; break;
++            case '\r': oss << "\\r"; break;
++            case '\t': oss << "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x",
++                                  static_cast<unsigned char>(c));
++                    oss << buf;
++                } else {
++                    oss << c;
++                }
++                break;
++        }
++    }
++    return oss.str();
++}
++
++static void write_result(std::ofstream& out,
++                         const std::string& case_id,
++                         bool ok, int exit_code,
++                         const std::string& status,
++                         const std::string& table_name,
++                         int total_issues,
++                         int high_risk_count,
++                         int med_risk_count,
++                         int low_risk_count,
++                         const std::string& exc_type,
++                         const std::string& exc_msg) {
++    out << "{"
++        << "\"case_id\":\"" << json_escape(case_id) << "\","
++        << "\"ok\":" << (ok ? "true" : "false") << ","
++        << "\"exit_code\":" << exit_code << ","
++        << "\"status\":\"" << json_escape(status) << "\","
++        << "\"serialized_outputs\":{"
++        << "\"table_name\":\"" << json_escape(table_name) << "\""
++        << "},"
++        << "\"numeric_outputs\":{"
++        << "\"total_issues\":" << total_issues << ","
++        << "\"high_risk\":" << high_risk_count << ","
++        << "\"medium_risk\":" << med_risk_count << ","
++        << "\"low_risk\":" << low_risk_count
++        << "},"
++        << "\"exception_type\":\"" << json_escape(exc_type) << "\","
++        << "\"exception_msg\":\"" << json_escape(exc_msg) << "\""
++        << "}\n";
++    (void)exc_type;
++    (void)exc_msg;
++}
++
++int main() {
++    std::ifstream infile("brata_corpus/corpus.jsonl");
++    if (!infile.is_open()) {
++        std::cerr << "ERROR: could not open brata_corpus/corpus.jsonl\n";
++        return 1;
++    }
++
++    std::ofstream outfile("brata_results/case_results.jsonl");
++    if (!outfile.is_open()) {
++        std::cerr << "ERROR: could not open brata_results/case_results.jsonl\n";
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    while (std::getline(infile, line)) {
++        line_num++;
++        if (line.empty()) continue;
++
++        std::string case_id;
++        std::string sql_statement;
++
++        std::size_t pos = line.find("\"case_id\": \"");
++        if (pos != std::string::npos) {
++            pos += 11;
++            std::size_t end = line.find("\"", pos);
++            if (end != std::string::npos) {
++                case_id = line.substr(pos, end - pos);
++            }
++        } else {
++            pos = line.find("\"case_id\":\"");
++            if (pos != std::string::npos) {
++                pos += 10;
++                std::size_t end = line.find("\"", pos);
++                if (end != std::string::npos) {
++                    case_id = line.substr(pos, end - pos);
++                }
++            }
++        }
++
++        pos = line.find("\"sql_statement\": \"");
++        if (pos != std::string::npos) {
++            pos += 18;
++            std::size_t end = line.find("\"", pos);
++            if (end != std::string::npos) {
++                sql_statement = line.substr(pos, end - pos);
++            }
++        } else {
++            pos = line.find("\"sql_statement\":\"");
++            if (pos != std::string::npos) {
++                pos += 17;
++                std::size_t end = line.find("\"", pos);
++                if (end != std::string::npos) {
++                    sql_statement = line.substr(pos, end - pos);
++                }
++            }
++        }
++
++        if (case_id.empty()) {
++            case_id = "line_" + std::to_string(line_num);
++        }
++
++        std::string exc_type;
++        std::string exc_msg;
++        int exit_code = 0;
++        std::string table_name;
++        int total_issues = 0;
++        int high_risk = 0;
++        int med_risk = 0;
++        int low_risk = 0;
++        bool crashed = false;
++
++        try {
++            // Lowercase the statement (as CheckStatement does internally)
++            std::string lower_stmt = sql_statement;
++            std::transform(lower_stmt.begin(), lower_stmt.end(),
++                           lower_stmt.begin(), ::tolower);
++
++            // Step 1: Call GetTableName directly with lowercased statement
++            table_name = sqlcheck::GetTableName(lower_stmt);
++
++            // Step 2: Call CheckStatement to exercise the full pipeline
++            sqlcheck::Configuration config;
++            config.testing_mode = true;
++            config.verbose = false;
++            config.color_mode = false;
++            config.risk_level = sqlcheck::RISK_LEVEL_ALL;
++
++            sqlcheck::CheckStatement(config, sql_statement);
++
++            // Read checker_stats
++            total_issues = config.checker_stats[sqlcheck::RISK_LEVEL_ALL];
++            high_risk = config.checker_stats[sqlcheck::RISK_LEVEL_HIGH];
++            med_risk = config.checker_stats[sqlcheck::RISK_LEVEL_MEDIUM];
++            low_risk = config.checker_stats[sqlcheck::RISK_LEVEL_LOW];
++
++            if (total_issues > 0) {
++                exit_code = 1;
++            }
++
++        } catch (const std::exception& e) {
++            exc_type = "std::exception";
++            exc_msg = e.what();
++            crashed = true;
++            exit_code = 1;
++        } catch (...) {
++            exc_type = "unknown";
++            exc_msg = "non-std exception";
++            crashed = true;
++            exit_code = 1;
++        }
++
++        if (crashed) {
++            write_result(outfile, case_id, false, exit_code, "error",
++                         "", 0, 0, 0, 0, exc_type, exc_msg);
++        } else {
++            write_result(outfile, case_id, true, exit_code, "pass",
++                         table_name,
++                         total_issues, high_risk, med_risk, low_risk,
++                         "", "");
++        }
++    }
++
++    if (line_num == 0) {
++        std::cerr << "ERROR: corpus is empty\n";
++        return 1;
++    }
++
++    outfile.close();
++    std::cout << "Processed " << line_num << " cases." << std::endl;
++    return 0;
++}
+--- a/test/gen_corpus.py
++++ b/test/gen_corpus.py
+@@ -0,0 +1,218 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing through the full Check() path.
++
++Generation mode: seed_mutation with boundary-focused expansion.
++Seeds from the known issue: CREATE TABLE t0(c0 INT); (no space before paren).
++Systematically mutate whitespace, table names, columns, and structure.
++
++Key design: includes cases that trigger CheckRecursiveDependency and
++CheckVariableAttribute — the two functions where llm_001_wrong_error_path
++mutant replaces GetTableName() with empty string. Observable difference
++is in checker_stats (total_issues, high_risk, medium_risk counts).
++"""
++
++import json
++import os
++
++
++def make_case(case_id, sql_statement):
++    """Create a corpus entry."""
++    return {
++        "case_id": case_id,
++        "sql_statement": sql_statement
++    }
++
++
++def generate_cases():
++    cases = []
++    cid = 0
++
++    # ============================================================
++    # FAMILY A: Recursive Dependency triggers (self-referencing FK)
++    # These exercise CheckRecursiveDependency which calls GetTableName.
++    # With llm_001 mutant, table_name is always "" so the check is skipped.
++    # ============================================================
++
++    # A1: Self-referencing FK with space before paren
++    cases.append(make_case(f"case_{cid}",
++        "CREATE TABLE Comments (comment_id SERIAL PRIMARY KEY, "
++        "parent_id BIGINT UNSIGNED, "
++        "FOREIGN KEY (parent_id) REFERENCES Comments(comment_id));"))
++    cid += 1
++
++    # A2: Self-referencing FK, no space before paren (bug trigger)
++    cases.append(make_case(f"case_{cid}",
++        "CREATE TABLE Employees(emp_id SERIAL PRIMARY KEY, "
++        "manager_id INT, "
++        "FOREIGN KEY (manager_id) REFERENCES Employees(emp_id));"))
++    cid += 1
++
++    # A3: Self-referencing FK, multiple spaces
++    cases.append(make_case(f"case_{cid}",
++        "CREATE TABLE Categories  (cat_id SERIAL PRIMARY KEY, "
++        "parent_cat_id INT, "
++        "FOREIGN KEY (parent_cat_id) REFERENCES Categories(cat_id));"))
++    cid += 1
++
++    # A4: Self-referencing FK, lowercase
++    cases.append(make_case(f"case_{cid}",
++        "create table nodes(node_id serial primary key, "
++        "parent_id int, "
++        "foreign key (parent_id) references nodes(node_id));"))
++    cid += 1
++
++    # A5: Self-referencing FK, single-char table name, no space
++    cases.append(make_case(f"case_{cid}",
++        "CREATE TABLE t(id INT PRIMARY KEY, pid INT REFERENCES t(id));"))
++    cid += 1
++
++    # ============================================================
++    # FAMILY B: Variable Attribute triggers (table name has "attribute")
++    # These exercise CheckVariableAttribute which calls GetTableName.
++    # With llm_001 mutant, table_name is always "" so the check is skipped.
++    # ============================================================
++
++    # B1: Table name contains "attribute", space before paren
++    cases.append(make_case(f"case_{cid}",
++        "CREATE TABLE IssueAttributes (issue_id INT, attr_name VARCHAR(100), "
++        "attr_value VARCHAR(100), PRIMARY KEY (issue_id, attr_name));"))
++    cid += 1
++
++    # B2: Table name contains "attribute", no space before paren
++    cases.append(make_case(f"case_{cid}",
++        "CREATE TABLE ProductAttributes(prod_id INT, attr_name VARCHAR(100), "
++        "attr_value VARCHAR(100));"))
++    cid += 1
++
++    # B3: Table name contains "attribute", multiple spaces
++    cases.append(make_case(f"case_{cid}",
++        "CREATE TABLE UserAttributes  (user_id INT, attr_name VARCHAR(100));"))
++    cid += 1
++
++    # B4: Table name contains "attribute", lowercase
++    cases.append(make_case(f"case_{cid}",
++        "create table sessionattributes(session_id int, attr_name varchar(100));"))
++    cid += 1
++
++    # ============================================================
++    # FAMILY C: No space before '(' — the original bug trigger
++    # These exercise GetTableName through various checkers.
++    # ============================================================
++
++    # C1: Single-char table name, no space
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t(c INT);"))
++    cid += 1
++
++    # C2: Multi-char table name, no space
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t0(c0 INT);"))
++    cid += 1
++
++    # C3: Longer table name, no space
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE my_table(col1 INT);"))
++    cid += 1
++
++    # C4: Table name with numbers, no space
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t123(c0 INT);"))
++    cid += 1
++
++    # C5: Multiple columns, no space
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t0(c0 INT, c1 VARCHAR(10));"))
++    cid += 1
++
++    # ============================================================
++    # FAMILY D: Single space before '(' — normal case
++    # ============================================================
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t (c INT);"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t0 (c0 INT);"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE my_table (col1 INT);"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t0 (c0 INT, c1 VARCHAR(10));"))
++    cid += 1
++
++    # ============================================================
++    # FAMILY E: Multiple spaces before '('
++    # ============================================================
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t  (c INT);"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t0   (c0 INT);"))
++    cid += 1
++
++    # ============================================================
++    # FAMILY F: Multiple spaces between TABLE and table name
++    # ============================================================
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE  t (c INT);"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE   t0 (c0 INT);"))
++    cid += 1
++
++    # ============================================================
++    # FAMILY G: Leading/trailing whitespace
++    # ============================================================
++    cases.append(make_case(f"case_{cid}", "  CREATE TABLE t (c INT);"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "  CREATE TABLE t0(c0 INT);"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t (c INT);  "))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t0(c0 INT);  "))
++    cid += 1
++
++    # ============================================================
++    # FAMILY H: Non-CREATE TABLE statements
++    # ============================================================
++    cases.append(make_case(f"case_{cid}", "SELECT * FROM t0;"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "ALTER TABLE t0 ADD COLUMN c1 INT;"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "INSERT INTO t0 VALUES (1);"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "DROP TABLE t0;"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", ""))
++    cid += 1
++
++    # ============================================================
++    # FAMILY I: Malformed / missing table name
++    # ============================================================
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE ;"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE (c0 INT);"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE"))
++    cid += 1
++
++    # ============================================================
++    # FAMILY J: Mixed case
++    # ============================================================
++    cases.append(make_case(f"case_{cid}", "create table t0(c0 INT);"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "Create Table t0 (c0 INT);"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t0(C0 INT);"))
++    cid += 1
++
++    # ============================================================
++    # FAMILY K: Table names with underscores
++    # ============================================================
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t_1(c0 INT);"))
++    cid += 1
++    cases.append(make_case(f"case_{cid}", "CREATE TABLE t_1 (c0 INT);"))
++    cid += 1
++
++    return cases
++
++
++def main():
++    cases = generate_cases()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case, ensure_ascii=False) + "\n")
++    print(f"Generated {len(cases)} corpus cases to brata_corpus/corpus.jsonl")
++
++
++if __name__ == "__main__":
++    main()
++
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,148 @@
++// BRATA Replay Harness for GetTableName()
++//
++// Reads corpus.jsonl, calls GetTableName() on each SQL statement,
++// and writes case_results.jsonl with the returned table name.
++//
++// This harness uses only the public API: GetTableName() from list.h,
++// which exists in the base image (pre-patch).
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <cstdlib>
++#include <regex>
++
++#include "include/list.h"
++
++// Minimal JSON string escape for C++.
++// Escapes backslash, quote, newline, carriage return, tab, and control chars.
++static std::string json_escape(const std::string& s) {
++    std::ostringstream oss;
++    for (char c : s) {
++        switch (c) {
++            case '\\': oss << "\\\\"; break;
++            case '"':  oss << "\\\""; break;
++            case '\n': oss << "\\n"; break;
++            case '\r': oss << "\\r"; break;
++            case '\t': oss << "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    oss << buf;
++                } else {
++                    oss << c;
++                }
++                break;
++        }
++    }
++    return oss.str();
++}
++
++// Write a single CaseResult as a JSON line.
++static void write_result(std::ofstream& out,
++                         const std::string& case_id,
++                         bool ok,
++                         int exit_code,
++                         const std::string& status,
++                         const std::string& table_name,
++                         const std::string& exception_type,
++                         const std::string& exception_msg) {
++    out << "{"
++        << "\"case_id\":\"" << json_escape(case_id) << "\","
++        << "\"ok\":" << (ok ? "true" : "false") << ","
++        << "\"exit_code\":" << exit_code << ","
++        << "\"status\":\"" << json_escape(status) << "\","
++        << "\"serialized_outputs\":{"
++        << "\"table_name\":\"" << json_escape(table_name) << "\""
++        << "},"
++        << "\"exception_type\":\"" << json_escape(exception_type) << "\","
++        << "\"exception_msg\":\"" << json_escape(exception_msg) << "\""
++        << "}\n";
++}
++
++int main() {
++    std::ifstream infile("brata_corpus/corpus.jsonl");
++    if (!infile.is_open()) {
++        std::cerr << "ERROR: could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream outfile("brata_results/case_results.jsonl");
++    if (!outfile.is_open()) {
++        std::cerr << "ERROR: could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    while (std::getline(infile, line)) {
++        line_num++;
++        if (line.empty()) continue;
++
++        // Parse case_id and sql_statement from JSON line (simple parser)
++        // Format: {"case_id":"...","sql_statement":"...","expected_table_name":"..."}
++        std::string case_id;
++        std::string sql_statement;
++
++        // Find "case_id" field
++        std::size_t pos = line.find("\"case_id\":\"");
++        if (pos != std::string::npos) {
++            pos += 11; // length of "case_id":""
++            std::size_t end = line.find("\"", pos);
++            if (end != std::string::npos) {
++                case_id = line.substr(pos, end - pos);
++            }
++        }
++
++        // Find "sql_statement" field
++        pos = line.find("\"sql_statement\":\"");
++        if (pos != std::string::npos) {
++            pos += 17; // length of "sql_statement":""
++            std::size_t end = line.find("\"", pos);
++            if (end != std::string::npos) {
++                sql_statement = line.substr(pos, end - pos);
++            }
++        }
++
++        if (case_id.empty()) {
++            case_id = "line_" + std::to_string(line_num);
++        }
++
++        // Call GetTableName and capture any exception
++        std::string table_name;
++        std::string exception_type;
++        std::string exception_msg;
++        bool crashed = false;
++
++        try {
++            table_name = sqlcheck::GetTableName(sql_statement);
++        } catch (const std::exception& e) {
++            exception_type = "std::exception";
++            exception_msg = e.what();
++            crashed = true;
++        } catch (...) {
++            exception_type = "unknown";
++            exception_msg = "non-std exception";
++            crashed = true;
++        }
++
++        if (crashed) {
++            write_result(outfile, case_id, false, 1, "error",
++                         "", exception_type, exception_msg);
++        } else {
++            write_result(outfile, case_id, true, 0, "pass",
++                         table_name, "", "");
++        }
++    }
++
++    if (line_num == 0) {
++        std::cerr << "ERROR: corpus is empty" << std::endl;
++        return 1;
++    }
++
++    outfile.close();
++    std::cout << "Processed " << line_num << " cases." << std::endl;
++    return 0;
++}
+--- a/tests/gen_corpus.py
++++ b/tests/gen_corpus.py
+@@ -0,0 +1,160 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing GetTableName().
++
++Generation mode: seed_mutation with boundary-focused expansion.
++Seeds from the known issue: CREATE TABLE t0(c0 INT); (no space before paren).
++Systematically mutate whitespace, table names, columns, and structure.
++"""
++
++import json
++import os
++
++def json_escape(s):
++    """Return a JSON-safe string."""
++    return json.dumps(s, ensure_ascii=False)
++
++def make_case(case_id, sql_statement, expected_table_name):
++    """Create a corpus entry."""
++    return {
++        "case_id": case_id,
++        "sql_statement": sql_statement,
++        "expected_table_name": expected_table_name
++    }
++
++def generate_cases():
++    cases = []
++    case_id = 0
++
++    # ============================================================
++    # Family 1: No space before '(' — the original bug trigger
++    # ============================================================
++    # Single-char table name, no space
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t(c INT);", "t"))
++    case_id += 1
++    # Multi-char table name, no space
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t0(c0 INT);", "t0"))
++    case_id += 1
++    # Longer table name, no space
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE my_table(col1 INT);", "my_table"))
++    case_id += 1
++    # Table name with numbers, no space
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t123(c0 INT);", "t123"))
++    case_id += 1
++    # Table name with underscore, no space
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE my_table_1(c0 INT);", "my_table_1"))
++    case_id += 1
++    # Multiple columns, no space
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t0(c0 INT, c1 VARCHAR(10));", "t0"))
++    case_id += 1
++    # Uppercase CREATE TABLE, no space
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE T0(C0 INT);", "t0"))
++    case_id += 1
++
++    # ============================================================
++    # Family 2: Single space before '(' — normal case
++    # ============================================================
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t (c INT);", "t"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t0 (c0 INT);", "t0"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE my_table (col1 INT);", "my_table"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t123 (c0 INT);", "t123"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE my_table_1 (c0 INT);", "my_table_1"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t0 (c0 INT, c1 VARCHAR(10));", "t0"))
++    case_id += 1
++
++    # ============================================================
++    # Family 3: Multiple spaces before '('
++    # ============================================================
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t  (c INT);", "t"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t0   (c0 INT);", "t0"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE my_table    (col1 INT);", "my_table"))
++    case_id += 1
++
++    # ============================================================
++    # Family 4: Multiple spaces between TABLE and table name
++    # ============================================================
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE  t (c INT);", "t"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE   t0 (c0 INT);", "t0"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE    my_table (col1 INT);", "my_table"))
++    case_id += 1
++
++    # ============================================================
++    # Family 5: Leading whitespace
++    # ============================================================
++    cases.append(make_case(f"case_{case_id}", "  CREATE TABLE t (c INT);", "t"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "  CREATE TABLE t0(c0 INT);", "t0"))
++    case_id += 1
++
++    # ============================================================
++    # Family 6: Trailing whitespace after statement
++    # ============================================================
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t (c INT);  ", "t"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t0(c0 INT);  ", "t0"))
++    case_id += 1
++
++    # ============================================================
++    # Family 7: Non-CREATE TABLE statements (should return empty)
++    # ============================================================
++    cases.append(make_case(f"case_{case_id}", "SELECT * FROM t0;", ""))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "ALTER TABLE t0 ADD COLUMN c1 INT;", ""))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "INSERT INTO t0 VALUES (1);", ""))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "DROP TABLE t0;", ""))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "", ""))
++    case_id += 1
++
++    # ============================================================
++    # Family 8: Malformed / missing table name
++    # ============================================================
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE ;", ""))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE (c0 INT);", ""))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE", ""))
++    case_id += 1
++
++    # ============================================================
++    # Family 9: Mixed case
++    # ============================================================
++    cases.append(make_case(f"case_{case_id}", "create table t0(c0 INT);", "t0"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "Create Table t0 (c0 INT);", "t0"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t0(C0 INT);", "t0"))
++    case_id += 1
++
++    # ============================================================
++    # Family 10: Table names with special characters (valid SQL)
++    # ============================================================
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t_1(c0 INT);", "t_1"))
++    case_id += 1
++    cases.append(make_case(f"case_{case_id}", "CREATE TABLE t_1 (c0 INT);", "t_1"))
++    case_id += 1
++
++    return cases
++
++
++def main():
++    cases = generate_cases()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case, ensure_ascii=False) + "\n")
++    print(f"Generated {len(cases)} corpus cases to brata_corpus/corpus.jsonl")
++
++
++if __name__ == "__main__":
++    main()

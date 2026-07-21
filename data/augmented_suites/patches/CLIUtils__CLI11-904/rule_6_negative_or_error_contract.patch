@@ -1,0 +1,916 @@
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,554 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA envname_validator_scope harness.
++
++Each case describes:
++  - subcommand structure (which subcommands exist, their options)
++  - which subcommand is invoked (or none)
++  - environment variable settings
++  - expected behavior: whether parse should succeed or throw what exception type
++
++Boundary families covered:
++  - Invoking a different subcommand than the one with envname validators
++  - No subcommand invoked (empty args)
++  - Environment variable set to invalid value (non-existing file)
++  - Environment variable set to valid value
++  - Environment variable not set
++  - Multiple subcommands with overlapping option names
++  - Nested subcommands
++  - Option groups
++  - --help flag with envname validators present
++  - Invoking subcommand with envname but no CLI options (count_all == 1)
++"""
++
++import json
++import os
++import sys
++
++CASES = []
++
++def add_case(case_id, subcommands, args, env_vars, expected):
++    """Add a test case.
++
++    subcommands: list of dicts with keys: name, options (list of dicts)
++    args: list of CLI argument strings
++    env_vars: dict of env var name -> value
++    expected: dict with keys: ok (bool), exception_type (str or null), status (str)
++    """
++    CASES.append({
++        "case_id": case_id,
++        "subcommands": subcommands,
++        "args": args,
++        "env_vars": env_vars,
++        "expected": expected
++    })
++
++# === Core scenario from issue #903 ===
++# sub1 has --file with envname("SOME_FILE") and ExistingFile validator
++# sub2 has --value
++# When invoking sub2, sub1's envname validator should NOT trigger
++
++# Case 1: Invoke sub2 with env var set to invalid value (the core bug scenario)
++add_case(
++    "core_sub2_invoke_invalid_env",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub2", "-v", "111"],
++    env_vars={"SOME_FILE": "/nonexistent/file.txt"},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 2: Invoke sub1 with env var set to invalid value (should fail)
++add_case(
++    "core_sub1_invoke_invalid_env",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub1", "-v", "111"],
++    env_vars={"SOME_FILE": "/nonexistent/file.txt"},
++    expected={"ok": False, "exception_type": "CLI::ValidationError", "status": "fail"}
++)
++
++# Case 3: No subcommand invoked, env var set to invalid (should NOT trigger sub1's validator)
++add_case(
++    "no_subcommand_invalid_env",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=[],
++    env_vars={"SOME_FILE": "/nonexistent/file.txt"},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 4: --help with env var set to invalid (should NOT trigger sub1's validator)
++add_case(
++    "help_flag_invalid_env",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["--help"],
++    env_vars={"SOME_FILE": "/nonexistent/file.txt"},
++    expected={"ok": False, "exception_type": "CLI::CallForHelp", "status": "fail"}
++)
++
++# Case 5: Invoke sub2 with env var NOT set (should succeed)
++add_case(
++    "sub2_no_env",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub2", "-v", "111"],
++    env_vars={},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 6: Invoke sub2 with env var set to VALID existing file (should succeed)
++add_case(
++    "sub2_valid_env",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub2", "-v", "111"],
++    env_vars={"SOME_FILE": "/etc/hostname"},  # should exist on Linux
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 7: Three subcommands, invoke the middle one, env on first
++add_case(
++    "three_sub_invoke_middle_invalid_env",
++    subcommands=[
++        {
++            "name": "sub_a",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "FILE_ENV",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub_b",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        },
++        {
++            "name": "sub_c",
++            "options": [
++                {"name": "-o,--output", "type": "string"}
++            ]
++        }
++    ],
++    args=["sub_b", "-v", "42"],
++    env_vars={"FILE_ENV": "/nonexistent/path.txt"},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 8: Different env var name, invoke sub2
++add_case(
++    "different_env_name_sub2",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "MY_FILE_VAR",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub2", "-v", "99"],
++    env_vars={"MY_FILE_VAR": "/nonexistent/path.txt"},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 9: Invoke sub1 with env var set to valid file (should succeed)
++add_case(
++    "sub1_valid_env",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub1", "-v", "111"],
++    env_vars={"SOME_FILE": "/etc/hostname"},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 10: Nested subcommands - env on inner sub, invoke outer
++add_case(
++    "nested_sub_invoke_outer_invalid_env",
++    subcommands=[
++        {
++            "name": "outer",
++            "options": [],
++            "subcommands": [
++                {
++                    "name": "inner",
++                    "options": [
++                        {"name": "-f,--file", "type": "string", "envname": "INNER_FILE",
++                         "required": True, "check": "ExistingFile"}
++                    ]
++                }
++            ]
++        },
++        {
++            "name": "other",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["other", "-v", "7"],
++    env_vars={"INNER_FILE": "/nonexistent/path.txt"},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 11: Custom validator instead of ExistingFile
++add_case(
++    "custom_validator_sub2",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-n,--number", "type": "int", "envname": "MY_NUMBER",
++                 "required": True, "check": "RangeValidator"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub2", "-v", "111"],
++    env_vars={"MY_NUMBER": "notanumber"},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 12: Invoke sub1 with custom validator and invalid env (should fail)
++add_case(
++    "custom_validator_sub1_invalid",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-n,--number", "type": "int", "envname": "MY_NUMBER",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub1", "-v", "111"],
++    env_vars={"MY_NUMBER": "/nonexistent/file.txt"},
++    expected={"ok": False, "exception_type": "CLI::ValidationError", "status": "fail"}
++)
++
++# Case 13: Subcommand with no options but envname validators in other subcommands
++add_case(
++    "empty_subcommand_invoke",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "empty_sub",
++            "options": []
++        }
++    ],
++    args=["empty_sub"],
++    env_vars={"SOME_FILE": "/nonexistent/file.txt"},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 14: Both subcommands have envname validators, invoke sub2
++add_case(
++    "both_sub_have_envname_invoke_sub2",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "FILE1",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-g,--file2", "type": "string", "envname": "FILE2",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        }
++    ],
++    args=["sub2", "-g", "/etc/hostname"],
++    env_vars={"FILE1": "/nonexistent/file.txt", "FILE2": "/etc/hostname"},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 15: Invoke sub1 with both env vars set (sub1's env is valid, sub2's env is invalid but shouldn't matter)
++add_case(
++    "both_sub_have_envname_invoke_sub1",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "FILE1",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-g,--file2", "type": "string", "envname": "FILE2",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        }
++    ],
++    args=["sub1", "-f", "/etc/hostname"],
++    env_vars={"FILE1": "/etc/hostname", "FILE2": "/nonexistent/file.txt"},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# === CRITICAL: Cases targeting mutant rule_6 (count_all() > 0 vs count_all() > 1) ===
++# The mutant changes count_all() > 0 to count_all() > 1.
++# When a subcommand is invoked but has NO options parsed on the CLI,
++# count_all() == 1 (only parsed_ contributes). Golden would process env,
++# mutant would skip.
++
++# Case 16: Invoke sub1 with NO CLI options, env var set to invalid, option NOT required
++# Golden: count_all() == 1 > 0 -> process env -> ValidationError
++# Mutant: count_all() == 1 > 1 is false -> skip env -> no error (pass)
++add_case(
++    "sub1_no_cli_opts_invalid_env_nonrequired",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": False, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub1"],
++    env_vars={"SOME_FILE": "/nonexistent/file.txt"},
++    expected={"ok": False, "exception_type": "CLI::ValidationError", "status": "fail"}
++)
++
++# Case 17: Invoke sub1 with NO CLI options, env var set to VALID, option NOT required
++# Both golden and mutant should pass (env processed or not, valid file)
++add_case(
++    "sub1_no_cli_opts_valid_env_nonrequired",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": False, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub1"],
++    env_vars={"SOME_FILE": "/etc/hostname"},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 18: Invoke sub1 with NO CLI options, env var NOT set, option NOT required
++# Both should pass
++add_case(
++    "sub1_no_cli_opts_no_env_nonrequired",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": False, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub1"],
++    env_vars={},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++# Case 19: Invoke sub1 with NO CLI options, env var set to invalid, option IS required
++# Golden: count_all() == 1 > 0 -> process env -> ValidationError (from env validation, before RequiredError)
++# Mutant: count_all() == 1 > 1 is false -> skip env -> RequiredError (from requirement check)
++# Both fail but with DIFFERENT exception types
++add_case(
++    "sub1_no_cli_opts_invalid_env_required",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub1"],
++    env_vars={"SOME_FILE": "/nonexistent/file.txt"},
++    expected={"ok": False, "exception_type": "CLI::ValidationError", "status": "fail"}
++)
++
++# Case 20: Invoke sub1 with NO CLI options, env var set to VALID, option IS required
++# Golden: count_all() == 1 > 0 -> process env -> valid file -> then RequiredError (because -f not on CLI but env gave it... wait)
++# Actually, if env gives the value, then the option has count > 0, so RequiredError wouldn't fire.
++# Let me think... add_result adds to the option, so count becomes 1. Then required check passes.
++# Both should pass.
++add_case(
++    "sub1_no_cli_opts_valid_env_required",
++    subcommands=[
++        {
++            "name": "sub1",
++            "options": [
++                {"name": "-f,--file", "type": "string", "envname": "SOME_FILE",
++                 "required": True, "check": "ExistingFile"}
++            ]
++        },
++        {
++            "name": "sub2",
++            "options": [
++                {"name": "-v,--value", "type": "int", "required": True}
++            ]
++        }
++    ],
++    args=["sub1"],
++    env_vars={"SOME_FILE": "/etc/hostname"},
++    expected={"ok": True, "exception_type": None, "status": "pass"}
++)
++
++
++def main():
++    corpus_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "brata_corpus")
++    os.makedirs(corpus_dir, exist_ok=True)
++    corpus_path = os.path.join(corpus_dir, "corpus.jsonl")
++
++    with open(corpus_path, "w") as f:
++        for case in CASES:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(CASES)} cases to {corpus_path}")
++
++
++if __name__ == "__main__":
++    main()
++
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,356 @@
++// Copyright (c) 2024, BRATA harness for envname_validator_scope
++// Replay harness: reads corpus.jsonl, runs each case, writes case_results.jsonl
++
++#include <CLI/CLI.hpp>
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++// Simple JSON string escape
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++        case '"':
++            out += "\\\"";
++            break;
++        case '\\':
++            out += "\\\\";
++            break;
++        case '\n':
++            out += "\\n";
++            break;
++        case '\r':
++            out += "\\r";
++            break;
++        case '\t':
++            out += "\\t";
++            break;
++        default:
++            if(static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++// Helper to set environment variable
++static void set_env(const std::string &name, const std::string &value) {
++#ifdef _WIN32
++    _putenv_s(name.c_str(), value.c_str());
++#else
++    setenv(name.c_str(), value.c_str(), 1);
++#endif
++}
++
++static void unset_env(const std::string &name) {
++#ifdef _WIN32
++    _putenv_s(name.c_str(), "");
++#else
++    unsetenv(name.c_str());
++#endif
++}
++
++struct JsonObject {
++    std::string case_id;
++    std::vector<std::string> args;
++    std::vector<std::pair<std::string, std::string>> env_vars;
++};
++
++struct TestResult {
++    std::string case_id;
++    bool ok{true};
++    int exit_code{0};
++    std::string status{"pass"};
++    std::string exception_type;
++    std::string exception_msg;
++};
++
++static JsonObject parse_case(const std::string &line) {
++    JsonObject obj;
++
++    // Extract case_id
++    auto pos = line.find("\"case_id\"");
++    if(pos != std::string::npos) {
++        auto start = line.find('"', pos + 9);
++        if(start != std::string::npos) {
++            auto end = line.find('"', start + 1);
++            if(end != std::string::npos) {
++                obj.case_id = line.substr(start + 1, end - start - 1);
++            }
++        }
++    }
++
++    // Extract args array
++    pos = line.find("\"args\"");
++    if(pos != std::string::npos) {
++        auto bracket = line.find('[', pos);
++        if(bracket != std::string::npos) {
++            auto close = line.find(']', bracket);
++            if(close != std::string::npos) {
++                std::string args_str = line.substr(bracket + 1, close - bracket - 1);
++                std::istringstream args_ss(args_str);
++                std::string arg;
++                while(std::getline(args_ss, arg, ',')) {
++                    auto first = arg.find_first_not_of(" \t\"");
++                    auto last = arg.find_last_not_of(" \t\"");
++                    if(first != std::string::npos && last != std::string::npos) {
++                        obj.args.push_back(arg.substr(first, last - first + 1));
++                    }
++                }
++            }
++        }
++    }
++
++    // Extract env_vars
++    pos = line.find("\"env_vars\"");
++    if(pos != std::string::npos) {
++        auto brace = line.find('{', pos);
++        if(brace != std::string::npos) {
++            auto close = line.find('}', brace);
++            if(close != std::string::npos) {
++                std::string env_str = line.substr(brace + 1, close - brace - 1);
++                std::istringstream env_ss(env_str);
++                std::string pair;
++                while(std::getline(env_ss, pair, ',')) {
++                    auto colon = pair.find(':');
++                    if(colon != std::string::npos) {
++                        auto k_start = pair.find_first_of('"');
++                        auto k_end = pair.find('"', k_start + 1);
++                        auto v_start = pair.find_first_of('"', colon);
++                        auto v_end = pair.find('"', v_start + 1);
++                        if(k_start != std::string::npos && k_end != std::string::npos &&
++                           v_start != std::string::npos && v_end != std::string::npos) {
++                            std::string k = pair.substr(k_start + 1, k_end - k_start - 1);
++                            std::string v = pair.substr(v_start + 1, v_end - v_start - 1);
++                            obj.env_vars.emplace_back(k, v);
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    return obj;
++}
++
++
++static TestResult run_case(const JsonObject &obj) {
++    TestResult result;
++    result.case_id = obj.case_id;
++
++    // Set environment variables
++    for(size_t ei = 0; ei < obj.env_vars.size(); ++ei) {
++        set_env(obj.env_vars[ei].first, obj.env_vars[ei].second);
++    }
++
++    try {
++        CLI::App app{"BRATA envname test"};
++
++        bool nonrequired = (obj.case_id.find("nonrequired") != std::string::npos);
++
++        // Handle special cases based on case_id
++        if(obj.case_id.find("three_sub") != std::string::npos) {
++            // Three subcommands
++            auto *sub_a = app.add_subcommand("sub_a");
++            std::string file_a;
++            sub_a->add_option("-f,--file", file_a)->envname("FILE_ENV")->required()->check(CLI::ExistingFile);
++
++            auto *sub_b = app.add_subcommand("sub_b");
++            int val_b{0};
++            sub_b->add_option("-v,--value", val_b)->required();
++
++            auto *sub_c = app.add_subcommand("sub_c");
++            std::string out_c;
++            sub_c->add_option("-o,--output", out_c);
++        } else if(obj.case_id.find("different_env_name") != std::string::npos) {
++            // Different env var name
++            auto *s1 = app.add_subcommand("sub1");
++            std::string f1;
++            s1->add_option("-f,--file", f1)->envname("MY_FILE_VAR")->required()->check(CLI::ExistingFile);
++
++            auto *s2 = app.add_subcommand("sub2");
++            int v2{0};
++            s2->add_option("-v,--value", v2)->required();
++        } else if(obj.case_id.find("nested_sub") != std::string::npos) {
++            // Nested subcommands
++            auto *outer = app.add_subcommand("outer");
++            auto *inner = outer->add_subcommand("inner");
++            std::string inner_file;
++            inner->add_option("-f,--file", inner_file)->envname("INNER_FILE")->required()->check(CLI::ExistingFile);
++
++            auto *other = app.add_subcommand("other");
++            int v_other{0};
++            other->add_option("-v,--value", v_other)->required();
++        } else if(obj.case_id.find("custom_validator") != std::string::npos) {
++            // Custom validator (ExistingFile on a string option)
++            auto *s1 = app.add_subcommand("sub1");
++            std::string num_str;
++            s1->add_option("-n,--number", num_str)->envname("MY_NUMBER")->required()->check(CLI::ExistingFile);
++
++            auto *s2 = app.add_subcommand("sub2");
++            int v2{0};
++            s2->add_option("-v,--value", v2)->required();
++        } else if(obj.case_id.find("empty_subcommand") != std::string::npos) {
++            // Empty subcommand
++            auto *s1 = app.add_subcommand("sub1");
++            std::string f1;
++            s1->add_option("-f,--file", f1)->envname("SOME_FILE")->required()->check(CLI::ExistingFile);
++
++            auto *empty_sub = app.add_subcommand("empty_sub");
++        } else if(obj.case_id.find("both_sub_have_envname") != std::string::npos) {
++            // Both subcommands have envname
++            auto *s1 = app.add_subcommand("sub1");
++            std::string f1;
++            s1->add_option("-f,--file", f1)->envname("FILE1")->required()->check(CLI::ExistingFile);
++
++            auto *s2 = app.add_subcommand("sub2");
++            std::string f2;
++            s2->add_option("-g,--file2", f2)->envname("FILE2")->required()->check(CLI::ExistingFile);
++        } else {
++            // Default structure: sub1 with --file envname, sub2 with --value
++            auto *sub1 = app.add_subcommand("sub1");
++            std::string file_val;
++            int sub1_val{0};
++            if(nonrequired) {
++                sub1->add_option("-f,--file", file_val)->envname("SOME_FILE")->check(CLI::ExistingFile);
++            } else {
++                sub1->add_option("-f,--file", file_val)->envname("SOME_FILE")->required()->check(CLI::ExistingFile);
++            }
++            sub1->add_option("-v", sub1_val);
++
++            auto *sub2 = app.add_subcommand("sub2");
++            int sub2_val{0};
++            sub2->add_option("-v,--value", sub2_val)->required();
++        }
++
++        // Parse the args - make a mutable copy
++        std::vector<std::string> mutable_args = obj.args;
++        app.parse(mutable_args);
++
++        result.ok = true;
++        result.exit_code = 0;
++        result.status = "pass";
++
++    } catch(const CLI::CallForHelp &e) {
++        result.ok = false;
++        result.exit_code = 0;
++        result.status = "fail";
++        result.exception_type = "CLI::CallForHelp";
++        result.exception_msg = e.what();
++    } catch(const CLI::CallForAllHelp &e) {
++        result.ok = false;
++        result.exit_code = 0;
++        result.status = "fail";
++        result.exception_type = "CLI::CallForAllHelp";
++        result.exception_msg = e.what();
++    } catch(const CLI::ValidationError &e) {
++        result.ok = false;
++        result.exit_code = 1;
++        result.status = "fail";
++        result.exception_type = "CLI::ValidationError";
++        result.exception_msg = e.what();
++    } catch(const CLI::ParseError &e) {
++        result.ok = false;
++        result.exit_code = e.get_exit_code();
++        result.status = "fail";
++        result.exception_type = "CLI::ParseError";
++        result.exception_msg = e.what();
++    } catch(const std::exception &e) {
++        result.ok = false;
++        result.exit_code = 1;
++        result.status = "error";
++        result.exception_type = "std::exception";
++        result.exception_msg = e.what();
++    }
++
++    // Clean up environment variables
++    for(size_t ei = 0; ei < obj.env_vars.size(); ++ei) {
++        unset_env(obj.env_vars[ei].first);
++    }
++
++    return result;
++}
++
++int main(int argc, char **argv) {
++    // Determine corpus path
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++
++    // Allow override from command line
++    if(argc > 1) {
++        corpus_path = argv[1];
++    }
++    if(argc > 2) {
++        results_path = argv[2];
++    }
++
++    std::ifstream corpus_file(corpus_path.c_str());
++    if(!corpus_file.is_open()) {
++        std::cerr << "ERROR: Could not open corpus file: " << corpus_path << std::endl;
++        return 1;
++    }
++
++    // Ensure results directory exists
++    {
++        std::string rdir = results_path;
++        auto slash_pos = rdir.find_last_of("/\\");
++        if(slash_pos != std::string::npos) {
++            rdir = rdir.substr(0, slash_pos);
++            std::string mkdir_cmd = "mkdir -p " + rdir;
++            system(mkdir_cmd.c_str());
++        }
++    }
++
++    std::ofstream results_file(results_path.c_str());
++    if(!results_file.is_open()) {
++        std::cerr << "ERROR: Could not open results file: " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_count = 0;
++    while(std::getline(corpus_file, line)) {
++        if(line.empty() || line[0] == '#') {
++            continue;
++        }
++
++        JsonObject obj = parse_case(line);
++        TestResult res = run_case(obj);
++
++        // Write JSON result
++        results_file << "{";
++        results_file << "\"case_id\":\"" << json_escape(res.case_id) << "\",";
++        results_file << "\"ok\":" << (res.ok ? "true" : "false") << ",";
++        results_file << "\"exit_code\":" << res.exit_code << ",";
++        results_file << "\"status\":\"" << json_escape(res.status) << "\"";
++        if(!res.exception_type.empty()) {
++            results_file << ",\"exception_type\":\"" << json_escape(res.exception_type) << "\"";
++        }
++        if(!res.exception_msg.empty()) {
++            results_file << ",\"exception_msg\":\"" << json_escape(res.exception_msg) << "\"";
++        }
++        results_file << "}\n";
++
++        case_count++;
++    }
++
++    std::cout << "Processed " << case_count << " cases" << std::endl;
++
++    corpus_file.close();
++    results_file.close();
++
++    return 0;
++}

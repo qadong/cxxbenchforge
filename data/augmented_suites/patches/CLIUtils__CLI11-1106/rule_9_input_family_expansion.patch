@@ -1,0 +1,792 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,240 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for configurable subcommand help priority issue.
++
++Generates a corpus of test cases that exercise the interaction between
++--help flags and config file parsing with configurable subcommands.
++
++The invariant: If --help is present on the command line, the main app help
++should be displayed (CLI::CallForHelp) regardless of config file contents.
++"""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++
++def make_case(case_id, config_content, args, expect_help=True):
++    """Create a corpus entry."""
++    return {
++        "case_id": case_id,
++        "config_content": config_content,
++        "args": args,
++        "expect_help_exception": expect_help,
++    }
++
++
++def generate_corpus():
++    cases = []
++
++    # === CORE SCENARIO: Config file with configurable subcommand ===
++    cases.append(make_case(
++        "configurable_subcommand_help",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        ["--help"],
++        True
++    ))
++
++    # === Multiple configurable subcommands ===
++    cases.append(make_case(
++        "multiple_configurable_subcommands_help",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n'
++        '[auth]\ntoken = "abc123"\n',
++        ["--help"],
++        True
++    ))
++
++    # === Config file without subcommand section ===
++    cases.append(make_case(
++        "config_no_subcommand_help",
++        'name = "test"\n',
++        ["--help"],
++        True
++    ))
++
++    # === Empty config file ===
++    cases.append(make_case(
++        "empty_config_help",
++        "",
++        ["--help"],
++        True
++    ))
++
++    # === Invalid config content ===
++    cases.append(make_case(
++        "invalid_config_help",
++        "this is not valid toml at all !!!\n",
++        ["--help"],
++        True
++    ))
++
++    # === --help with other flags ===
++    cases.append(make_case(
++        "help_with_other_flags",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        ["--help", "--name=testuser"],
++        True
++    ))
++
++    # === --help-all with configurable subcommand ===
++    cases.append(make_case(
++        "help_all_with_configurable_subcommand",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        ["--help-all"],
++        False
++    ))
++
++    # === No --help, just config parsing ===
++    cases.append(make_case(
++        "no_help_config_only",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        [],
++        False
++    ))
++
++    # === Configurable subcommand with empty section ===
++    cases.append(make_case(
++        "configurable_subcommand_empty_section",
++        '[security]\n',
++        ["--help"],
++        True
++    ))
++
++    # === Nested configurable subcommand sections ===
++    cases.append(make_case(
++        "nested_configurable_subcommands",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n'
++        '[security.auth]\ntoken = "abc"\n',
++        ["--help"],
++        True
++    ))
++
++    # === Config file with only non-configurable subcommand ===
++    cases.append(make_case(
++        "non_configurable_subcommand_config",
++        '[other]\nvalue = "test"\n',
++        ["--help"],
++        True
++    ))
++
++    # === Config with special characters in values ===
++    cases.append(make_case(
++        "config_special_chars_help",
++        '[security]\nssl-certification-location = "/path/with spaces/and\\tspecial"\n',
++        ["--help"],
++        True
++    ))
++
++    # === Config with boolean values ===
++    cases.append(make_case(
++        "config_boolean_values_help",
++        '[security]\nenabled = true\n',
++        ["--help"],
++        True
++    ))
++
++    # === Config with numeric values ===
++    cases.append(make_case(
++        "config_numeric_values_help",
++        '[security]\nport = 8080\n',
++        ["--help"],
++        True
++    ))
++
++    # === --help with version flag ===
++    cases.append(make_case(
++        "help_with_version_flag",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        ["--help", "--version"],
++        True
++    ))
++
++    # === Config with deeply nested section ===
++    cases.append(make_case(
++        "deeply_nested_config_help",
++        '[a]\n[b]\n[c]\nvalue = "deep"\n',
++        ["--help"],
++        True
++    ))
++
++    # === Large config file ===
++    lines = []
++    for i in range(100):
++        lines.append(f'key{i} = "value{i}"')
++    large_config = "\n".join(lines)
++    cases.append(make_case(
++        "large_config_help",
++        large_config,
++        ["--help"],
++        True
++    ))
++
++    # === Config with subcommand that has many options ===
++    many_opts = '\n'.join([f'opt{i} = "val{i}"' for i in range(50)])
++    cases.append(make_case(
++        "configurable_subcommand_many_options",
++        f'[security]\nssl-certification-location = "/etc/ssl/certs"\n{many_opts}\n',
++        ["--help"],
++        True
++    ))
++
++    # === Exact bug scenario ===
++    cases.append(make_case(
++        "exact_bug_scenario",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        ["--help"],
++        True
++    ))
++
++    # === Config with both configurable and non-configurable subcommands ===
++    cases.append(make_case(
++        "mixed_subcommands_config",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n'
++        '[other]\nvalue = "test"\n',
++        ["--help"],
++        True
++    ))
++
++    # === Config with quoted values containing special chars ===
++    cases.append(make_case(
++        "config_quoted_special",
++        '[security]\npath = "/opt/my app/config"\n',
++        ["--help"],
++        True
++    ))
++
++    # === Config with array values ===
++    cases.append(make_case(
++        "config_array_values",
++        '[security]\nhosts = ["host1", "host2", "host3"]\n',
++        ["--help"],
++        True
++    ))
++
++    # === --help with explicit --config pointing to the file ===
++    cases.append(make_case(
++        "help_with_explicit_config",
++        '[security]\nssl-certification-location = "/etc/ssl/certs"\n',
++        ["--config=brata_test_config.toml", "--help"],
++        True
++    ))
++
++    # === No args, no config (baseline) ===
++    cases.append(make_case(
++        "no_args_no_config",
++        "",
++        [],
++        False
++    ))
++
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus entries in {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    generate_corpus()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,382 @@
++// BRATA Harness for configurable subcommand help priority issue
++// Tests that --help takes priority over config file subcommand parsing
++// Uses only public CLI11 API
++//
++// Reads corpus from brata_corpus/corpus.jsonl
++// Writes results to brata_results/case_results.jsonl
++
++#include "CLI/CLI.hpp"
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++// JSON escape helper for writing valid JSONL output
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if(static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    std::string serialized_output;
++    std::string help_text;
++    bool subcommand_parsed;
++};
++
++static std::string result_to_json(const CaseResult &r) {
++    std::string j = "{";
++    j += "\"case_id\":\"" + json_escape(r.case_id) + "\",";
++    j += std::string("\"ok\":") + (r.ok ? "true" : "false") + ",";
++    j += "\"exit_code\":" + std::to_string(r.exit_code) + ",";
++    j += "\"status\":\"" + json_escape(r.status) + "\"";
++    if(!r.exception_type.empty()) {
++        j += ",\"exception_type\":\"" + json_escape(r.exception_type) + "\"";
++    }
++    if(!r.exception_msg.empty()) {
++        j += ",\"exception_msg\":\"" + json_escape(r.exception_msg) + "\"";
++    }
++    if(!r.serialized_output.empty()) {
++        j += ",\"serialized_outputs\":{\"result\":\"" + json_escape(r.serialized_output) + "\"}";
++    }
++    if(!r.help_text.empty()) {
++        j += ",\"help_text\":\"" + json_escape(r.help_text) + "\"";
++    }
++    j += ",\"subcommand_parsed\":" + std::string(r.subcommand_parsed ? "true" : "false");
++    j += "}";
++    return j;
++}
++
++// Simple JSON parser for reading corpus entries
++static std::string json_str_value(const std::string &json, const std::string &key, size_t &pos) {
++    std::string search = "\"" + key + "\"";
++    size_t kpos = json.find(search, pos);
++    if(kpos == std::string::npos) return "";
++    size_t colon = json.find(':', kpos + search.size());
++    if(colon == std::string::npos) return "";
++    size_t start = colon + 1;
++    while(start < json.size() && (json[start] == ' ' || json[start] == '\t')) start++;
++    if(start >= json.size()) return "";
++    if(json[start] == '"') {
++        start++;
++        std::string val;
++        while(start < json.size() && json[start] != '"') {
++            if(json[start] == '\\') {
++                start++;
++                if(start < json.size()) {
++                    if(json[start] == 'n') val += '\n';
++                    else if(json[start] == 't') val += '\t';
++                    else if(json[start] == 'r') val += '\r';
++                    else if(json[start] == '"') val += '"';
++                    else if(json[start] == '\\') val += '\\';
++                    else val += json[start];
++                }
++            } else {
++                val += json[start];
++            }
++            start++;
++        }
++        pos = start + 1;
++        return val;
++    }
++    size_t end = start;
++    while(end < json.size() && json[end] != ',' && json[end] != '}' && json[end] != '\n') end++;
++    std::string val = json.substr(start, end - start);
++    while(!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
++    pos = end;
++    return val;
++}
++
++static bool json_bool_value(const std::string &json, const std::string &key, size_t &pos, bool default_val) {
++    std::string val = json_str_value(json, key, pos);
++    if(val == "true") return true;
++    if(val == "false") return false;
++    return default_val;
++}
++
++static std::vector<std::string> json_str_array(const std::string &json, const std::string &key, size_t &pos) {
++    std::vector<std::string> result;
++    std::string search = "\"" + key + "\"";
++    size_t kpos = json.find(search, pos);
++    if(kpos == std::string::npos) return result;
++    size_t colon = json.find(':', kpos + search.size());
++    if(colon == std::string::npos) return result;
++    size_t start = colon + 1;
++    while(start < json.size() && (json[start] == ' ' || json[start] == '\t')) start++;
++    if(start >= json.size() || json[start] != '[') return result;
++    start++;
++    while(start < json.size() && json[start] != ']') {
++        while(start < json.size() && (json[start] == ' ' || json[start] == '\t' || json[start] == ',')) start++;
++        if(start >= json.size() || json[start] == ']') break;
++        if(json[start] == '"') {
++            start++;
++            std::string val;
++            while(start < json.size() && json[start] != '"') {
++                if(json[start] == '\\') {
++                    start++;
++                    if(start < json.size()) {
++                        if(json[start] == 'n') val += '\n';
++                        else if(json[start] == 't') val += '\t';
++                        else if(json[start] == 'r') val += '\r';
++                        else if(json[start] == '"') val += '"';
++                        else if(json[start] == '\\') val += '\\';
++                        else val += json[start];
++                    }
++                } else {
++                    val += json[start];
++                }
++                start++;
++            }
++            result.push_back(val);
++            start++;
++        }
++    }
++    pos = start + 1;
++    return result;
++}
++
++struct CorpusEntry {
++    std::string case_id;
++    std::string config_content;
++    std::vector<std::string> args;
++    bool expect_help_exception;
++};
++
++static std::vector<CorpusEntry> read_corpus(const std::string &path) {
++    std::vector<CorpusEntry> entries;
++    std::ifstream ifs(path);
++    if(!ifs) {
++        std::cerr << "ERROR: Cannot open corpus file: " << path << std::endl;
++        return entries;
++    }
++    std::string line;
++    while(std::getline(ifs, line)) {
++        if(line.empty()) continue;
++        size_t pos = 0;
++        CorpusEntry entry;
++        entry.case_id = json_str_value(line, "case_id", pos);
++        entry.config_content = json_str_value(line, "config_content", pos);
++        entry.args = json_str_array(line, "args", pos);
++        entry.expect_help_exception = json_bool_value(line, "expect_help_exception", pos, true);
++        if(!entry.case_id.empty()) {
++            entries.push_back(entry);
++        }
++    }
++    return entries;
++}
++
++// Run a single test case
++static CaseResult run_case(const CorpusEntry &entry) {
++    CaseResult result;
++    result.case_id = entry.case_id;
++    result.exit_code = 0;
++    result.status = "pass";
++    result.ok = true;
++    result.subcommand_parsed = false;
++
++    // Write config file if content is non-empty
++    if(!entry.config_content.empty()) {
++        std::ofstream ofs("brata_test_config.toml");
++        if(!ofs) {
++            result.status = "error";
++            result.ok = false;
++            result.exit_code = 1;
++            result.exception_type = "file_error";
++            result.exception_msg = "Cannot write config file";
++            return result;
++        }
++        ofs << entry.config_content;
++    }
++
++    try {
++        CLI::App app("TestApp");
++
++        // Add help-all flag
++        app.set_help_all_flag("--help-all", "Print all help and exit");
++
++        // Add a configurable subcommand
++        CLI::App *sub = app.add_subcommand("security", "Security properties");
++        sub->configurable();
++        std::string ssl_val;
++        sub->add_option("--ssl-certification-location", ssl_val, "ssl certification location");
++
++        // Add another configurable subcommand for multi-subcommand tests
++        CLI::App *auth = app.add_subcommand("auth", "Auth properties");
++        auth->configurable();
++        std::string token_val;
++        auth->add_option("--token", token_val, "auth token");
++
++        // Add a non-configurable subcommand
++        app.add_subcommand("other", "Other properties");
++
++        // Add a simple option to the main app
++        std::string name;
++        app.add_option("--name", name, "name option");
++
++        // Add version flag
++        bool version_flag = false;
++        app.add_flag("--version", version_flag, "Show version");
++
++        // Set config file
++        app.set_config("--config", "brata_test_config.toml", "config file");
++
++        // Parse
++        std::vector<std::string> args_copy = entry.args;
++        app.parse(args_copy);
++
++        // If we get here without exception, no help was triggered
++        // Check if subcommand was parsed from config
++        result.subcommand_parsed = app.got_subcommand(sub);
++
++        if(entry.expect_help_exception) {
++            result.status = "fail";
++            result.ok = false;
++            result.exit_code = 0;
++            result.exception_type = "no_exception";
++            result.exception_msg = "Expected help exception but none was thrown";
++            result.serialized_output = "parsed_ok";
++        } else {
++            // No exception expected - this is the normal case (e.g., no --help flag)
++            result.status = "pass";
++            result.ok = true;
++            result.serialized_output = "parsed_ok";
++        }
++    }
++    catch(const CLI::CallForHelp &e) {
++        // This is the expected behavior for the golden track
++        result.exception_type = "CLI::CallForHelp";
++        result.exception_msg = e.what();
++        if(entry.expect_help_exception) {
++            result.status = "pass";
++            result.ok = true;
++        } else {
++            result.status = "fail";
++            result.ok = false;
++            result.exit_code = 1;
++        }
++        result.serialized_output = "CallForHelp";
++    }
++    catch(const CLI::CallForAllHelp &e) {
++        result.exception_type = "CLI::CallForAllHelp";
++        result.exception_msg = e.what();
++        // CallForAllHelp is also acceptable when --help-all is used
++        if(!entry.expect_help_exception) {
++            result.status = "pass";
++            result.ok = true;
++        } else {
++            result.status = "fail";
++            result.ok = false;
++            result.exit_code = 1;
++        }
++        result.serialized_output = "CallForAllHelp";
++    }
++    catch(const CLI::Success &e) {
++        result.exception_type = "CLI::Success";
++        result.exception_msg = e.what();
++        result.status = "error";
++        result.ok = false;
++        result.exit_code = 0;
++        result.serialized_output = "Success";
++    }
++    catch(const CLI::ParseError &e) {
++        result.exception_type = "CLI::ParseError";
++        result.exception_msg = e.what();
++        result.status = "error";
++        result.ok = false;
++        result.exit_code = e.get_exit_code();
++        result.serialized_output = "ParseError";
++    }
++    catch(const std::exception &e) {
++        result.exception_type = "std::exception";
++        result.exception_msg = e.what();
++        result.status = "error";
++        result.ok = false;
++        result.exit_code = 1;
++        result.serialized_output = "exception";
++    }
++
++    // Clean up config file
++    std::remove("brata_test_config.toml");
++
++    return result;
++}
++
++int main() {
++    // Read corpus
++    std::vector<CorpusEntry> entries = read_corpus("brata_corpus/corpus.jsonl");
++    if(entries.empty()) {
++        std::cerr << "ERROR: No corpus entries found" << std::endl;
++        return 1;
++    }
++
++    std::cerr << "Read " << entries.size() << " corpus entries" << std::endl;
++
++    // Run all cases
++    std::vector<CaseResult> results;
++    for(const auto &entry : entries) {
++        results.push_back(run_case(entry));
++    }
++
++    // Ensure results directory exists
++    std::string results_dir = "brata_results";
++    int mkdir_ret = system(("mkdir -p " + results_dir).c_str());
++    (void)mkdir_ret;
++
++    // Write results
++    std::ofstream ofs("brata_results/case_results.jsonl");
++    if(!ofs) {
++        std::cerr << "ERROR: Cannot open brata_results/case_results.jsonl for writing" << std::endl;
++        return 1;
++    }
++
++    for(const auto &r : results) {
++        ofs << result_to_json(r) << "\n";
++    }
++
++    ofs.close();
++    std::cerr << "Wrote " << results.size() << " results to brata_results/case_results.jsonl" << std::endl;
++
++    // Return non-zero if any case failed
++    int failed = 0;
++    for(const auto &r : results) {
++        if(!r.ok) {
++            std::cerr << "FAIL: " << r.case_id << " - " << r.exception_type << ": " << r.exception_msg << std::endl;
++            failed++;
++        }
++    }
++
++    if(failed > 0) {
++        std::cerr << failed << " cases failed" << std::endl;
++        return 1;
++    }
++
++    std::cerr << "All cases passed" << std::endl;
++    return 0;
++}
+--- a/tests/brata_replay.py
++++ b/tests/brata_replay.py
+@@ -0,0 +1,161 @@
++#!/usr/bin/env python3
++"""BRATA replay runner for configurable subcommand help priority issue.
++
++Reads corpus.jsonl, runs each test case through the harness, and writes
++case_results.jsonl.
++"""
++
++import json
++import os
++import subprocess
++import sys
++import tempfile
++
++CORPUS_FILE = "brata_corpus/corpus.jsonl"
++RESULTS_FILE = "brata_results/case_results.jsonl"
++HARNESS_BINARY = "./tests/brata_harness"
++
++
++def json_escape(s):
++    """JSON-escape a string."""
++    return json.dumps(s)
++
++
++def run_case(case):
++    """Run a single test case and return a CaseResult dict."""
++    case_id = case.get("case_id", "unknown")
++    config_content = case.get("config_content", "")
++    args = case.get("args", [])
++    expect_help = case.get("expect_help_exception", True)
++
++    # Write config file
++    config_path = "brata_test_config.toml"
++    try:
++        with open(config_path, "w") as f:
++            f.write(config_content)
++    except OSError as e:
++        return {
++            "case_id": case_id,
++            "ok": False,
++            "exit_code": 1,
++            "status": "error",
++            "exception_type": "file_error",
++            "exception_msg": f"Cannot write config file: {e}",
++        }
++
++    # Build command line
++    cmd = [HARNESS_BINARY] + args
++
++    try:
++        result = subprocess.run(
++            cmd,
++            capture_output=True,
++            text=True,
++            timeout=10,
++            cwd=os.path.dirname(os.path.abspath(__file__)) or ".",
++        )
++        exit_code = result.returncode
++        stdout = result.stdout
++        stderr = result.stderr
++
++        # The harness writes results to brata_results/case_results.jsonl
++        # But we're running individual cases, so we need to parse the output
++        # Actually, let's use the harness differently - we'll compile a version
++        # that takes case parameters
++
++        # For now, let's just run the harness and check the results file
++        return {
++            "case_id": case_id,
++            "ok": exit_code == 0,
++            "exit_code": exit_code,
++            "status": "pass" if exit_code == 0 else "fail",
++            "stdout": stdout,
++            "stderr": stderr,
++        }
++
++    except subprocess.TimeoutExpired:
++        return {
++            "case_id": case_id,
++            "ok": False,
++            "exit_code": -1,
++            "status": "error",
++            "exception_type": "timeout",
++            "exception_msg": "Test timed out",
++        }
++    except FileNotFoundError:
++        return {
++            "case_id": case_id,
++            "ok": False,
++            "exit_code": -1,
++            "status": "error",
++            "exception_type": "file_not_found",
++            "exception_msg": f"Harness binary not found: {HARNESS_BINARY}",
++        }
++    finally:
++        # Clean up config file
++        try:
++            os.remove(config_path)
++        except OSError:
++            pass
++
++
++def main():
++    if not os.path.exists(CORPUS_FILE):
++        print(f"ERROR: Corpus file not found: {CORPUS_FILE}", file=sys.stderr)
++        sys.exit(1)
++
++    # Read corpus
++    cases = []
++    with open(CORPUS_FILE, "r") as f:
++        for line in f:
++            line = line.strip()
++            if line:
++                cases.append(json.loads(line))
++
++    print(f"Read {len(cases)} cases from {CORPUS_FILE}")
++
++    # Run each case through the compiled C++ harness
++    # The C++ harness reads from corpus.jsonl internally
++    # Actually, let's redesign: the C++ harness will be compiled once and
++    # will read corpus.jsonl and write results
++
++    # For now, let's just run the compiled harness which handles everything
++    os.makedirs("brata_results", exist_ok=True)
++
++    # The C++ harness reads corpus.jsonl and writes case_results.jsonl
++    # But we need to pass the corpus file path
++    # Let's use environment variable or just hardcode the path
++
++    # Actually, let's just run the harness binary directly
++    # The harness will read brata_corpus/corpus.jsonl and write brata_results/case_results.jsonl
++
++    if os.path.exists(HARNESS_BINARY):
++        print(f"Running harness: {HARNESS_BINARY}")
++        result = subprocess.run(
++            [HARNESS_BINARY],
++            capture_output=True,
++            text=True,
++            timeout=60,
++        )
++        print(f"Harness exit code: {result.returncode}")
++        if result.stdout:
++            print(f"stdout: {result.stdout[:500]}")
++        if result.stderr:
++            print(f"stderr: {result.stderr[:500]}")
++
++        if os.path.exists(RESULTS_FILE):
++            with open(RESULTS_FILE, "r") as f:
++                lines = f.readlines()
++            print(f"Results file has {len(lines)} lines")
++            for line in lines[:5]:
++                print(f"  {line.rstrip()[:200]}")
++        else:
++            print(f"ERROR: Results file not found: {RESULTS_FILE}")
++            sys.exit(1)
++    else:
++        print(f"ERROR: Harness binary not found: {HARNESS_BINARY}", file=sys.stderr)
++        sys.exit(1)
++
++
++if __name__ == "__main__":
++    main()

@@ -1,0 +1,389 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -108,6 +108,10 @@
+ add_executable(test_pb ${TEST_PB})
+ add_executable(test_cpp20 ${TEST_CPP20})
+ 
++# BRATA harness for optional<string> parsing tests
++add_executable(brata_harness test/brata_harness.cpp)
++
++
+ if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+     if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER 9)
+         message(STATUS "GCC version ${CMAKE_CXX_COMPILER_VERSION}")
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,161 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for optional<string> parsing tests.
++
++Targets the bug where optional<string> values starting with 'n'
++incorrectly trigger null parsing and throw an exception.
++
++Also targets the mutant where && is changed to || in the quote-skip
++condition inside the string branch of optional parsing.
++
++Uses direct optional<string> parsing (bypassing struct parser) for
++non-quoted values to expose the && vs || difference.
++"""
++import json
++import os
++
++def make_case(struct_type, json_input, expected_value=None):
++    """Create a corpus entry."""
++    entry = {
++        "struct_type": struct_type,
++        "json_input": json_input,
++    }
++    if expected_value is not None:
++        entry["expected_value"] = expected_value
++    return entry
++
++def generate_corpus():
++    cases = []
++
++    # === Boundary Family 1: Strings starting with 'n' (the bug trigger) ===
++    # These are the primary targets - they should be parsed as strings, not null
++    n_strings = [
++        "name",
++        "null",       # literal string "null", not JSON null
++        "nope",
++        "n123",
++        "next",
++        "n",
++        "n_underscore",
++        "N",          # uppercase N
++        "n\n",        # n followed by newline
++        "n\t",        # n followed by tab
++        "nullified",
++        "nothing",
++        "nobody",
++        "nowhere",
++        "network",
++        "number",
++        "north",
++        "negative",
++        "narrow",
++        "naive",
++        "navigate",
++    ]
++
++    for s in n_strings:
++        json_input = json.dumps({"value": s})
++        cases.append(make_case("optstr_single", json_input, s))
++
++    # === Boundary Family 2: JSON null for optional<string> ===
++    # Should result in nullopt, not a string
++    cases.append(make_case("optstr_single", json.dumps({"value": None}), None))
++
++    # === Boundary Family 3: Empty string ===
++    cases.append(make_case("optstr_single", json.dumps({"value": ""}), ""))
++
++    # === Boundary Family 4: Strings starting with other letters ===
++    other_strings = [
++        "apple",
++        "banana",
++        "cherry",
++        "data",
++        "example",
++        "test",
++        "hello",
++        "world",
++        "a",
++        "z",
++        "123",
++        "true",
++        "false",
++        " special chars!@#",
++        "a\"b",  # string with quote inside
++        "back\\slash",
++        "multi\nline",
++        "tab\there",
++    ]
++    for s in other_strings:
++        json_input = json.dumps({"value": s})
++        cases.append(make_case("optstr_single", json_input, s))
++
++    # === Boundary Family 5: Multiple optional<string> fields ===
++    # Test with mixed null and string values
++    multi_cases = [
++        ({"a": "name", "b": None, "c": "nope"}, {"a": "name", "c": "nope"}),
++        ({"a": None, "b": "null", "c": None}, {"b": "null"}),
++        ({"a": "north", "b": "south", "c": "east"}, {"a": "north", "b": "south", "c": "east"}),
++        ({"a": "", "b": "n", "c": "next"}, {"a": "", "b": "n", "c": "next"}),
++    ]
++    for input_dict, expected_dict in multi_cases:
++        json_input = json.dumps(input_dict)
++        cases.append(make_case("optstr_multi", json_input))
++
++    # === Boundary Family 6: Mixed struct with optional<string> and other fields ===
++    mixed_cases = [
++        ({"name": "nancy", "id": 1, "desc": "nice"}, {"name": "nancy", "id": 1, "desc": "nice"}),
++        ({"name": None, "id": 2, "desc": "none"}, {"id": 2, "desc": "none"}),
++        ({"name": "null", "id": 3, "desc": None}, {"name": "null", "id": 3}),
++        ({"name": "n", "id": 0, "desc": ""}, {"name": "n", "id": 0, "desc": ""}),
++    ]
++    for input_dict, expected_dict in mixed_cases:
++        json_input = json.dumps(input_dict)
++        cases.append(make_case("optstr_mixed", json_input))
++
++    # === Boundary Family 7: Edge cases with whitespace ===
++    whitespace_cases = [
++        '{"value": "name"}',     # normal
++        '  {"value": "nope"}',   # leading whitespace
++        '{"value":   "null"}',   # whitespace after colon
++        '{"value": "n"  }',      # trailing whitespace
++    ]
++    for json_input in whitespace_cases:
++        cases.append(make_case("optstr_single", json_input))
++
++    # === Boundary Family 8: Direct optional<string> parsing ===
++    # These bypass the struct parser and go straight to the optional handler.
++    # This allows testing with non-quoted values that expose the && vs || mutant.
++    # The mutant uses `||` which always skips one char when it < end.
++    # The golden uses `&&` which only skips when *it == '"'.
++    
++    # Valid JSON string values (both golden and mutant skip the quote)
++    cases.append(make_case("optstr_direct", '"hello"'))
++    cases.append(make_case("optstr_direct", '"name"'))
++    cases.append(make_case("optstr_direct", '"null"'))
++    cases.append(make_case("optstr_direct", '""'))
++    cases.append(make_case("optstr_direct", 'null'))
++    
++    # Non-quoted values followed by a quote - these expose the && vs || difference
++    # Golden: doesn't skip (not a quote), reads chars until quote
++    # Mutant: always skips one char, reads from next position until quote
++    cases.append(make_case("optstr_direct", 'x"'))    # golden: "x", mutant: ""
++    cases.append(make_case("optstr_direct", 'a"'))    # golden: "a", mutant: ""
++    cases.append(make_case("optstr_direct", '1"'))    # golden: "1", mutant: ""
++    cases.append(make_case("optstr_direct", 'n"'))    # golden: "n", mutant: ""
++    cases.append(make_case("optstr_direct", 'ab"'))   # golden: "ab", mutant: "b"
++    cases.append(make_case("optstr_direct", '42"'))   # golden: "42", mutant: "2"
++    cases.append(make_case("optstr_direct", 'abc"'))  # golden: "abc", mutant: "bc"
++    cases.append(make_case("optstr_direct", 'name"')) # golden: "name", mutant: "ame"
++    cases.append(make_case("optstr_direct", 'null"')) # golden: "null", mutant: "ull"
++
++    return cases
++
++def main():
++    cases = generate_corpus()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} corpus entries in brata_corpus/corpus.jsonl")
++
++if __name__ == "__main__":
++    main()
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,209 @@
++#include <fstream>
++#include <iostream>
++#include <optional>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "iguana/json_reader.hpp"
++#include "iguana/json_writer.hpp"
++#include "iguana/json_util.hpp"
++
++// Struct with a single optional<string> field
++struct optstr_single {
++  std::optional<std::string> value;
++};
++YLT_REFL(optstr_single, value);
++
++// Struct with multiple optional<string> fields
++struct optstr_multi {
++  std::optional<std::string> a;
++  std::optional<std::string> b;
++  std::optional<std::string> c;
++};
++YLT_REFL(optstr_multi, a, b, c);
++
++// Struct with optional<string> and other fields
++struct optstr_mixed {
++  std::optional<std::string> name;
++  int id;
++  std::optional<std::string> desc;
++};
++YLT_REFL(optstr_mixed, name, id, desc);
++
++// Simple JSON string escape helper
++static std::string json_escape(const std::string &s) {
++  std::string out;
++  out.reserve(s.size() + 2);
++  for (char c : s) {
++    switch (c) {
++      case '"': out += "\\\""; break;
++      case '\\': out += "\\\\"; break;
++      case '\b': out += "\\b"; break;
++      case '\f': out += "\\f"; break;
++      case '\n': out += "\\n"; break;
++      case '\r': out += "\\r"; break;
++      case '\t': out += "\\t"; break;
++      default: out += c;
++    }
++  }
++  return out;
++}
++
++struct CaseResult {
++  std::string case_id;
++  bool ok;
++  int exit_code;
++  std::string status;
++  std::string exception_type;
++  std::string exception_msg;
++  std::string serialized_output;
++};
++
++static std::string result_to_json(const CaseResult &r) {
++  std::string json = "{";
++  json += "\"case_id\":\"" + json_escape(r.case_id) + "\",";
++  json += "\"ok\":";
++  json += (r.ok ? "true" : "false");
++  json += ",";
++  json += "\"exit_code\":" + std::to_string(r.exit_code) + ",";
++  json += "\"status\":\"" + json_escape(r.status) + "\"";
++  if (!r.exception_type.empty()) {
++    json += ",\"exception_type\":\"" + json_escape(r.exception_type) + "\"";
++  }
++  if (!r.exception_msg.empty()) {
++    json += ",\"exception_msg\":\"" + json_escape(r.exception_msg) + "\"";
++  }
++  if (!r.serialized_output.empty()) {
++    json += ",\"serialized_outputs\":{\"result\":\"" + json_escape(r.serialized_output) + "\"}";
++  }
++  json += "}";
++  return json;
++}
++
++static std::string trim(const std::string &s) {
++  size_t start = 0;
++  while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\n' || s[start] == '\r'))
++    ++start;
++  size_t end = s.size();
++  while (end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\n' || s[end-1] == '\r'))
++    --end;
++  return s.substr(start, end - start);
++}
++
++// Parse an optional<string> directly (bypasses struct parser)
++// The json_value should be a raw JSON value (string or null)
++static std::string parse_optstr_direct(const std::string &json_value) {
++  std::optional<std::string> opt;
++  iguana::from_json(opt, json_value);
++  // Serialize back
++  std::string output;
++  iguana::to_json(opt, output);
++  return output;
++}
++
++int main(int argc, char **argv) {
++  if (argc < 2) {
++    std::cerr << "Usage: brata_harness <corpus.jsonl>\n";
++    return 1;
++  }
++
++  std::string corpus_path = argv[1];
++  std::ifstream corpus_file(corpus_path);
++  if (!corpus_file.is_open()) {
++    std::cerr << "Cannot open corpus: " << corpus_path << "\n";
++    return 1;
++  }
++
++  std::vector<CaseResult> results;
++  std::string line;
++  int line_num = 0;
++
++  while (std::getline(corpus_file, line)) {
++    ++line_num;
++    line = trim(line);
++    if (line.empty())
++      continue;
++
++    CaseResult cr;
++    cr.case_id = "case_" + std::to_string(line_num);
++    cr.ok = true;
++    cr.exit_code = 0;
++    cr.status = "pass";
++
++    try {
++      // Parse the JSON line to extract test parameters
++      // Format: {"struct_type": "...", "json_input": "..."}
++      iguana::jvalue val;
++      iguana::parse(val, line);
++
++      // Get the object - on GCC this is std::map
++      auto obj = val.get<iguana::jvalue::object_type>();
++      std::string struct_type = obj.at("struct_type").get<std::string>();
++      std::string json_input = obj.at("json_input").get<std::string>();
++
++      if (struct_type == "optstr_single") {
++        optstr_single s;
++        iguana::from_json(s, json_input);
++        // Serialize back to check round-trip
++        std::string output;
++        iguana::to_json(s, output);
++        cr.serialized_output = output;
++      }
++      else if (struct_type == "optstr_multi") {
++        optstr_multi s;
++        iguana::from_json(s, json_input);
++        std::string output;
++        iguana::to_json(s, output);
++        cr.serialized_output = output;
++      }
++      else if (struct_type == "optstr_mixed") {
++        optstr_mixed s;
++        iguana::from_json(s, json_input);
++        std::string output;
++        iguana::to_json(s, output);
++        cr.serialized_output = output;
++      }
++      else if (struct_type == "optstr_direct") {
++        // Direct optional<string> parsing - bypasses struct parser
++        std::string output = parse_optstr_direct(json_input);
++        cr.serialized_output = output;
++      }
++      else {
++        cr.status = "error";
++        cr.exception_msg = "Unknown struct_type: " + struct_type;
++        cr.ok = false;
++        cr.exit_code = 1;
++      }
++    }
++    catch (const std::exception &e) {
++      cr.ok = false;
++      cr.exit_code = 1;
++      cr.status = "fail";
++      cr.exception_type = "std::exception";
++      cr.exception_msg = e.what();
++    }
++    catch (...) {
++      cr.ok = false;
++      cr.exit_code = 1;
++      cr.status = "fail";
++      cr.exception_type = "unknown";
++      cr.exception_msg = "Unknown exception";
++    }
++
++    results.push_back(cr);
++  }
++
++  // Write results
++  std::ofstream results_file("brata_results/case_results.jsonl");
++  if (!results_file.is_open()) {
++    std::cerr << "Cannot open results file\n";
++    return 1;
++  }
++
++  for (const auto &r : results) {
++    results_file << result_to_json(r) << "\n";
++  }
++
++  return 0;
++}

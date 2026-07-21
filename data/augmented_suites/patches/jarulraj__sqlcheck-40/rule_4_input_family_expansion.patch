@@ -1,0 +1,845 @@
+--- a/src/include/list.h
++++ b/src/include/list.h
+@@ -5,7 +5,6 @@
+ #include "configuration.h"
+ 
+ namespace sqlcheck {
+-
+ // LOGICAL DATABASE DESIGN
+ 
+ void CheckMultiValuedAttribute(Configuration& state,
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -15,6 +15,13 @@
+ )
+ add_test(NAME TestSuite COMMAND test_suite)
+ 
++# ---[ BRATA HARNESS
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness sqlcheck_library
++${CMAKE_THREAD_LIBS_INIT}
++)
++
++
+ # --[ Add "make check" target
+ 
+ set(CTEST_FLAGS "")
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,230 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing GetTableName().
++
++IMPORTANT: GetTableName() expects lowercase input (it looks for "create table").
++The harness will lowercase the SQL before calling GetTableName(), matching
++how CheckStatement() in checker.cpp processes statements.
++
++Expected values are based on the golden patch's actual behavior:
++- For CREATE TABLE t0; (no parens), golden returns "t0;" (the rest after stripping spaces)
++- For CREATE TABLE ; (no table name), golden returns ";" (the rest after stripping spaces)
++- For empty string, golden returns ""
++"""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++cases = []
++
++# ============================================================
++# Boundary Family 1: No whitespace between table name and '('
++# (The original bug: CREATE TABLE t0(c0 INT);)
++# ============================================================
++cases.append({
++    "case_id": "no_space_single_char_table",
++    "sql": "CREATE TABLE t(c INT);",
++    "expected_table_name": "t",
++    "description": "Single-char table name, no space before paren"
++})
++cases.append({
++    "case_id": "no_space_multi_char_table",
++    "sql": "CREATE TABLE t0(c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Multi-char table name, no space before paren (original bug)"
++})
++cases.append({
++    "case_id": "no_space_underscore_table",
++    "sql": "CREATE TABLE my_table(col1 INT);",
++    "expected_table_name": "my_table",
++    "description": "Underscore table name, no space before paren"
++})
++cases.append({
++    "case_id": "no_space_multi_column",
++    "sql": "CREATE TABLE t0(c0 INT, c1 INT, c2 VARCHAR(10));",
++    "expected_table_name": "t0",
++    "description": "Multiple columns, no space before paren"
++})
++cases.append({
++    "case_id": "no_space_long_table_name",
++    "sql": "CREATE TABLE very_long_table_name_123(column1 INT);",
++    "expected_table_name": "very_long_table_name_123",
++    "description": "Long table name with digits, no space before paren"
++})
++
++# ============================================================
++# Boundary Family 2: Single space between table name and '('
++# (Normal case that already works)
++# ============================================================
++cases.append({
++    "case_id": "space_single_char_table",
++    "sql": "CREATE TABLE t (c INT);",
++    "expected_table_name": "t",
++    "description": "Single-char table name, space before paren"
++})
++cases.append({
++    "case_id": "space_multi_char_table",
++    "sql": "CREATE TABLE t0 (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Multi-char table name, space before paren"
++})
++cases.append({
++    "case_id": "space_underscore_table",
++    "sql": "CREATE TABLE my_table (col1 INT);",
++    "expected_table_name": "my_table",
++    "description": "Underscore table name, space before paren"
++})
++
++# ============================================================
++# Boundary Family 3: Multiple spaces between table name and '('
++# ============================================================
++cases.append({
++    "case_id": "multi_space_before_paren",
++    "sql": "CREATE TABLE t0  (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Two spaces between table name and paren"
++})
++cases.append({
++    "case_id": "many_spaces_before_paren",
++    "sql": "CREATE TABLE t0    (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Four spaces between table name and paren"
++})
++
++# ============================================================
++# Boundary Family 4: Multiple spaces between TABLE keyword and table name
++# ============================================================
++cases.append({
++    "case_id": "multi_space_after_table_keyword",
++    "sql": "CREATE TABLE  t0 (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Two spaces between TABLE and table name"
++})
++cases.append({
++    "case_id": "many_spaces_after_table_keyword",
++    "sql": "CREATE TABLE    t0 (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Four spaces between TABLE and table name"
++})
++
++# ============================================================
++# Boundary Family 5: Leading whitespace
++# ============================================================
++cases.append({
++    "case_id": "leading_space",
++    "sql": "  CREATE TABLE t0 (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Leading spaces before CREATE TABLE"
++})
++cases.append({
++    "case_id": "leading_tab",
++    "sql": "\tCREATE TABLE t0 (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Leading tab before CREATE TABLE"
++})
++
++# ============================================================
++# Boundary Family 6: Lowercase 'create table'
++# ============================================================
++cases.append({
++    "case_id": "lowercase_create_table",
++    "sql": "create table t0(c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Lowercase create table, no space before paren"
++})
++cases.append({
++    "case_id": "lowercase_create_table_space",
++    "sql": "create table t0 (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Lowercase create table, space before paren"
++})
++
++# ============================================================
++# Boundary Family 7: Non-CREATE TABLE statements (should return empty)
++# ============================================================
++cases.append({
++    "case_id": "select_statement",
++    "sql": "SELECT * FROM t0;",
++    "expected_table_name": "",
++    "description": "SELECT statement, not a CREATE TABLE"
++})
++cases.append({
++    "case_id": "alter_table_statement",
++    "sql": "ALTER TABLE t0 ADD COLUMN c1 INT;",
++    "expected_table_name": "",
++    "description": "ALTER TABLE statement, not a CREATE TABLE"
++})
++cases.append({
++    "case_id": "insert_statement",
++    "sql": "INSERT INTO t0 VALUES (1);",
++    "expected_table_name": "",
++    "description": "INSERT statement, not a CREATE TABLE"
++})
++cases.append({
++    "case_id": "empty_string",
++    "sql": "",
++    "expected_table_name": "",
++    "description": "Empty string input"
++})
++
++# ============================================================
++# Boundary Family 8: Malformed CREATE TABLE statements
++# ============================================================
++cases.append({
++    "case_id": "create_table_no_table_name",
++    "sql": "CREATE TABLE ;",
++    "expected_table_name": ";",
++    "description": "CREATE TABLE with no table name (golden returns ';')"
++})
++cases.append({
++    "case_id": "create_table_no_table_name_paren",
++    "sql": "CREATE TABLE (c0 INT);",
++    "expected_table_name": "",
++    "description": "CREATE TABLE with missing table name, paren immediately"
++})
++cases.append({
++    "case_id": "create_table_no_parens",
++    "sql": "CREATE TABLE t0;",
++    "expected_table_name": "t0;",
++    "description": "CREATE TABLE with table name but no columns/parens (golden returns 't0;')"
++})
++
++# ============================================================
++# Boundary Family 9: Mixed whitespace and edge cases
++# ============================================================
++cases.append({
++    "case_id": "mixed_whitespace_no_space_paren",
++    "sql": "CREATE TABLE  t0(c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Two spaces after TABLE, no space before paren"
++})
++cases.append({
++    "case_id": "mixed_whitespace_multi_space_paren",
++    "sql": "CREATE TABLE  t0  (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Two spaces after TABLE, two spaces before paren"
++})
++cases.append({
++    "case_id": "table_name_with_digits_only",
++    "sql": "CREATE TABLE t123(c0 INT);",
++    "expected_table_name": "t123",
++    "description": "Table name with digits, no space before paren"
++})
++cases.append({
++    "case_id": "table_name_all_underscores",
++    "sql": "CREATE TABLE _my_table_(c0 INT);",
++    "expected_table_name": "_my_table_",
++    "description": "Table name with underscores only, no space before paren"
++})
++
++# Write corpus
++with open(CORPUS_FILE, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} cases in {CORPUS_FILE}")
++
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,184 @@
++// BRATA Harness for GetTableName semantic differential evaluation
++// Reads corpus.jsonl, calls GetTableName() for each case, writes case_results.jsonl
++//
++// IMPORTANT: GetTableName() expects lowercase input (it looks for "create table").
++// In the actual code path (CheckStatement in checker.cpp), the SQL statement is
++// lowercased before being passed to check functions. We replicate this here.
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <algorithm>
++#include <cstring>
++#include <cstdlib>
++
++#include "list.h"
++
++// GetTableName is defined in list.cpp (compiled into sqlcheck_library)
++namespace sqlcheck {
++std::string GetTableName(const std::string& sql_statement);
++}
++
++// Simple JSON string escape helper
++std::string json_escape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// Simple JSONL reader: parse one line into case_id, sql, expected_table_name
++struct CorpusCase {
++    std::string case_id;
++    std::string sql;
++    std::string expected_table_name;
++};
++
++CorpusCase parse_case(const std::string& line) {
++    CorpusCase cc;
++
++    auto extract_string = [](const std::string& json, const std::string& key) -> std::string {
++        std::string search = "\"" + key + "\": \"";
++        auto pos = json.find(search);
++        if (pos == std::string::npos) return "";
++        pos += search.size();
++        std::string val;
++        while (pos < json.size()) {
++            if (json[pos] == '\\' && pos + 1 < json.size()) {
++                val += json[pos + 1];
++                pos += 2;
++            } else if (json[pos] == '"') {
++                break;
++            } else {
++                val += json[pos];
++                pos++;
++            }
++        }
++        return val;
++    };
++
++    cc.case_id = extract_string(line, "case_id");
++    cc.sql = extract_string(line, "sql");
++    cc.expected_table_name = extract_string(line, "expected_table_name");
++    return cc;
++}
++
++int main() {
++    std::ifstream corpus_file("brata_corpus/corpus.jsonl");
++    if (!corpus_file.is_open()) {
++        std::cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    // Ensure output directory exists
++    system("mkdir -p brata_results");
++
++    std::ofstream results_file("brata_results/case_results.jsonl");
++    if (!results_file.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_count = 0;
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++
++    while (std::getline(corpus_file, line)) {
++        if (line.empty()) continue;
++
++        CorpusCase cc = parse_case(line);
++        if (cc.case_id.empty()) continue;
++
++        case_count++;
++
++        std::string result_table_name;
++        bool crashed = false;
++        int exit_code = 0;
++        std::string exception_type = "";
++        std::string exception_msg = "";
++
++        // Lowercase the SQL to match how CheckStatement processes it
++        std::string lower_sql = cc.sql;
++        std::transform(lower_sql.begin(), lower_sql.end(), lower_sql.begin(), ::tolower);
++
++        try {
++            result_table_name = sqlcheck::GetTableName(lower_sql);
++        } catch (const std::exception& e) {
++            crashed = true;
++            exit_code = 1;
++            exception_type = typeid(e).name();
++            exception_msg = e.what();
++        } catch (...) {
++            crashed = true;
++            exit_code = 1;
++            exception_type = "unknown";
++            exception_msg = "Unknown exception";
++        }
++
++        bool ok = !crashed && (result_table_name == cc.expected_table_name);
++        std::string status;
++        if (crashed) {
++            status = "error";
++            error_count++;
++        } else if (result_table_name == cc.expected_table_name) {
++            status = "pass";
++            pass_count++;
++        } else {
++            status = "fail";
++            fail_count++;
++        }
++
++        // Build JSON result
++        std::ostringstream json;
++        json << "{";
++        json << "\"case_id\": \"" << json_escape(cc.case_id) << "\", ";
++        json << "\"ok\": " << (ok ? "true" : "false") << ", ";
++        json << "\"exit_code\": " << exit_code << ", ";
++        json << "\"status\": \"" << json_escape(status) << "\", ";
++        json << "\"table_name\": \"" << json_escape(result_table_name) << "\", ";
++        json << "\"expected_table_name\": \"" << json_escape(cc.expected_table_name) << "\"";
++
++        if (!exception_type.empty()) {
++            json << ", \"exception_type\": \"" << json_escape(exception_type) << "\"";
++        }
++        if (!exception_msg.empty()) {
++            json << ", \"exception_msg\": \"" << json_escape(exception_msg) << "\"";
++        }
++
++        json << "}";
++
++        results_file << json.str() << "\n";
++    }
++
++    results_file.close();
++    corpus_file.close();
++
++    std::cout << "BRATA Harness Results: " << case_count << " cases, "
++              << pass_count << " pass, " << fail_count << " fail, "
++              << error_count << " error" << std::endl;
++    // Always exit 0 so the framework can read case_results.jsonl.
++    // Semantic comparison is done by the framework on the JSONL output,
++    // not by the harness exit code.
++    return 0;
++}
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,219 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing GetTableName()."""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++cases = []
++
++# ============================================================
++# Boundary Family 1: No whitespace between table name and '('
++# (The original bug: CREATE TABLE t0(c0 INT);)
++# ============================================================
++cases.append({
++    "case_id": "no_space_single_char_table",
++    "sql": "CREATE TABLE t(c INT);",
++    "expected_table_name": "t",
++    "description": "Single-char table name, no space before paren"
++})
++cases.append({
++    "case_id": "no_space_multi_char_table",
++    "sql": "CREATE TABLE t0(c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Multi-char table name, no space before paren (original bug)"
++})
++cases.append({
++    "case_id": "no_space_underscore_table",
++    "sql": "CREATE TABLE my_table(col1 INT);",
++    "expected_table_name": "my_table",
++    "description": "Underscore table name, no space before paren"
++})
++cases.append({
++    "case_id": "no_space_multi_column",
++    "sql": "CREATE TABLE t0(c0 INT, c1 INT, c2 VARCHAR(10));",
++    "expected_table_name": "t0",
++    "description": "Multiple columns, no space before paren"
++})
++cases.append({
++    "case_id": "no_space_long_table_name",
++    "sql": "CREATE TABLE very_long_table_name_123(column1 INT);",
++    "expected_table_name": "very_long_table_name_123",
++    "description": "Long table name with digits, no space before paren"
++})
++
++# ============================================================
++# Boundary Family 2: Single space between table name and '('
++# (Normal case that already works)
++# ============================================================
++cases.append({
++    "case_id": "space_single_char_table",
++    "sql": "CREATE TABLE t (c INT);",
++    "expected_table_name": "t",
++    "description": "Single-char table name, space before paren"
++})
++cases.append({
++    "case_id": "space_multi_char_table",
++    "sql": "CREATE TABLE t0 (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Multi-char table name, space before paren"
++})
++cases.append({
++    "case_id": "space_underscore_table",
++    "sql": "CREATE TABLE my_table (col1 INT);",
++    "expected_table_name": "my_table",
++    "description": "Underscore table name, space before paren"
++})
++
++# ============================================================
++# Boundary Family 3: Multiple spaces between table name and '('
++# ============================================================
++cases.append({
++    "case_id": "multi_space_before_paren",
++    "sql": "CREATE TABLE t0  (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Two spaces between table name and paren"
++})
++cases.append({
++    "case_id": "many_spaces_before_paren",
++    "sql": "CREATE TABLE t0    (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Four spaces between table name and paren"
++})
++
++# ============================================================
++# Boundary Family 4: Multiple spaces between TABLE keyword and table name
++# ============================================================
++cases.append({
++    "case_id": "multi_space_after_table_keyword",
++    "sql": "CREATE TABLE  t0 (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Two spaces between TABLE and table name"
++})
++cases.append({
++    "case_id": "many_spaces_after_table_keyword",
++    "sql": "CREATE TABLE    t0 (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Four spaces between TABLE and table name"
++})
++
++# ============================================================
++# Boundary Family 5: Leading whitespace
++# ============================================================
++cases.append({
++    "case_id": "leading_space",
++    "sql": "  CREATE TABLE t0 (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Leading spaces before CREATE TABLE"
++})
++cases.append({
++    "case_id": "leading_tab",
++    "sql": "\tCREATE TABLE t0 (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Leading tab before CREATE TABLE"
++})
++
++# ============================================================
++# Boundary Family 6: Lowercase 'create table'
++# ============================================================
++cases.append({
++    "case_id": "lowercase_create_table",
++    "sql": "create table t0(c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Lowercase create table, no space before paren"
++})
++cases.append({
++    "case_id": "lowercase_create_table_space",
++    "sql": "create table t0 (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Lowercase create table, space before paren"
++})
++
++# ============================================================
++# Boundary Family 7: Non-CREATE TABLE statements (should return empty)
++# ============================================================
++cases.append({
++    "case_id": "select_statement",
++    "sql": "SELECT * FROM t0;",
++    "expected_table_name": "",
++    "description": "SELECT statement, not a CREATE TABLE"
++})
++cases.append({
++    "case_id": "alter_table_statement",
++    "sql": "ALTER TABLE t0 ADD COLUMN c1 INT;",
++    "expected_table_name": "",
++    "description": "ALTER TABLE statement, not a CREATE TABLE"
++})
++cases.append({
++    "case_id": "insert_statement",
++    "sql": "INSERT INTO t0 VALUES (1);",
++    "expected_table_name": "",
++    "description": "INSERT statement, not a CREATE TABLE"
++})
++cases.append({
++    "case_id": "empty_string",
++    "sql": "",
++    "expected_table_name": "",
++    "description": "Empty string input"
++})
++
++# ============================================================
++# Boundary Family 8: Malformed CREATE TABLE statements
++# ============================================================
++cases.append({
++    "case_id": "create_table_no_table_name",
++    "sql": "CREATE TABLE ;",
++    "expected_table_name": "",
++    "description": "CREATE TABLE with no table name"
++})
++cases.append({
++    "case_id": "create_table_no_table_name_paren",
++    "sql": "CREATE TABLE (c0 INT);",
++    "expected_table_name": "",
++    "description": "CREATE TABLE with missing table name, paren immediately"
++})
++cases.append({
++    "case_id": "create_table_no_parens",
++    "sql": "CREATE TABLE t0;",
++    "expected_table_name": "t0",
++    "description": "CREATE TABLE with table name but no columns/parens"
++})
++
++# ============================================================
++# Boundary Family 9: Mixed whitespace and edge cases
++# ============================================================
++cases.append({
++    "case_id": "mixed_whitespace_no_space_paren",
++    "sql": "CREATE TABLE  t0(c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Two spaces after TABLE, no space before paren"
++})
++cases.append({
++    "case_id": "mixed_whitespace_multi_space_paren",
++    "sql": "CREATE TABLE  t0  (c0 INT);",
++    "expected_table_name": "t0",
++    "description": "Two spaces after TABLE, two spaces before paren"
++})
++cases.append({
++    "case_id": "table_name_with_digits_only",
++    "sql": "CREATE TABLE t123(c0 INT);",
++    "expected_table_name": "t123",
++    "description": "Table name with digits, no space before paren"
++})
++cases.append({
++    "case_id": "table_name_all_underscores",
++    "sql": "CREATE TABLE _my_table_(c0 INT);",
++    "expected_table_name": "_my_table_",
++    "description": "Table name with underscores only, no space before paren"
++})
++
++# Write corpus
++with open(CORPUS_FILE, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} cases in {CORPUS_FILE}")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,174 @@
++// BRATA Harness for GetTableName semantic differential evaluation
++// Reads corpus.jsonl, calls GetTableName() for each case, writes case_results.jsonl
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <cstring>
++#include <cstdlib>
++
++#include "list.h"
++
++// GetTableName is defined in list.cpp (compiled into sqlcheck_library)
++// It's declared in list.h but we add a forward declaration here for safety
++namespace sqlcheck {
++std::string GetTableName(const std::string& sql_statement);
++}
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// Simple JSONL reader: read one line, parse case_id, sql, expected_table_name
++struct CorpusCase {
++    std::string case_id;
++    std::string sql;
++    std::string expected_table_name;
++};
++
++CorpusCase parse_case(const std::string& line) {
++    CorpusCase cc;
++    // Very simple JSON parsing - extract fields by key
++    // We look for "case_id": "...", "sql": "...", "expected_table_name": "..."
++    
++    auto extract_string = [](const std::string& json, const std::string& key) -> std::string {
++        std::string search = "\"" + key + "\": \"";
++        auto pos = json.find(search);
++        if (pos == std::string::npos) return "";
++        pos += search.size();
++        std::string val;
++        while (pos < json.size()) {
++            if (json[pos] == '\\' && pos + 1 < json.size()) {
++                val += json[pos + 1];
++                pos += 2;
++            } else if (json[pos] == '"') {
++                break;
++            } else {
++                val += json[pos];
++                pos++;
++            }
++        }
++        return val;
++    };
++    
++    cc.case_id = extract_string(line, "case_id");
++    cc.sql = extract_string(line, "sql");
++    cc.expected_table_name = extract_string(line, "expected_table_name");
++    return cc;
++}
++
++int main() {
++    std::ifstream corpus_file("brata_corpus/corpus.jsonl");
++    if (!corpus_file.is_open()) {
++        std::cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++    
++    // Ensure output directory exists
++    system("mkdir -p brata_results");
++    
++    std::ofstream results_file("brata_results/case_results.jsonl");
++    if (!results_file.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++    
++    std::string line;
++    int case_count = 0;
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++    
++    while (std::getline(corpus_file, line)) {
++        if (line.empty()) continue;
++        
++        CorpusCase cc = parse_case(line);
++        if (cc.case_id.empty()) continue;
++        
++        case_count++;
++        
++        std::string result_table_name;
++        bool crashed = false;
++        int exit_code = 0;
++        std::string exception_type = "";
++        std::string exception_msg = "";
++        
++        try {
++            result_table_name = sqlcheck::GetTableName(cc.sql);
++        } catch (const std::exception& e) {
++            crashed = true;
++            exit_code = 1;
++            exception_type = typeid(e).name();
++            exception_msg = e.what();
++        } catch (...) {
++            crashed = true;
++            exit_code = 1;
++            exception_type = "unknown";
++            exception_msg = "Unknown exception";
++        }
++        
++        bool ok = !crashed && (result_table_name == cc.expected_table_name);
++        std::string status;
++        if (crashed) {
++            status = "error";
++            error_count++;
++        } else if (result_table_name == cc.expected_table_name) {
++            status = "pass";
++            pass_count++;
++        } else {
++            status = "fail";
++            fail_count++;
++        }
++        
++        // Build JSON result
++        std::ostringstream json;
++        json << "{";
++        json << "\"case_id\": \"" << json_escape(cc.case_id) << "\", ";
++        json << "\"ok\": " << (ok ? "true" : "false") << ", ";
++        json << "\"exit_code\": " << exit_code << ", ";
++        json << "\"status\": \"" << json_escape(status) << "\", ";
++        json << "\"table_name\": \"" << json_escape(result_table_name) << "\", ";
++        json << "\"expected_table_name\": \"" << json_escape(cc.expected_table_name) << "\"";
++        
++        if (!exception_type.empty()) {
++            json << ", \"exception_type\": \"" << json_escape(exception_type) << "\"";
++        }
++        if (!exception_msg.empty()) {
++            json << ", \"exception_msg\": \"" << json_escape(exception_msg) << "\"";
++        }
++        
++        json << "}";
++        
++        results_file << json.str() << "\n";
++    }
++    
++    results_file.close();
++    corpus_file.close();
++    
++    std::cout << "BRATA Harness Results: " << case_count << " cases, "
++              << pass_count << " pass, " << fail_count << " fail, "
++              << error_count << " error" << std::endl;
++    
++    // Return non-zero if any failures or errors
++    return (fail_count > 0 || error_count > 0) ? 1 : 0;
++}

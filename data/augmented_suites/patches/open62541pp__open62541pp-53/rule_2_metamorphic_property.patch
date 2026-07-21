@@ -1,0 +1,577 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -48,3 +48,23 @@
+         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+     )
+ endif()
++
++# BRATA harness for monitored item ID uniqueness test
++add_executable(
++    brata_harness
++    brata_harness.cpp
++)
++target_link_libraries(
++    brata_harness
++    PRIVATE
++        open62541pp::open62541pp
++        open62541pp_project_options
++)
++target_include_directories(brata_harness PRIVATE ../src)
++set_target_properties(
++    brata_harness
++    PROPERTIES
++        OUTPUT_NAME brata_harness
++        CXX_CLANG_TIDY ""
++)
++
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness - MonitoredItem ID uniqueness test."""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++cases = []
++
++# Case 1: Two monitored items with same node ID and attribute ID
++# This is the core case that exposes the static bug
++cases.append({
++    "case_id": "two_items_same_node",
++    "num_items": 2,
++    "same_node": True,
++    "node_id_type": "VariableId",
++    "node_id_value": "Server_ServerStatus_CurrentTime",
++    "attribute_id": "Value",
++    "description": "Two monitored items on the same node - IDs must be unique"
++})
++
++# Case 2: Three monitored items with same node ID
++cases.append({
++    "case_id": "three_items_same_node",
++    "num_items": 3,
++    "same_node": True,
++    "node_id_type": "VariableId",
++    "node_id_value": "Server_ServerStatus_CurrentTime",
++    "attribute_id": "Value",
++    "description": "Three monitored items on the same node - all IDs must be unique"
++})
++
++# Case 3: Two monitored items with different node IDs
++cases.append({
++    "case_id": "two_items_diff_nodes",
++    "num_items": 2,
++    "same_node": False,
++    "node_id_type": "VariableId",
++    "node_id_value": "Server_ServerStatus_CurrentTime",
++    "attribute_id": "Value",
++    "description": "Two monitored items on different nodes - IDs must be unique"
++})
++
++# Case 4: Five monitored items (stress test)
++cases.append({
++    "case_id": "five_items_stress",
++    "num_items": 5,
++    "same_node": True,
++    "node_id_type": "VariableId",
++    "node_id_value": "Server_ServerStatus_CurrentTime",
++    "attribute_id": "Value",
++    "description": "Five monitored items on the same node - all IDs must be unique"
++})
++
++with open(CORPUS_FILE, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} cases in {CORPUS_FILE}")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,327 @@
++/**
++ * BRATA Harness: MonitoredItem ID Uniqueness Test
++ *
++ * This is a per-case runner. It reads a single case spec from argv[1] as JSON,
++ * runs the test, and outputs the result as JSON to stdout.
++ *
++ * The Python wrapper (brata_harness.py) handles corpus reading and result writing.
++ */
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <iostream>
++#include <set>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "open62541pp/Client.h"
++#include "open62541pp/MonitoredItem.h"
++#include "open62541pp/Server.h"
++#include "open62541pp/Subscription.h"
++#include "open62541pp/types/NodeId.h"
++#include "open62541pp/types/Variant.h"
++
++using namespace opcua;
++
++// ---------------------------------------------------------------------------
++// JSON helpers
++// ---------------------------------------------------------------------------
++
++static std::string jsonEscape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", c);
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++static std::string jsonString(const std::string& s) {
++    return "\"" + jsonEscape(s) + "\"";
++}
++
++// ---------------------------------------------------------------------------
++// Simple JSON parser for argv[1]
++// ---------------------------------------------------------------------------
++
++static std::string parseJsonString(const std::string& json, size_t& pos) {
++    if (pos >= json.size() || json[pos] != '"') return "";
++    pos++;
++    std::string result;
++    while (pos < json.size() && json[pos] != '"') {
++        if (json[pos] == '\\' && pos + 1 < json.size()) {
++            pos++;
++            switch (json[pos]) {
++                case '"': result += '"'; break;
++                case '\\': result += '\\'; break;
++                case 'n': result += '\n'; break;
++                case 'r': result += '\r'; break;
++                case 't': result += '\t'; break;
++                default: result += json[pos]; break;
++            }
++        } else {
++            result += json[pos];
++        }
++        pos++;
++    }
++    if (pos < json.size()) pos++;
++    return result;
++}
++
++static int parseInt(const std::string& json, size_t& pos) {
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n')) pos++;
++    bool neg = false;
++    if (pos < json.size() && json[pos] == '-') { neg = true; pos++; }
++    int val = 0;
++    while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
++        val = val * 10 + (json[pos] - '0');
++        pos++;
++    }
++    return neg ? -val : val;
++}
++
++static bool parseBool(const std::string& json, size_t& pos) {
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n')) pos++;
++    if (json.substr(pos, 4) == "true") { pos += 4; return true; }
++    if (json.substr(pos, 5) == "false") { pos += 5; return false; }
++    return false;
++}
++
++static std::string findJsonStr(const std::string& json, const std::string& key) {
++    auto kpos = json.find("\"" + key + "\"");
++    if (kpos == std::string::npos) return "";
++    auto cpos = json.find(':', kpos + key.size() + 2);
++    if (cpos == std::string::npos) return "";
++    size_t vpos = cpos + 1;
++    while (vpos < json.size() && (json[vpos] == ' ' || json[vpos] == '\t' || json[vpos] == '\n')) vpos++;
++    if (vpos < json.size() && json[vpos] == '"') {
++        return parseJsonString(json, vpos);
++    }
++    return "";
++}
++
++static int findJsonInt(const std::string& json, const std::string& key) {
++    auto kpos = json.find("\"" + key + "\"");
++    if (kpos == std::string::npos) return 0;
++    auto cpos = json.find(':', kpos + key.size() + 2);
++    if (cpos == std::string::npos) return 0;
++    size_t vpos = cpos + 1;
++    return parseInt(json, vpos);
++}
++
++static bool findJsonBool(const std::string& json, const std::string& key) {
++    auto kpos = json.find("\"" + key + "\"");
++    if (kpos == std::string::npos) return false;
++    auto cpos = json.find(':', kpos + key.size() + 2);
++    if (cpos == std::string::npos) return false;
++    size_t vpos = cpos + 1;
++    return parseBool(json, vpos);
++}
++
++// ---------------------------------------------------------------------------
++// Result struct
++// ---------------------------------------------------------------------------
++
++struct CaseResult {
++    std::string case_id;
++    bool ok = false;
++    int exit_code = 1;
++    std::string status = "error";
++    std::vector<uint32_t> returned_ids;
++    std::vector<uint32_t> callback_ids;
++    std::string error_msg;
++};
++
++static std::string resultToJson(const CaseResult& r) {
++    std::stringstream ss;
++    ss << "{";
++    ss << jsonString("case_id") << ":" << jsonString(r.case_id) << ",";
++    ss << jsonString("ok") << ":" << (r.ok ? "true" : "false") << ",";
++    ss << jsonString("exit_code") << ":" << r.exit_code << ",";
++    ss << jsonString("status") << ":" << jsonString(r.status) << ",";
++
++    ss << jsonString("returned_ids") << ":[";
++    for (size_t i = 0; i < r.returned_ids.size(); ++i) {
++        if (i > 0) ss << ",";
++        ss << r.returned_ids[i];
++    }
++    ss << "],";
++
++    ss << jsonString("callback_ids") << ":[";
++    for (size_t i = 0; i < r.callback_ids.size(); ++i) {
++        if (i > 0) ss << ",";
++        ss << r.callback_ids[i];
++    }
++    ss << "],";
++
++    std::set<uint32_t> unique_returned(r.returned_ids.begin(), r.returned_ids.end());
++    std::set<uint32_t> unique_callback(r.callback_ids.begin(), r.callback_ids.end());
++    ss << jsonString("returned_ids_unique") << ":"
++       << (unique_returned.size() == r.returned_ids.size() ? "true" : "false") << ",";
++    ss << jsonString("callback_ids_unique") << ":"
++       << (unique_callback.size() == r.callback_ids.size() ? "true" : "false") << ",";
++
++    bool match = (r.returned_ids.size() == r.callback_ids.size());
++    if (match) {
++        for (size_t i = 0; i < r.returned_ids.size(); ++i) {
++            if (r.returned_ids[i] != r.callback_ids[i]) {
++                match = false;
++                break;
++            }
++        }
++    }
++    ss << jsonString("ids_match") << ":" << (match ? "true" : "false") << ",";
++
++    bool all_nonzero = true;
++    for (auto id : r.returned_ids) if (id == 0) { all_nonzero = false; break; }
++    for (auto id : r.callback_ids) if (id == 0) { all_nonzero = false; break; }
++    ss << jsonString("all_ids_nonzero") << ":" << (all_nonzero ? "true" : "false") << ",";
++
++    ss << jsonString("error_msg") << ":" << jsonString(r.error_msg);
++    ss << "}";
++    return ss.str();
++}
++
++// ---------------------------------------------------------------------------
++// Test runner
++// ---------------------------------------------------------------------------
++
++static CaseResult runCase(const std::string& caseJson) {
++    CaseResult result;
++    result.case_id = findJsonStr(caseJson, "case_id");
++    int num_items = findJsonInt(caseJson, "num_items");
++    if (num_items < 1) num_items = 2;
++    bool delete_between = findJsonBool(caseJson, "delete_between");
++
++    try {
++        Server server;
++        server.setLogger({});  // disable logging
++        std::atomic<bool> stopFlag{false};
++        std::thread serverThread([&] {
++            while (!stopFlag) {
++                server.runIterate();
++            }
++        });
++
++        Client client;
++        client.connect("opc.tcp://localhost:4840");
++
++        auto sub = client.createSubscription();
++
++        std::vector<uint32_t> returnedIds;
++        uint32_t* cbIds = new uint32_t[num_items]();
++
++        for (int i = 0; i < num_items; ++i) {
++            auto mon = sub.subscribeDataChange(
++                VariableId::Server_ServerStatus_CurrentTime,
++                AttributeId::Value,
++                [cbIds, i](const auto& item, const DataValue&) {
++                    cbIds[i] = item.getMonitoredItemId();
++                }
++            );
++            returnedIds.push_back(mon.getMonitoredItemId());
++
++            if (delete_between && i == 0) {
++                mon.deleteMonitoredItem();
++            }
++        }
++
++        for (int iter = 0; iter < 5; ++iter) {
++            client.runIterate(500);
++            std::this_thread::sleep_for(std::chrono::milliseconds(100));
++        }
++
++        std::vector<uint32_t> callbackIds;
++        for (int i = 0; i < num_items; ++i) {
++            callbackIds.push_back(cbIds[i]);
++        }
++        delete[] cbIds;
++
++        client.disconnect();
++        stopFlag = true;
++        serverThread.join();
++
++        result.returned_ids = returnedIds;
++        result.callback_ids = callbackIds;
++
++        bool allNonZero = true;
++        for (auto id : returnedIds) if (id == 0) { allNonZero = false; break; }
++        for (auto id : callbackIds) if (id == 0) { allNonZero = false; break; }
++
++        std::set<uint32_t> uniqueReturned(returnedIds.begin(), returnedIds.end());
++        bool returnedUnique = (uniqueReturned.size() == returnedIds.size());
++
++        std::set<uint32_t> uniqueCallback(callbackIds.begin(), callbackIds.end());
++        bool callbackUnique = (uniqueCallback.size() == callbackIds.size());
++
++        bool idsMatch = (returnedIds.size() == callbackIds.size());
++        if (idsMatch) {
++            for (size_t i = 0; i < returnedIds.size(); ++i) {
++                if (returnedIds[i] != callbackIds[i]) { idsMatch = false; break; }
++            }
++        }
++
++        bool allOk = allNonZero && returnedUnique && callbackUnique && idsMatch;
++
++        result.ok = allOk;
++        result.exit_code = allOk ? 0 : 1;
++        result.status = allOk ? "pass" : "fail";
++
++        if (!allOk) {
++            std::stringstream ss;
++            if (!allNonZero) ss << "Some IDs are zero; ";
++            if (!returnedUnique) ss << "Returned IDs not unique; ";
++            if (!callbackUnique) ss << "Callback IDs not unique; ";
++            if (!idsMatch) ss << "Returned/callback IDs mismatch; ";
++            result.error_msg = ss.str();
++        }
++
++    } catch (const std::exception& e) {
++        result.ok = false;
++        result.exit_code = 1;
++        result.status = "error";
++        result.error_msg = e.what();
++    } catch (...) {
++        result.ok = false;
++        result.exit_code = 1;
++        result.status = "error";
++        result.error_msg = "Unknown exception";
++    }
++
++    return result;
++}
++
++// ---------------------------------------------------------------------------
++// Main
++// ---------------------------------------------------------------------------
++
++int main(int argc, char* argv[]) {
++    if (argc < 2) {
++        std::cerr << "Usage: brata_harness <case_json>" << std::endl;
++        return 1;
++    }
++
++    std::string caseJson(argv[1]);
++    auto result = runCase(caseJson);
++    // Output ONLY the JSON result to stdout - nothing else
++    std::cout << resultToJson(result) << std::endl;
++    return result.ok ? 0 : 1;
++}
+--- a/tests/brata_harness.py
++++ b/tests/brata_harness.py
+@@ -0,0 +1,139 @@
++#!/usr/bin/env python3
++"""
++BRATA Harness: MonitoredItem ID Uniqueness Test
++
++Reads corpus from brata_corpus/corpus.jsonl
++Writes results to brata_results/case_results.jsonl
++"""
++
++import json
++import os
++import subprocess
++import sys
++
++CORPUS_FILE = "brata_corpus/corpus.jsonl"
++RESULTS_FILE = "brata_results/case_results.jsonl"
++HARNESS_BIN = "build/bin/brata_harness"
++
++
++def read_corpus():
++    cases = []
++    with open(CORPUS_FILE, "r") as f:
++        for line in f:
++            line = line.strip()
++            if line:
++                cases.append(json.loads(line))
++    return cases
++
++
++def write_results(results):
++    os.makedirs("brata_results", exist_ok=True)
++    with open(RESULTS_FILE, "w") as f:
++        for r in results:
++            f.write(json.dumps(r) + "\n")
++
++
++def extract_json(text):
++    """Extract the first complete JSON object from text, ignoring log lines."""
++    # Find the first '{' that starts a JSON object
++    brace_depth = 0
++    start = -1
++    for i, ch in enumerate(text):
++        if ch == '{':
++            if start == -1:
++                start = i
++            brace_depth += 1
++        elif ch == '}':
++            brace_depth -= 1
++            if brace_depth == 0 and start != -1:
++                try:
++                    return json.loads(text[start:i+1])
++                except json.JSONDecodeError:
++                    return None
++    return None
++
++
++def run_case(spec):
++    case_id = spec.get("case_id", "unknown")
++    try:
++        input_json = json.dumps(spec)
++        result = subprocess.run(
++            [HARNESS_BIN, input_json],
++            capture_output=True,
++            text=True,
++            timeout=30
++        )
++        
++        # Try to extract JSON from stdout (ignore log lines)
++        parsed = extract_json(result.stdout)
++        if parsed:
++            return parsed
++        
++        # If stdout parsing failed, try stderr
++        parsed = extract_json(result.stderr)
++        if parsed:
++            return parsed
++        
++        return {
++            "case_id": case_id,
++            "ok": False,
++            "exit_code": result.returncode,
++            "status": "error",
++            "error_msg": f"Failed to parse output: {result.stdout[:200]}"
++        }
++    except subprocess.TimeoutExpired:
++        return {
++            "case_id": case_id,
++            "ok": False,
++            "exit_code": -1,
++            "status": "error",
++            "error_msg": "Timeout"
++        }
++    except FileNotFoundError:
++        return {
++            "case_id": case_id,
++            "ok": False,
++            "exit_code": -1,
++            "status": "error",
++            "error_msg": f"Binary not found: {HARNESS_BIN}"
++        }
++    except Exception as e:
++        return {
++            "case_id": case_id,
++            "ok": False,
++            "exit_code": -1,
++            "status": "error",
++            "error_msg": str(e)
++        }
++
++
++def main():
++    cases = read_corpus()
++    if not cases:
++        print("ERROR: No cases loaded from corpus")
++        sys.exit(1)
++
++    results = []
++    for spec in cases:
++        case_id = spec.get("case_id", "unknown")
++        print(f"Running case: {case_id}")
++        result = run_case(spec)
++        print(f"  -> status={result.get('status', 'unknown')} "
++              f"ok={result.get('ok', False)}")
++        if result.get("returned_ids"):
++            print(f"     returned_ids={result['returned_ids']}")
++        if result.get("callback_ids"):
++            print(f"     callback_ids={result['callback_ids']}")
++        if result.get("error_msg"):
++            print(f"     error: {result['error_msg']}")
++        results.append(result)
++
++    write_results(results)
++
++    for r in results:
++        if not r.get("ok", False):
++            sys.exit(1)
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_test_minimal.cpp
++++ b/tests/brata_test_minimal.cpp
+@@ -0,0 +1,10 @@
++#include "open62541pp/Client.h"
++#include "open62541pp/Server.h"
++
++using namespace opcua;
++
++int main() {
++    Server server;
++    Client client;
++    return 0;
++}

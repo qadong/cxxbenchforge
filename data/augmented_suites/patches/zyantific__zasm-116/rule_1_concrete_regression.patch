@@ -1,0 +1,565 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -209,6 +209,24 @@
+ 	endif()
+ 
+ endif()
++# Target: brata_replay
++if(ZASM_BUILD_TESTS OR CMKR_ROOT_PROJECT) # tests
++	add_executable(brata_replay
++		"tests/brata_replay.cpp"
++	)
++
++	target_link_libraries(brata_replay PRIVATE
++		zasm::common
++		zasm::zasm
++	)
++
++	set_target_properties(brata_replay PROPERTIES
++		PROJECT_LABEL
++			brata_replay
++	)
++
++endif()
++
+ # Target: zasm_benchmarks
+ if(ZASM_BUILD_TESTS OR CMKR_ROOT_PROJECT) # tests
+ 	set(zasm_benchmarks_SOURCES
+--- a/cmake.toml
++++ b/cmake.toml
+@@ -62,6 +62,20 @@
+ [target.zasm_tests.properties]
+ PROJECT_LABEL = "tests"
+ 
++[target.brata_replay]
++condition = "tests"
++type = "executable"
++sources = [
++    "tests/brata_replay.cpp",
++]
++link-libraries = [
++    "zasm::common",
++    "zasm::zasm",
++]
++[target.brata_replay.properties]
++PROJECT_LABEL = "brata_replay"
++
++
+ [target.zasm_benchmarks]
+ condition = "tests"
+ type = "executable"
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,89 @@
++#!/usr/bin/env python3
++"""Generate corpus for serializer convergence drift-reset detection."""
++
++import json
++import os
++
++
++def make_case(case_id, mode, nops, align_value, align_after_target=False,
++              extra_jumps=False, multi_align=False, align_before_jmp=False,
++              backward_jmp=False, many_aligns=False):
++    case = {
++        "case_id": f"case_{case_id}",
++        "mode": mode,
++        "nops": nops,
++        "align_value": align_value,
++        "align_after_target": align_after_target,
++        "extra_jumps": extra_jumps,
++        "multi_align": multi_align,
++        "align_before_jmp": align_before_jmp,
++        "backward_jmp": backward_jmp,
++        "many_aligns": many_aligns,
++        "base_address": 0x401000,
++    }
++    return case
++
++
++def generate_corpus():
++    cases = []
++    case_id = 0
++
++    # === Core scenario: forward jmp that changes far->short with align ===
++    for mode in ["I386", "AMD64"]:
++        for align_val in [4, 8, 10, 16, 32]:
++            cases.append(make_case(case_id, mode, 100, align_val, align_after_target=True))
++            case_id += 1
++
++    # === Vary nops to change offset alignment ===
++    for nops in [0, 1, 2, 3, 5, 10, 50, 99, 101, 124, 125, 126, 127, 200]:
++        cases.append(make_case(case_id, "I386", nops, 16, align_after_target=True))
++        case_id += 1
++        cases.append(make_case(case_id, "AMD64", nops, 16, align_after_target=True))
++        case_id += 1
++
++    # === Align before bind (align between jmp and label) ===
++    for mode in ["I386", "AMD64"]:
++        for align_val in [4, 8, 16]:
++            cases.append(make_case(case_id, mode, 50, align_val, align_after_target=False))
++            case_id += 1
++
++    # === Multiple jumps (like the test patch) ===
++    for mode in ["I386", "AMD64"]:
++        for align_val in [4, 8, 16]:
++            cases.append(make_case(case_id, mode, 50, align_val, align_after_target=True, extra_jumps=True))
++            case_id += 1
++
++    # === Multiple aligns ===
++    for mode in ["I386", "AMD64"]:
++        cases.append(make_case(case_id, mode, 50, 16, align_after_target=True, multi_align=True))
++        case_id += 1
++
++    # === Align before jmp ===
++    for mode in ["I386", "AMD64"]:
++        cases.append(make_case(case_id, mode, 50, 16, align_after_target=True, align_before_jmp=True))
++        case_id += 1
++
++    # === Backward jmp (always short) + forward jmp ===
++    for mode in ["I386", "AMD64"]:
++        cases.append(make_case(case_id, mode, 50, 16, align_after_target=True, backward_jmp=True))
++        case_id += 1
++
++    # === Many aligns scattered throughout ===
++    for mode in ["I386", "AMD64"]:
++        cases.append(make_case(case_id, mode, 30, 8, align_after_target=True, many_aligns=True))
++        case_id += 1
++
++    return cases
++
++
++def main():
++    cases = generate_corpus()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} corpus cases")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_replay.cpp
++++ b/tests/brata_replay.cpp
+@@ -0,0 +1,420 @@
++/**
++ * brata_replay.cpp - Replay harness for serializer convergence drift-reset detection.
++ */
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include <zasm/zasm.hpp>
++
++static std::string jsonEscape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool        ok;
++    int         exit_code;
++    std::string status;
++    std::string error_msg;
++    int64_t     code_size;
++    std::string label_addresses;
++    std::string error_name;
++    std::string code_hex;
++};
++
++static std::string resultToJson(const CaseResult& r) {
++    std::string j;
++    j += "{\"case_id\":\"" + jsonEscape(r.case_id) + "\"";
++    j += ",\"ok\":" + std::string(r.ok ? "true" : "false");
++    j += ",\"exit_code\":" + std::to_string(r.exit_code);
++    j += ",\"status\":\"" + jsonEscape(r.status) + "\"";
++    if (!r.error_msg.empty()) {
++        j += ",\"error_msg\":\"" + jsonEscape(r.error_msg) + "\"";
++    }
++    if (!r.error_name.empty()) {
++        j += ",\"error_name\":\"" + jsonEscape(r.error_name) + "\"";
++    }
++    j += ",\"code_size\":" + std::to_string(r.code_size);
++    if (!r.label_addresses.empty()) {
++        j += ",\"label_addresses\":" + r.label_addresses;
++    }
++    if (!r.code_hex.empty()) {
++        j += ",\"code_hex\":\"" + jsonEscape(r.code_hex) + "\"";
++    }
++    j += "}";
++    return j;
++}
++
++static std::string findJsonValue(const std::string& json, const std::string& key) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) return "";
++    pos += search.size();
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r'))
++        pos++;
++    if (pos >= json.size()) return "";
++    return json.substr(pos);
++}
++
++static std::string extractJsonString(const std::string& json, const std::string& key) {
++    std::string val = findJsonValue(json, key);
++    if (val.empty() || val[0] != '"') return "";
++    size_t end = 1;
++    while (end < val.size()) {
++        if (val[end] == '\\') { end += 2; }
++        else if (val[end] == '"') { return val.substr(1, end - 1); }
++        else { end++; }
++    }
++    return "";
++}
++
++static int64_t extractJsonInt(const std::string& json, const std::string& key) {
++    std::string val = findJsonValue(json, key);
++    if (val.empty()) return 0;
++    size_t pos = 0;
++    bool neg = false;
++    if (val[pos] == '-') { neg = true; pos++; }
++    int64_t result = 0;
++    while (pos < val.size() && val[pos] >= '0' && val[pos] <= '9') {
++        result = result * 10 + (val[pos] - '0');
++        pos++;
++    }
++    return neg ? -result : result;
++}
++
++static bool extractJsonBool(const std::string& json, const std::string& key) {
++    std::string val = findJsonValue(json, key);
++    if (val.size() >= 4 && val.substr(0, 4) == "true") return true;
++    if (val.size() >= 5 && val.substr(0, 5) == "false") return false;
++    return false;
++}
++
++static std::string bytesToHex(const uint8_t* data, size_t len) {
++    std::string hex;
++    hex.reserve(len * 2);
++    static const char* hexChars = "0123456789ABCDEF";
++    for (size_t i = 0; i < len; i++) {
++        hex += hexChars[(data[i] >> 4) & 0xF];
++        hex += hexChars[data[i] & 0xF];
++    }
++    return hex;
++}
++
++static CaseResult runCase(const std::string& case_id, const std::string& line) {
++    CaseResult result;
++    result.case_id = case_id;
++    result.ok = true;
++    result.exit_code = 0;
++    result.status = "pass";
++    result.code_size = -1;
++    result.label_addresses = "{}";
++
++    std::string modeStr = extractJsonString(line, "mode");
++    int64_t nops = extractJsonInt(line, "nops");
++    int64_t alignValue = extractJsonInt(line, "align_value");
++    bool alignAfterTarget = extractJsonBool(line, "align_after_target");
++    bool extraJumps = extractJsonBool(line, "extra_jumps");
++    bool multiAlign = extractJsonBool(line, "multi_align");
++    bool alignBeforeJmp = extractJsonBool(line, "align_before_jmp");
++    bool backwardJmp = extractJsonBool(line, "backward_jmp");
++    bool manyAligns = extractJsonBool(line, "many_aligns");
++    int64_t baseAddress = extractJsonInt(line, "base_address");
++
++    zasm::MachineMode mode;
++    if (modeStr == "AMD64") {
++        mode = zasm::MachineMode::AMD64;
++    } else {
++        mode = zasm::MachineMode::I386;
++    }
++
++    if (alignValue <= 0) {
++        result.ok = false; result.status = "error";
++        result.error_msg = "invalid align value (must be > 0)";
++        result.error_name = "InvalidParameter";
++        return result;
++    }
++
++    try {
++        zasm::Program program(mode);
++        zasm::x86::Assembler assembler(program);
++
++        // Backward jmp target label (bound before jmp)
++        zasm::Label backwardLabel;
++        if (backwardJmp) {
++            backwardLabel = assembler.createLabel();
++            if (auto err = assembler.bind(backwardLabel); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "backward bind failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++            if (auto err = assembler.int3(); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "backward int3 failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++        }
++
++        // Align before jmp
++        if (alignBeforeJmp) {
++            if (auto err = assembler.align(zasm::Align::Type::Code, static_cast<uint32_t>(alignValue)); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "align before jmp failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++        }
++
++        auto label = assembler.createLabel();
++
++        if (auto err = assembler.jmp(label); err != zasm::Error::None) {
++            result.ok = false; result.status = "fail";
++            result.error_msg = "jmp failed";
++            result.error_name = zasm::getErrorName(err);
++            return result;
++        }
++
++        // Many aligns: interleave nops and aligns
++        if (manyAligns) {
++            for (int64_t i = 0; i < nops; i++) {
++                if (auto err = assembler.nop(); err != zasm::Error::None) {
++                    result.ok = false; result.status = "fail";
++                    result.error_msg = "nop failed";
++                    result.error_name = zasm::getErrorName(err);
++                    return result;
++                }
++                if (i % 10 == 0) {
++                    if (auto err = assembler.align(zasm::Align::Type::Code, static_cast<uint32_t>(alignValue)); err != zasm::Error::None) {
++                        result.ok = false; result.status = "fail";
++                        result.error_msg = "many aligns failed";
++                        result.error_name = zasm::getErrorName(err);
++                        return result;
++                    }
++                }
++            }
++        } else {
++            for (int64_t i = 0; i < nops; i++) {
++                if (auto err = assembler.nop(); err != zasm::Error::None) {
++                    result.ok = false; result.status = "fail";
++                    result.error_msg = "nop failed";
++                    result.error_name = zasm::getErrorName(err);
++                    return result;
++                }
++            }
++        }
++
++        if (!alignAfterTarget) {
++            if (auto err = assembler.align(zasm::Align::Type::Code, static_cast<uint32_t>(alignValue)); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "align (before bind) failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++        }
++
++        if (auto err = assembler.bind(label); err != zasm::Error::None) {
++            result.ok = false; result.status = "fail";
++            result.error_msg = "bind failed";
++            result.error_name = zasm::getErrorName(err);
++            return result;
++        }
++
++        if (auto err = assembler.int3(); err != zasm::Error::None) {
++            result.ok = false; result.status = "fail";
++            result.error_msg = "int3 failed";
++            result.error_name = zasm::getErrorName(err);
++            return result;
++        }
++
++        if (alignAfterTarget) {
++            if (auto err = assembler.align(zasm::Align::Type::Code, static_cast<uint32_t>(alignValue)); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "align (after bind) failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++        }
++
++        // Backward jmp
++        if (backwardJmp && backwardLabel.isValid()) {
++            if (auto err = assembler.jmp(backwardLabel); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "backward jmp failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++        }
++
++        // Multi-align
++        if (multiAlign) {
++            if (auto err = assembler.int3(); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "multi int3 failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++            if (auto err = assembler.align(zasm::Align::Type::Code, static_cast<uint32_t>(alignValue)); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "multi align failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++        }
++
++        if (extraJumps) {
++            auto label2 = assembler.createLabel();
++            if (auto err = assembler.jmp(label2); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "extra jmp failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++            if (auto err = assembler.nop(); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "extra nop failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++            if (auto err = assembler.bind(label2); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "extra bind failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++            if (auto err = assembler.int3(); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "extra int3 failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++            if (auto err = assembler.align(zasm::Align::Type::Code, static_cast<uint32_t>(alignValue)); err != zasm::Error::None) {
++                result.ok = false; result.status = "fail";
++                result.error_msg = "extra align failed";
++                result.error_name = zasm::getErrorName(err);
++                return result;
++            }
++        }
++
++        zasm::Serializer serializer;
++        zasm::Error serErr = serializer.serialize(program, baseAddress);
++        if (serErr != zasm::Error::None) {
++            result.ok = false; result.status = "fail";
++            result.error_msg = "serialize failed";
++            result.error_name = zasm::getErrorName(serErr);
++            result.code_size = static_cast<int64_t>(serializer.getCodeSize());
++            return result;
++        }
++
++        result.code_size = static_cast<int64_t>(serializer.getCodeSize());
++
++        int64_t labelAddr = serializer.getLabelAddress(label.getId());
++        std::string labelAddrs = "{";
++        labelAddrs += "\"label\":" + std::to_string(labelAddr);
++        labelAddrs += "}";
++        result.label_addresses = labelAddrs;
++
++        if (serializer.getCodeSize() > 0 && serializer.getCode() != nullptr) {
++            result.code_hex = bytesToHex(serializer.getCode(), serializer.getCodeSize());
++        }
++
++        if (serializer.getCodeSize() > 0 && serializer.getCode() == nullptr) {
++            result.ok = false; result.status = "fail";
++            result.error_msg = "null code pointer";
++            result.error_name = "NullCode";
++        }
++
++    } catch (const std::exception& e) {
++        result.ok = false; result.exit_code = 1; result.status = "error";
++        result.error_msg = std::string("exception: ") + e.what();
++    } catch (...) {
++        result.ok = false; result.exit_code = 1; result.status = "error";
++        result.error_msg = "unknown exception";
++    }
++
++    return result;
++}
++
++int main(int argc, char** argv) {
++    const char* corpusPath = "brata_corpus/corpus.jsonl";
++    const char* resultsPath = "brata_results/case_results.jsonl";
++
++    if (argc > 1) corpusPath = argv[1];
++    if (argc > 2) resultsPath = argv[2];
++
++    std::ifstream corpusFile(corpusPath);
++    if (!corpusFile.is_open()) {
++        std::fprintf(stderr, "ERROR: cannot open corpus: %s\n", corpusPath);
++        return 1;
++    }
++
++    std::string resultsDir = resultsPath;
++    auto slashPos = resultsDir.rfind('/');
++    if (slashPos != std::string::npos) {
++        std::string dir = resultsDir.substr(0, slashPos);
++        std::string mkdirCmd = "mkdir -p " + dir;
++        std::system(mkdirCmd.c_str());
++    }
++
++    std::ofstream resultsFile(resultsPath);
++    if (!resultsFile.is_open()) {
++        std::fprintf(stderr, "ERROR: cannot open results: %s\n", resultsPath);
++        return 1;
++    }
++
++    std::string line;
++    int caseCount = 0;
++    int failCount = 0;
++
++    while (std::getline(corpusFile, line)) {
++        if (line.empty()) continue;
++
++        std::string case_id = extractJsonString(line, "case_id");
++        if (case_id.empty()) {
++            case_id = "case_" + std::to_string(caseCount);
++        }
++
++        CaseResult result = runCase(case_id, line);
++        resultsFile << resultToJson(result) << "\n";
++
++        if (!result.ok) {
++            failCount++;
++            std::fprintf(stderr, "FAIL: %s - %s: %s\n",
++                case_id.c_str(), result.error_name.c_str(), result.error_msg.c_str());
++        }
++        caseCount++;
++    }
++
++    corpusFile.close();
++    resultsFile.close();
++
++    std::fprintf(stdout, "Processed %d cases, %d failures\n", caseCount, failCount);
++
++    return failCount > 0 ? 1 : 0;
++}

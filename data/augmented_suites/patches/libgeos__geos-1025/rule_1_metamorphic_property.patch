@@ -1,0 +1,560 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -10,3 +10,5 @@
+ ################################################################################
+ add_subdirectory(unit)
+ add_subdirectory(xmltester)
++add_subdirectory(brata_harness)
++
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,535 @@
++/**********************************************************************
++ *
++ * BRATA Harness for WKT EMPTY token whitespace parsing
++ *
++ * Tests that the WKT tokenizer correctly handles EMPTY tokens
++ * preceded by whitespace in various geometry types.
++ *
++ * Reads corpus from brata_corpus/corpus.jsonl
++ * Writes results to brata_results/case_results.jsonl
++ *
++ **********************************************************************/
++
++#include <geos/io/WKTReader.h>
++#include <geos/io/WKTWriter.h>
++#include <geos/geom/Geometry.h>
++#include <geos/geom/GeometryFactory.h>
++#include <geos/geom/Point.h>
++#include <geos/geom/LineString.h>
++#include <geos/geom/Polygon.h>
++#include <geos/geom/MultiPoint.h>
++#include <geos/geom/MultiLineString.h>
++#include <geos/geom/MultiPolygon.h>
++#include <geos/geom/GeometryCollection.h>
++#include <geos/io/ParseException.h>
++#include <geos/util/GEOSException.h>
++#include <geos/util/IllegalArgumentException.h>
++
++#include <iostream>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <memory>
++#include <cstdlib>
++#include <cmath>
++
++// Simple JSON string escape
++static std::string json_escape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    int num_geometries;
++    std::string serialized_output;
++    std::vector<bool> emptiness;
++};
++
++static std::string result_to_json(const CaseResult& r) {
++    std::ostringstream os;
++    os << "{";
++    os << "\"case_id\":\"" << json_escape(r.case_id) << "\",";
++    os << "\"ok\":" << (r.ok ? "true" : "false") << ",";
++    os << "\"exit_code\":" << r.exit_code << ",";
++    os << "\"status\":\"" << json_escape(r.status) << "\"";
++    if (!r.exception_type.empty()) {
++        os << ",\"exception_type\":\"" << json_escape(r.exception_type) << "\"";
++    }
++    if (!r.exception_msg.empty()) {
++        os << ",\"exception_msg\":\"" << json_escape(r.exception_msg) << "\"";
++    }
++    os << ",\"numeric_outputs\":{";
++    os << "\"num_geometries\":" << r.num_geometries;
++    os << "}";
++    if (!r.serialized_output.empty()) {
++        os << ",\"serialized_outputs\":{";
++        os << "\"wkt\":\"" << json_escape(r.serialized_output) << "\"";
++        os << "}";
++    }
++    if (!r.emptiness.empty()) {
++        os << ",\"emptiness\":[";
++        for (size_t i = 0; i < r.emptiness.size(); i++) {
++            if (i > 0) os << ",";
++            os << (r.emptiness[i] ? "true" : "false");
++        }
++        os << "]";
++    }
++    os << "}";
++    return os.str();
++}
++
++struct TestCase {
++    std::string case_id;
++    std::string wkt;
++    int expected_num_geometries;
++    std::vector<bool> expected_emptiness;
++    bool expect_exception;
++    std::string expected_exception_type;
++};
++
++static std::vector<TestCase> generate_cases() {
++    std::vector<TestCase> cases;
++
++    // ============================================================
++    // Boundary Family 1: Whitespace before EMPTY (the core issue)
++    // ============================================================
++
++    // Original issue case
++    cases.push_back({"whitespace_before_EMPTY_multipoint",
++        "MULTIPOINT( EMPTY, (10 10), (20 20))", 3, {true, false, false}, false, ""});
++
++    // No whitespace (should work on both old and new)
++    cases.push_back({"no_whitespace_before_EMPTY",
++        "MULTIPOINT(EMPTY, (10 10), (20 20))", 3, {true, false, false}, false, ""});
++
++    // Multiple spaces before EMPTY
++    cases.push_back({"multiple_spaces_before_EMPTY",
++        "MULTIPOINT(  EMPTY, (10 10), (20 20))", 3, {true, false, false}, false, ""});
++
++    // Tab before EMPTY
++    cases.push_back({"tab_before_EMPTY",
++        "MULTIPOINT(\tEMPTY, (10 10), (20 20))", 3, {true, false, false}, false, ""});
++
++    // Newline before EMPTY
++    cases.push_back({"newline_before_EMPTY",
++        "MULTIPOINT(\nEMPTY, (10 10), (20 20))", 3, {true, false, false}, false, ""});
++
++    // Carriage return before EMPTY
++    cases.push_back({"cr_before_EMPTY",
++        "MULTIPOINT(\rEMPTY, (10 10), (20 20))", 3, {true, false, false}, false, ""});
++
++    // ============================================================
++    // Boundary Family 2: EMPTY in different positions
++    // ============================================================
++
++    // EMPTY first
++    cases.push_back({"EMPTY_first",
++        "MULTIPOINT( EMPTY, (1 1), (2 2))", 3, {true, false, false}, false, ""});
++
++    // EMPTY middle
++    cases.push_back({"EMPTY_middle",
++        "MULTIPOINT((1 1),  EMPTY, (2 2))", 3, {false, true, false}, false, ""});
++
++    // EMPTY last
++    cases.push_back({"EMPTY_last",
++        "MULTIPOINT((1 1), (2 2),  EMPTY)", 3, {false, false, true}, false, ""});
++
++    // All EMPTY
++    cases.push_back({"all_EMPTY",
++        "MULTIPOINT( EMPTY,  EMPTY,  EMPTY)", 3, {true, true, true}, false, ""});
++
++    // ============================================================
++    // Boundary Family 3: Different geometry types with EMPTY
++    // ============================================================
++
++    // GEOMETRYCOLLECTION with EMPTY
++    cases.push_back({"gc_EMPTY_whitespace",
++        "GEOMETRYCOLLECTION( EMPTY, POINT(1 1))", 2, {true, false}, false, ""});
++
++    // MULTILINESTRING with EMPTY
++    cases.push_back({"mls_EMPTY_whitespace",
++        "MULTILINESTRING( EMPTY, (1 1, 2 2))", 2, {true, false}, false, ""});
++
++    // MULTIPOLYGON with EMPTY
++    cases.push_back({"mpoly_EMPTY_whitespace",
++        "MULTIPOLYGON( EMPTY, ((0 0, 1 0, 1 1, 0 1, 0 0)))", 2, {true, false}, false, ""});
++
++    // ============================================================
++    // Boundary Family 4: Whitespace after EMPTY
++    // ============================================================
++
++    // Trailing whitespace after EMPTY
++    cases.push_back({"EMPTY_trailing_space",
++        "MULTIPOINT(EMPTY , (10 10), (20 20))", 3, {true, false, false}, false, ""});
++
++    // Whitespace both sides
++    cases.push_back({"EMPTY_both_sides_space",
++        "MULTIPOINT( EMPTY , (10 10), (20 20))", 3, {true, false, false}, false, ""});
++
++    // ============================================================
++    // Boundary Family 5: Edge cases - EMPTY with no comma
++    // ============================================================
++
++    // EMPTY followed directly by another geometry (no comma - should be parse error)
++    cases.push_back({"EMPTY_no_comma_before_point",
++        "MULTIPOINT( EMPTY (10 10))", 0, {}, true, "ParseException"});
++
++    // ============================================================
++    // Boundary Family 6: Nested EMPTY
++    // ============================================================
++
++    // Nested geometry collection with EMPTY
++    cases.push_back({"nested_gc_EMPTY",
++        "GEOMETRYCOLLECTION( GEOMETRYCOLLECTION( EMPTY, POINT(1 1)), POINT(2 2))",
++        2, {false, false}, false, ""});
++
++    // ============================================================
++    // Boundary Family 7: Whitespace before EMPTY in POLYGON
++    // ============================================================
++
++    // POLYGON with EMPTY shell (should throw)
++    cases.push_back({"polygon_EMPTY_shell",
++        "POLYGON( EMPTY, (0 0, 1 0, 1 1, 0 0))", 0, {}, true, "IllegalArgumentException"});
++
++    // ============================================================
++    // Boundary Family 8: Whitespace before EMPTY with Z/M coordinates
++    // ============================================================
++
++    // MULTIPOINT Z with EMPTY
++    cases.push_back({"multipointZ_EMPTY_whitespace",
++        "MULTIPOINT Z( EMPTY, (10 10 1), (20 20 2))", 3, {true, false, false}, false, ""});
++
++    // MULTIPOINT M with EMPTY
++    cases.push_back({"multipointM_EMPTY_whitespace",
++        "MULTIPOINT M( EMPTY, (10 10 1), (20 20 2))", 3, {true, false, false}, false, ""});
++
++    // ============================================================
++    // Boundary Family 9: Whitespace before EMPTY in bare form
++    // ============================================================
++
++    // Bare EMPTY point
++    cases.push_back({"point_EMPTY_whitespace",
++        "POINT( EMPTY)", 1, {true}, false, ""});
++
++    // Bare EMPTY linestring
++    cases.push_back({"linestring_EMPTY_whitespace",
++        "LINESTRING( EMPTY)", 1, {true}, false, ""});
++
++    // Bare EMPTY polygon
++    cases.push_back({"polygon_EMPTY_whitespace",
++        "POLYGON( EMPTY)", 1, {true}, false, ""});
++
++    // ============================================================
++    // Boundary Family 10: Decimal coordinates with EMPTY
++    // (targets llm_003 which adds '.' to delimiter set)
++    // ============================================================
++
++    // Decimal coordinates with EMPTY
++    cases.push_back({"decimal_coords_with_EMPTY",
++        "MULTIPOINT( EMPTY, (10.5 20.5), (30.5 40.5))", 3, {true, false, false}, false, ""});
++
++    // Decimal coordinates, no whitespace before EMPTY
++    cases.push_back({"decimal_coords_no_ws_EMPTY",
++        "MULTIPOINT(EMPTY, (10.5 20.5), (30.5 40.5))", 3, {true, false, false}, false, ""});
++
++    // Decimal coordinates with tab before EMPTY
++    cases.push_back({"decimal_coords_tab_EMPTY",
++        "MULTIPOINT(\tEMPTY, (10.5 20.5), (30.5 40.5))", 3, {true, false, false}, false, ""});
++
++    // Decimal coordinates, EMPTY in middle
++    cases.push_back({"decimal_coords_EMPTY_middle",
++        "MULTIPOINT((10.5 20.5),  EMPTY, (30.5 40.5))", 3, {false, true, false}, false, ""});
++
++    // ============================================================
++    // Boundary Family 11: Bare coords with EMPTY
++    // ============================================================
++
++    // Bare coords with whitespace before EMPTY
++    cases.push_back({"bare_coords_EMPTY_whitespace",
++        "MULTIPOINT( EMPTY, 10 10, 20 20)", 3, {true, false, false}, false, ""});
++
++    // Bare coords, EMPTY in middle with whitespace
++    cases.push_back({"bare_coords_EMPTY_middle_ws",
++        "MULTIPOINT(10 10,  EMPTY, 20 20)", 3, {false, true, false}, false, ""});
++
++    // ============================================================
++    // Boundary Family 12: Mixed whitespace
++    // ============================================================
++
++    // Multiple whitespace chars before EMPTY (space + tab)
++    cases.push_back({"mixed_ws_before_EMPTY",
++        "MULTIPOINT( \tEMPTY, (10 10), (20 20))", 3, {true, false, false}, false, ""});
++
++    // Whitespace before EMPTY with no space after comma
++    cases.push_back({"EMPTY_ws_no_space_after_comma",
++        "MULTIPOINT( EMPTY,(10 10),(20 20))", 3, {true, false, false}, false, ""});
++
++    // ============================================================
++    // Boundary Family 13: Round-trip stability
++    // ============================================================
++
++    // Parse and re-serialize MULTIPOINT with whitespace before EMPTY
++    cases.push_back({"roundtrip_EMPTY_whitespace",
++        "MULTIPOINT( EMPTY, (10 10), (20 20))", 3, {true, false, false}, false, ""});
++
++    // Round-trip with decimal coordinates
++    cases.push_back({"roundtrip_decimal_EMPTY",
++        "MULTIPOINT( EMPTY, (10.5 20.5), (30.5 40.5))", 3, {true, false, false}, false, ""});
++
++    // Round-trip with bare coords
++    cases.push_back({"roundtrip_bare_coords_EMPTY",
++        "MULTIPOINT( EMPTY, 10 10, 20 20)", 3, {true, false, false}, false, ""});
++
++    return cases;
++}
++
++int main(int argc, char* argv[]) {
++    bool generate_mode = false;
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++
++    if (argc > 1) {
++        std::string arg1(argv[1]);
++        if (arg1 == "generate") {
++            generate_mode = true;
++        }
++    }
++
++    auto gf = geos::geom::GeometryFactory::create();
++    geos::io::WKTReader reader(gf.get());
++    geos::io::WKTWriter writer;
++
++    if (generate_mode) {
++        // Generate corpus JSONL
++        std::ofstream out(corpus_path);
++        if (!out.is_open()) {
++            std::cerr << "ERROR: Cannot open " << corpus_path << " for writing" << std::endl;
++            return 1;
++        }
++
++        auto cases = generate_cases();
++        for (const auto& tc : cases) {
++            out << "{\"case_id\":\"" << json_escape(tc.case_id)
++                << "\",\"wkt\":\"" << json_escape(tc.wkt)
++                << "\",\"expected_num_geometries\":" << tc.expected_num_geometries
++                << ",\"expected_emptiness\":[";
++            for (size_t i = 0; i < tc.expected_emptiness.size(); i++) {
++                if (i > 0) out << ",";
++                out << (tc.expected_emptiness[i] ? "true" : "false");
++            }
++            out << "],\"expect_exception\":" << (tc.expect_exception ? "true" : "false")
++                << ",\"expected_exception_type\":\"" << json_escape(tc.expected_exception_type)
++                << "\"}" << std::endl;
++        }
++        out.close();
++        std::cerr << "Generated " << cases.size() << " corpus entries to " << corpus_path << std::endl;
++        return 0;
++    }
++
++    // Replay mode: read corpus, run tests, write results
++    std::ifstream in(corpus_path);
++    if (!in.is_open()) {
++        std::cerr << "ERROR: Cannot open " << corpus_path << " for reading" << std::endl;
++        return 1;
++    }
++
++    std::ofstream out(results_path);
++    if (!out.is_open()) {
++        std::cerr << "ERROR: Cannot open " << results_path << " for writing" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_count = 0;
++    while (std::getline(in, line)) {
++        if (line.empty()) continue;
++
++        // Simple JSON parsing - extract fields
++        auto extract_field = [](const std::string& json, const std::string& key) -> std::string {
++            std::string search = "\"" + key + "\":\"";
++            auto pos = json.find(search);
++            if (pos == std::string::npos) {
++                search = "\"" + key + "\":";
++                pos = json.find(search);
++                if (pos == std::string::npos) return "";
++                pos += search.size();
++                auto end = json.find_first_of(",}", pos);
++                if (end == std::string::npos) return "";
++                return json.substr(pos, end - pos);
++            }
++            pos += search.size();
++            auto end = json.find("\"", pos);
++            if (end == std::string::npos) return "";
++            return json.substr(pos, end - pos);
++        };
++
++        auto extract_bool = [&extract_field](const std::string& json, const std::string& key, bool def) -> bool {
++            std::string v = extract_field(json, key);
++            if (v.empty()) return def;
++            return v == "true";
++        };
++
++        auto extract_int = [&extract_field](const std::string& json, const std::string& key, int def) -> int {
++            std::string v = extract_field(json, key);
++            if (v.empty()) return def;
++            return std::stoi(v);
++        };
++
++        auto extract_emptiness = [](const std::string& json) -> std::vector<bool> {
++            std::vector<bool> result;
++            std::string search = "\"expected_emptiness\":[";
++            auto pos = json.find(search);
++            if (pos == std::string::npos) return result;
++            pos += search.size();
++            auto end = json.find("]", pos);
++            if (end == std::string::npos) return result;
++            std::string part = json.substr(pos, end - pos);
++            std::string::size_type p = 0;
++            while (p < part.size()) {
++                if (part.substr(p, 4) == "true") {
++                    result.push_back(true);
++                    p += 4;
++                } else if (part.substr(p, 5) == "false") {
++                    result.push_back(false);
++                    p += 5;
++                } else {
++                    p++;
++                }
++            }
++            return result;
++        };
++
++        std::string case_id = extract_field(line, "case_id");
++        std::string wkt = extract_field(line, "wkt");
++        int expected_num_geometries = extract_int(line, "expected_num_geometries", 0);
++        bool expect_exception = extract_bool(line, "expect_exception", false);
++        std::string expected_exception_type = extract_field(line, "expected_exception_type");
++        std::vector<bool> expected_emptiness = extract_emptiness(line);
++
++        CaseResult result;
++        result.case_id = case_id;
++        result.exit_code = 0;
++        result.num_geometries = 0;
++
++        try {
++            auto geom = reader.read(wkt);
++            result.num_geometries = static_cast<int>(geom->getNumGeometries());
++            result.serialized_output = writer.write(geom.get());
++
++            // Check emptiness per sub-geometry
++            for (std::size_t i = 0; i < geom->getNumGeometries(); i++) {
++                const auto* sub = geom->getGeometryN(i);
++                result.emptiness.push_back(sub->isEmpty());
++            }
++
++            if (expect_exception) {
++                result.ok = false;
++                result.status = "fail";
++                result.exception_type = "MissingException";
++                result.exception_msg = "Expected " + expected_exception_type + " but no exception was thrown";
++            } else {
++                // Check number of geometries
++                if (result.num_geometries != expected_num_geometries) {
++                    result.ok = false;
++                    result.status = "fail";
++                    result.exception_type = "GeometryCountMismatch";
++                    result.exception_msg = "Expected " + std::to_string(expected_num_geometries)
++                        + " geometries, got " + std::to_string(result.num_geometries);
++                } else {
++                    // Check emptiness per sub-geometry
++                    bool emptiness_ok = true;
++                    if (!expected_emptiness.empty() && result.emptiness.size() == expected_emptiness.size()) {
++                        for (size_t i = 0; i < expected_emptiness.size(); i++) {
++                            if (result.emptiness[i] != expected_emptiness[i]) {
++                                emptiness_ok = false;
++                                break;
++                            }
++                        }
++                    }
++
++                    if (!emptiness_ok) {
++                        result.ok = false;
++                        result.status = "fail";
++                        result.exception_type = "EmptinessMismatch";
++                        result.exception_msg = "Emptiness array mismatch";
++                    } else {
++                        result.ok = true;
++                        result.status = "pass";
++                    }
++                }
++            }
++        }
++        catch (const geos::io::ParseException& e) {
++            result.exception_type = "ParseException";
++            result.exception_msg = e.what();
++            if (expect_exception && expected_exception_type == "ParseException") {
++                result.ok = true;
++                result.status = "pass";
++            } else {
++                result.ok = false;
++                result.status = "fail";
++            }
++        }
++        catch (const geos::util::IllegalArgumentException& e) {
++            result.exception_type = "IllegalArgumentException";
++            result.exception_msg = e.what();
++            if (expect_exception && expected_exception_type == "IllegalArgumentException") {
++                result.ok = true;
++                result.status = "pass";
++            } else {
++                result.ok = false;
++                result.status = "fail";
++            }
++        }
++        catch (const geos::util::GEOSException& e) {
++            result.exception_type = "GEOSException";
++            result.exception_msg = e.what();
++            if (expect_exception) {
++                result.ok = true;
++                result.status = "pass";
++            } else {
++                result.ok = false;
++                result.status = "fail";
++            }
++        }
++        catch (const std::exception& e) {
++            result.exception_type = "std::exception";
++            result.exception_msg = e.what();
++            result.ok = false;
++            result.status = "error";
++        }
++        catch (...) {
++            result.exception_type = "unknown";
++            result.exception_msg = "Unknown exception";
++            result.ok = false;
++            result.status = "error";
++        }
++
++        out << result_to_json(result) << std::endl;
++        case_count++;
++    }
++
++    in.close();
++    out.close();
++    std::cerr << "Processed " << case_count << " cases, results written to " << results_path << std::endl;
++
++    return 0;
++}
+--- a/tests/brata_harness/CMakeLists.txt
++++ b/tests/brata_harness/CMakeLists.txt
+@@ -0,0 +1,11 @@
++################################################################################
++# BRATA harness for WKT EMPTY token whitespace parsing
++################################################################################
++find_package(Threads)
++add_executable(brata_harness ../brata_harness.cpp)
++target_link_libraries(brata_harness PRIVATE geos geos_c Threads::Threads)
++target_include_directories(brata_harness
++  PRIVATE
++    $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}>)
++
++

@@ -1,0 +1,389 @@
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,262 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for sqlcheck CREATE TABLE parsing.
++
++Generates a corpus of CREATE TABLE statements with various whitespace
++configurations to test GetTableName() behavior.
++
++Target survivor: llm_002_partial_state_update (removes regex stripping)
++"""
++
++import json
++import os
++import sys
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++
++def make_case(case_id, sql_statement, description):
++    """Create a corpus entry."""
++    return {
++        "case_id": case_id,
++        "sql_statement": sql_statement,
++        "description": description,
++    }
++
++
++def generate_corpus():
++    """Generate corpus entries targeting boundary conditions for GetTableName()."""
++    cases = []
++
++    case_id = 0
++
++    # ============================================================
++    # Family 1: No space between table name and '(' (the original bug)
++    # ============================================================
++    # Single-char table name
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE t(c0 INT);",
++        "no_space_single_char_table"
++    ))
++    case_id += 1
++
++    # Multi-char table name
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE t0(c0 INT);",
++        "no_space_multi_char_table"
++    ))
++    case_id += 1
++
++    # Long table name
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE long_table_name(col1 INT, col2 VARCHAR(10));",
++        "no_space_long_table_multi_column"
++    ))
++    case_id += 1
++
++    # Table name with underscores
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE my_table(col INT);",
++        "no_space_underscore_table"
++    ))
++    case_id += 1
++
++    # Multiple columns, no space
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE t0(c0 INT, c1 INT, c2 VARCHAR(100));",
++        "no_space_multi_column"
++    ))
++    case_id += 1
++
++    # ============================================================
++    # Family 2: Space before '(' (normal case, should always work)
++    # ============================================================
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE t0 (c0 INT);",
++        "space_before_paren"
++    ))
++    case_id += 1
++
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE t (c INT);",
++        "space_before_paren_single_char"
++    ))
++    case_id += 1
++
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE long_table_name (col1 INT, col2 VARCHAR(10));",
++        "space_before_paren_long_table"
++    ))
++    case_id += 1
++
++    # ============================================================
++    # Family 3: Multiple spaces between table name and '('
++    # ============================================================
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE t0  (c0 INT);",
++        "two_spaces_before_paren"
++    ))
++    case_id += 1
++
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE t0   (c0 INT);",
++        "three_spaces_before_paren"
++    ))
++    case_id += 1
++
++    # ============================================================
++    # Family 4: Multiple spaces between TABLE keyword and table name
++    # ============================================================
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE  t0 (c0 INT);",
++        "two_spaces_after_table_keyword"
++    ))
++    case_id += 1
++
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE   t0 (c0 INT);",
++        "three_spaces_after_table_keyword"
++    ))
++    case_id += 1
++
++    # ============================================================
++    # Family 5: Leading/trailing whitespace
++    # ============================================================
++    cases.append(make_case(
++        f"case_{case_id}",
++        "  CREATE TABLE t0 (c0 INT);",
++        "leading_spaces"
++    ))
++    case_id += 1
++
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE t0 (c0 INT);   ",
++        "trailing_spaces"
++    ))
++    case_id += 1
++
++    cases.append(make_case(
++        f"case_{case_id}",
++        "  CREATE TABLE t0 (c0 INT);   ",
++        "leading_and_trailing_spaces"
++    ))
++    case_id += 1
++
++    # ============================================================
++    # Family 6: No space + various table name patterns
++    # ============================================================
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE _t(col INT);",
++        "no_space_underscore_prefix"
++    ))
++    case_id += 1
++
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE t123(col INT);",
++        "no_space_table_with_numbers"
++    ))
++    case_id += 1
++
++    # ============================================================
++    # Family 7: Malformed / edge cases (should not crash)
++    # ============================================================
++    # Not a CREATE TABLE statement
++    cases.append(make_case(
++        f"case_{case_id}",
++        "SELECT * FROM t0;",
++        "not_create_table"
++    ))
++    case_id += 1
++
++    # Empty-ish but valid SQL
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE IF NOT EXISTS t0(c0 INT);",
++        "if_not_exists_no_space"
++    ))
++    case_id += 1
++
++    # ============================================================
++    # Family 8: Multiple statements in one input
++    # ============================================================
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE t0(c0 INT);\nCREATE TABLE t1(c1 INT);",
++        "multiple_create_no_space"
++    ))
++    case_id += 1
++
++    # ============================================================
++    # Family 9: Table name with special characters (alphanumeric only is safe)
++    # ============================================================
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE abc123(x INT);",
++        "no_space_alphanumeric"
++    ))
++    case_id += 1
++
++    # ============================================================
++    # Family 10: The exact original failing case from the issue
++    # ============================================================
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE t0(c0 INT);",
++        "original_issue_case"
++    ))
++    case_id += 1
++
++    # ============================================================
++    # Family 11: Mixed whitespace patterns (targets llm_002 regex stripping)
++    # ============================================================
++    # Multiple spaces between TABLE and table name, no space before paren
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE  t0(c0 INT);",
++        "multi_space_after_table_no_space_before_paren"
++    ))
++    case_id += 1
++
++    # Leading spaces + no space before paren
++    cases.append(make_case(
++        f"case_{case_id}",
++        "  CREATE TABLE t0(c0 INT);",
++        "leading_spaces_no_space_before_paren"
++    ))
++    case_id += 1
++
++    # Tabs (treated as non-space by find(' '))
++    cases.append(make_case(
++        f"case_{case_id}",
++        "CREATE TABLE\tt0(c0 INT);",
++        "tab_before_table_name_no_space_before_paren"
++    ))
++    case_id += 1
++
++    # Write corpus
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus entries to {CORPUS_FILE}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(generate_corpus())
+--- a/test/brata_replay.py
++++ b/test/brata_replay.py
+@@ -0,0 +1,121 @@
++#!/usr/bin/env python3
++"""BRATA replay runner for sqlcheck.
++
++Reads corpus from brata_corpus/corpus.jsonl, runs sqlcheck on each
++SQL statement, and writes results to brata_results/case_results.jsonl.
++"""
++
++import json
++import os
++import subprocess
++import sys
++import tempfile
++
++CORPUS_FILE = "brata_corpus/corpus.jsonl"
++RESULTS_DIR = "brata_results"
++RESULTS_FILE = os.path.join(RESULTS_DIR, "case_results.jsonl")
++
++SQLCHECK_BIN = "./build/bin/sqlcheck"
++
++
++def json_escape(s):
++    """Return a JSON-safe string."""
++    return json.dumps(s)
++
++
++def run_sqlcheck(sql_statement):
++    """Run sqlcheck on a single SQL statement via stdin.
++
++    Returns (exit_code, stdout_text, stderr_text, crashed).
++    """
++    try:
++        proc = subprocess.run(
++            [SQLCHECK_BIN],
++            input=sql_statement.encode("utf-8"),
++            capture_output=True,
++            timeout=10,
++        )
++        return proc.returncode, proc.stdout.decode("utf-8", errors="replace"), proc.stderr.decode("utf-8", errors="replace"), False
++    except subprocess.TimeoutExpired:
++        return -1, "", "TIMEOUT", False
++    except Exception as e:
++        return -2, "", str(e), False
++
++
++def has_anti_pattern_results(stdout):
++    """Check if the output contains anti-pattern results (meaning processing succeeded)."""
++    return "RISK LEVEL" in stdout or "No issues found" in stdout or "Results" in stdout or "Summary" in stdout
++
++
++def replay():
++    """Read corpus, run sqlcheck on each case, write results."""
++    if not os.path.exists(CORPUS_FILE):
++        print(f"ERROR: corpus file not found: {CORPUS_FILE}", file=sys.stderr)
++        return 1
++
++    os.makedirs(RESULTS_DIR, exist_ok=True)
++
++    results = []
++    with open(CORPUS_FILE, "r") as f:
++        for line in f:
++            line = line.strip()
++            if not line:
++                continue
++            case = json.loads(line)
++            case_id = case["case_id"]
++            sql_statement = case["sql_statement"]
++            description = case.get("description", "")
++
++            exit_code, stdout, stderr, crashed = run_sqlcheck(sql_statement)
++
++            # Determine status
++            # A crash (SIGABRT/SIGSEGV) would cause non-zero exit and possibly
++            # "free(): invalid pointer" in stderr
++            if crashed:
++                status = "error"
++                ok = False
++            elif exit_code == 0 or exit_code == 1:
++                # exit 0 = no issues, exit 1 = issues found (both are valid)
++                # Check if we got meaningful output
++                if has_anti_pattern_results(stdout):
++                    status = "pass"
++                    ok = True
++                else:
++                    # Might have crashed without proper signal handling
++                    status = "error"
++                    ok = False
++            else:
++                status = "error"
++                ok = False
++
++            result = {
++                "case_id": case_id,
++                "ok": ok,
++                "exit_code": exit_code,
++                "status": status,
++                "description": description,
++                "sql_statement": sql_statement,
++                "has_results_output": has_anti_pattern_results(stdout),
++                "stderr_snippet": stderr[:200] if stderr else "",
++            }
++
++            results.append(result)
++
++    # Write results
++    with open(RESULTS_FILE, "w") as f:
++        for r in results:
++            f.write(json.dumps(r) + "\n")
++
++    print(f"Replayed {len(results)} cases, wrote to {RESULTS_FILE}")
++
++    # Summary
++    passed = sum(1 for r in results if r["status"] == "pass")
++    failed = sum(1 for r in results if r["status"] == "fail")
++    errors = sum(1 for r in results if r["status"] == "error")
++    print(f"Results: {passed} passed, {failed} failed, {errors} errors")
++
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(replay())

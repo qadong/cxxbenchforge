@@ -1,0 +1,740 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -377,3 +377,10 @@
+     set_property(TEST package-config-tests PROPERTY LABELS Packaging)
+   endif()
+ endif()
++
++# BRATA harness for multi-line array config parsing
++add_executable(brata_harness brata_harness.cpp)
++target_include_directories(brata_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++target_link_libraries(brata_harness PRIVATE CLI11)
++set_target_properties(brata_harness PROPERTIES FOLDER "Tests")
++
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,252 @@
++#!/usr/bin/env python3
++"""Generate corpus for BRATA multi-line array config parsing test.
++
++Generates TOML config files with multi-line arrays where the first line
++may have no elements (the opening bracket alone on a line), which is the
++behavior gap identified in CLI11 issue #1196.
++"""
++
++import json
++import os
++import random
++
++random.seed(42)
++
++CORPUS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "brata_corpus")
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++
++def make_toml_array_no_first_element(elements, indent="", close_on_same_line=False):
++    """Create a multi-line TOML array with no elements on the first line.
++    
++    e.g.:
++    test = [
++        1, 2, 3]
++    """
++    lines = ["["]
++    for i, elem in enumerate(elements):
++        if i < len(elements) - 1 or not close_on_same_line:
++            lines.append(f"{indent}{elem},")
++        else:
++            lines.append(f"{indent}{elem}")
++    if close_on_same_line:
++        lines.append("]")
++    else:
++        lines.append(f"{indent}]")
++    return "\n".join(lines)
++
++
++def make_toml_array_with_first_element(elements, indent=""):
++    """Create a multi-line TOML array with elements starting on the first line.
++    
++    e.g.:
++    test = [1,
++        2,
++        3]
++    """
++    lines = [f"[{elements[0]},"]
++    for elem in elements[1:-1]:
++        lines.append(f"{indent}{elem},")
++    lines.append(f"{indent}{elements[-1]}]")
++    return "\n".join(lines)
++
++
++def make_toml_array_single_line(elements):
++    """Create a single-line TOML array."""
++    return "[" + ", ".join(str(e) for e in elements) + "]"
++
++
++def generate_cases():
++    """Generate all test cases."""
++    cases = []
++    case_id = 0
++
++    # === Core behavior gap cases: multi-line arrays with no element on first line ===
++
++    # Integer arrays
++    configs = [
++        # Basic: opening bracket alone on first line
++        ("[default]\ntest = [\n1, 2, 3]",
++         [1, 2, 3], "int"),
++        # With indentation
++        ("[default]\ntest = [\n  1, 2, 3]",
++         [1, 2, 3], "int"),
++        # Each element on its own line
++        ("[default]\ntest = [\n1,\n2,\n3\n]",
++         [1, 2, 3], "int"),
++        # With tab indentation
++        ("[default]\ntest = [\n\t1,\n\t2,\n\t3\n]",
++         [1, 2, 3], "int"),
++        # Single element on second line
++        ("[default]\ntest = [\n42\n]",
++         [42], "int"),
++        # Closing bracket on same line as last element
++        ("[default]\ntest = [\n1, 2, 3]",
++         [1, 2, 3], "int"),
++        # Closing bracket on its own line
++        ("[default]\ntest = [\n1, 2, 3\n]",
++         [1, 2, 3], "int"),
++        # Two elements each on separate lines
++        ("[default]\ntest = [\n1,\n2\n]",
++         [1, 2], "int"),
++        # Negative numbers
++        ("[default]\ntest = [\n-1,\n-2,\n-3\n]",
++         [-1, -2, -3], "int"),
++        # Zero and positive
++        ("[default]\ntest = [\n0,\n1,\n2\n]",
++         [0, 1, 2], "int"),
++    ]
++
++    for toml_content, expected, dtype in configs:
++        cases.append({
++            "case_id": f"case_{case_id}",
++            "toml_content": toml_content,
++            "option_name": "test",
++            "expected_values": expected,
++            "dtype": dtype,
++            "description": "multi_line_array_no_first_element"
++        })
++        case_id += 1
++
++    # === String arrays with no element on first line ===
++    string_configs = [
++        ("[default]\ntest = [\n\"a\",\n\"b\",\n\"c\"\n]",
++         ["a", "b", "c"]),
++        ("[default]\ntest = [\n\"hello\", \"world\"]",
++         ["hello", "world"]),
++        ("[default]\ntest = [\n\"x\"]",
++         ["x"]),
++        ("[default]\ntest = [\n\"a\",\n\"b\"\n]",
++         ["a", "b"]),
++    ]
++
++    for toml_content, expected in string_configs:
++        cases.append({
++            "case_id": f"case_{case_id}",
++            "toml_content": toml_content,
++            "option_name": "test",
++            "expected_values": expected,
++            "dtype": "string",
++            "description": "multi_line_array_no_first_element_string"
++        })
++        case_id += 1
++
++    # === Boundary: empty-ish arrays ===
++    # Single element on first line (should still work)
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "toml_content": "[default]\ntest = [42]",
++        "option_name": "test",
++        "expected_values": [42],
++        "dtype": "int",
++        "description": "single_line_array"
++    })
++    case_id += 1
++
++    # Multi-line with element on first line (existing behavior, regression check)
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "toml_content": "[default]\ntest = [1,\n2,\n3]",
++        "option_name": "test",
++        "expected_values": [1, 2, 3],
++        "dtype": "int",
++        "description": "multi_line_array_with_first_element"
++    })
++    case_id += 1
++
++    # === Additional edge cases ===
++    # Array with spaces and mixed indentation
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "toml_content": "[default]\ntest = [\n   1,\n   2,\n   3\n]",
++        "option_name": "test",
++        "expected_values": [1, 2, 3],
++        "dtype": "int",
++        "description": "multi_line_array_indented"
++    })
++    case_id += 1
++
++    # Array with closing bracket on same line as last element, no trailing comma
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "toml_content": "[default]\ntest = [\n1,\n2,\n3]",
++        "option_name": "test",
++        "expected_values": [1, 2, 3],
++        "dtype": "int",
++        "description": "multi_line_array_close_same_line"
++    })
++    case_id += 1
++
++    # Array with comment after bracket
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "toml_content": "[default]\ntest = [\n1, 2, 3]  # comment",
++        "option_name": "test",
++        "expected_values": [1, 2, 3],
++        "dtype": "int",
++        "description": "multi_line_array_with_comment"
++    })
++    case_id += 1
++
++    # Large array (many elements)
++    many_elems = list(range(20))
++    toml_lines = ["[default]", "test = ["]
++    for e in many_elems:
++        toml_lines.append(f"{e},")
++    toml_lines.append("]")
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "toml_content": "\n".join(toml_lines),
++        "option_name": "test",
++        "expected_values": many_elems,
++        "dtype": "int",
++        "description": "multi_line_array_large"
++    })
++    case_id += 1
++
++    # === Section-based arrays ===
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "toml_content": "[config]\ntest = [\n10,\n20,\n30\n]",
++        "option_name": "test",
++        "expected_values": [10, 20, 30],
++        "dtype": "int",
++        "description": "multi_line_array_in_section"
++    })
++    case_id += 1
++
++    # Multiple options with multi-line arrays
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "toml_content": "[default]\nfirst = [\n1,\n2,\n3\n]\nsecond = [\n4,\n5,\n6\n]",
++        "option_name": "first",
++        "expected_values": [1, 2, 3],
++        "dtype": "int",
++        "description": "multi_line_array_multiple_options_first"
++    })
++    case_id += 1
++
++    cases.append({
++        "case_id": f"case_{case_id}",
++        "toml_content": "[default]\nfirst = [\n1,\n2,\n3\n]\nsecond = [\n4,\n5,\n6\n]",
++        "option_name": "second",
++        "expected_values": [4, 5, 6],
++        "dtype": "int",
++        "description": "multi_line_array_multiple_options_second"
++    })
++    case_id += 1
++
++    return cases
++
++
++def main():
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++    cases = generate_cases()
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} cases to {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,469 @@
++// BRATA Replay Harness for CLI11 multi-line array config parsing
++//
++// Reads corpus.jsonl, creates temp config files, parses them with CLI::App,
++// and writes case_results.jsonl with the parsed values.
++//
++// This harness targets the behavior gap where multi-line TOML arrays with
++// no element on the first line (e.g., "test = [\n1,2,3]") fail to parse.
++
++#include "CLI/CLI.hpp"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++        case '"':
++            out += "\\\"";
++            break;
++        case '\\':
++            out += "\\\\";
++            break;
++        case '\n':
++            out += "\\n";
++            break;
++        case '\r':
++            out += "\\r";
++            break;
++        case '\t':
++            out += "\\t";
++            break;
++        default:
++            if(static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++// Write a JSON string value
++std::string json_str(const std::string &s) {
++    return "\"" + json_escape(s) + "\"";
++}
++
++// Write a JSON array of strings
++std::string json_str_array(const std::vector<std::string> &vals) {
++    std::string out = "[";
++    for(size_t i = 0; i < vals.size(); ++i) {
++        if(i > 0)
++            out += ", ";
++        out += json_str(vals[i]);
++    }
++    out += "]";
++    return out;
++}
++
++// Write a JSON array of ints
++std::string json_int_array(const std::vector<int> &vals) {
++    std::string out = "[";
++    for(size_t i = 0; i < vals.size(); ++i) {
++        if(i > 0)
++            out += ", ";
++        out += std::to_string(vals[i]);
++    }
++    out += "]";
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    std::vector<std::string> parsed_values;
++    std::vector<int> parsed_int_values;
++    std::string dtype;
++    std::vector<std::string> expected_values;
++    std::vector<int> expected_int_values;
++    std::vector<std::string> expected_str_values;
++
++    std::string to_json() const {
++        std::string out = "{";
++        out += json_str("case_id") + ": " + json_str(case_id);
++        out += ", " + json_str("ok") + ": " + (ok ? "true" : "false");
++        out += ", " + json_str("exit_code") + ": " + std::to_string(exit_code);
++        out += ", " + json_str("status") + ": " + json_str(status);
++        if(!exception_type.empty()) {
++            out += ", " + json_str("exception_type") + ": " + json_str(exception_type);
++        }
++        if(!exception_msg.empty()) {
++            out += ", " + json_str("exception_msg") + ": " + json_str(exception_msg);
++        }
++        if(dtype == "int" && !parsed_int_values.empty()) {
++            out += ", " + json_str("parsed_values") + ": " + json_int_array(parsed_int_values);
++            out += ", " + json_str("expected_values") + ": " + json_int_array(expected_int_values);
++        } else if(!parsed_values.empty()) {
++            out += ", " + json_str("parsed_values") + ": " + json_str_array(parsed_values);
++            out += ", " + json_str("expected_values") + ": " + json_str_array(expected_str_values);
++        }
++        out += ", " + json_str("dtype") + ": " + json_str(dtype);
++        out += "}";
++        return out;
++    }
++};
++
++// Parse a line of JSON from corpus
++struct CorpusCase {
++    std::string case_id;
++    std::string toml_content;
++    std::string option_name;
++    std::vector<std::string> expected_str_values;
++    std::vector<int> expected_int_values;
++    std::string dtype;
++    std::string description;
++};
++
++// Simple JSON parser for our corpus format
++std::string json_get_string(const std::string &json, const std::string &key) {
++    auto keypos = json.find("\"" + key + "\"");
++    if(keypos == std::string::npos)
++        return "";
++    auto colon = json.find(':', keypos);
++    if(colon == std::string::npos)
++        return "";
++    // skip whitespace
++    auto start = json.find_first_not_of(" \t", colon + 1);
++    if(start == std::string::npos || json[start] != '"')
++        return "";
++    auto end = start + 1;
++    while(end < json.size()) {
++        if(json[end] == '\\') {
++            end += 2;
++            continue;
++        }
++        if(json[end] == '"')
++            break;
++        ++end;
++    }
++    // unescape
++    std::string raw = json.substr(start + 1, end - start - 1);
++    std::string out;
++    for(size_t i = 0; i < raw.size(); ++i) {
++        if(raw[i] == '\\' && i + 1 < raw.size()) {
++            switch(raw[i + 1]) {
++            case '"':
++                out += '"';
++                break;
++            case '\\':
++                out += '\\';
++                break;
++            case 'n':
++                out += '\n';
++                break;
++            case 'r':
++                out += '\r';
++                break;
++            case 't':
++                out += '\t';
++                break;
++            default:
++                out += raw[i + 1];
++            }
++            ++i;
++        } else {
++            out += raw[i];
++        }
++    }
++    return out;
++}
++
++std::vector<int> json_get_int_array(const std::string &json, const std::string &key) {
++    std::vector<int> result;
++    auto keypos = json.find("\"" + key + "\"");
++    if(keypos == std::string::npos)
++        return result;
++    auto colon = json.find(':', keypos);
++    if(colon == std::string::npos)
++        return result;
++    auto start = json.find('[', colon);
++    if(start == std::string::npos)
++        return result;
++    auto end = json.find(']', start);
++    if(end == std::string::npos)
++        return result;
++    std::string content = json.substr(start + 1, end - start - 1);
++    // parse comma-separated ints
++    size_t pos = 0;
++    while(pos < content.size()) {
++        auto comma = content.find(',', pos);
++        if(comma == std::string::npos)
++            comma = content.size();
++        std::string token = content.substr(pos, comma - pos);
++        // trim
++        token.erase(0, token.find_first_not_of(" \t"));
++        token.erase(token.find_last_not_of(" \t") + 1);
++        if(!token.empty()) {
++            result.push_back(std::stoi(token));
++        }
++        pos = comma + 1;
++    }
++    return result;
++}
++
++std::vector<std::string> json_get_str_array(const std::string &json, const std::string &key) {
++    std::vector<std::string> result;
++    auto keypos = json.find("\"" + key + "\"");
++    if(keypos == std::string::npos)
++        return result;
++    auto colon = json.find(':', keypos);
++    if(colon == std::string::npos)
++        return result;
++    auto start = json.find('[', colon);
++    if(start == std::string::npos)
++        return result;
++    // find matching end bracket
++    int depth = 0;
++    size_t end = start;
++    for(; end < json.size(); ++end) {
++        if(json[end] == '[')
++            ++depth;
++        else if(json[end] == ']') {
++            --depth;
++            if(depth == 0)
++                break;
++        }
++    }
++    if(end >= json.size())
++        return result;
++    // parse string array
++    std::string content = json.substr(start + 1, end - start - 1);
++    size_t pos = 0;
++    while(pos < content.size()) {
++        // find next quoted string
++        auto qstart = content.find('"', pos);
++        if(qstart == std::string::npos)
++            break;
++        auto qend = qstart + 1;
++        while(qend < content.size()) {
++            if(content[qend] == '\\') {
++                qend += 2;
++                continue;
++            }
++            if(content[qend] == '"')
++                break;
++            ++qend;
++        }
++        if(qend >= content.size())
++            break;
++        std::string val = content.substr(qstart + 1, qend - qstart - 1);
++        // unescape
++        std::string unesc;
++        for(size_t i = 0; i < val.size(); ++i) {
++            if(val[i] == '\\' && i + 1 < val.size()) {
++                switch(val[i + 1]) {
++                case '"':
++                    unesc += '"';
++                    break;
++                case '\\':
++                    unesc += '\\';
++                    break;
++                case 'n':
++                    unesc += '\n';
++                    break;
++                default:
++                    unesc += val[i + 1];
++                }
++                ++i;
++            } else {
++                unesc += val[i];
++            }
++        }
++        result.push_back(unesc);
++        pos = qend + 1;
++    }
++    return result;
++}
++
++CorpusCase parse_corpus_line(const std::string &line) {
++    CorpusCase cc;
++    cc.case_id = json_get_string(line, "case_id");
++    cc.toml_content = json_get_string(line, "toml_content");
++    cc.option_name = json_get_string(line, "option_name");
++    cc.dtype = json_get_string(line, "dtype");
++    cc.description = json_get_string(line, "description");
++
++    if(cc.dtype == "int") {
++        cc.expected_int_values = json_get_int_array(line, "expected_values");
++    } else {
++        cc.expected_str_values = json_get_str_array(line, "expected_values");
++    }
++    return cc;
++}
++
++int main(int argc, char **argv) {
++    // Determine corpus and results paths
++    std::string repo_root = ".";
++    if(const char *env = std::getenv("CONTAINER_REPO")) {
++        repo_root = env;
++    }
++
++    std::string corpus_path = repo_root + "/brata_corpus/corpus.jsonl";
++    std::string results_path = repo_root + "/brata_results/case_results.jsonl";
++
++    // Allow override from command line
++    if(argc > 1)
++        corpus_path = argv[1];
++    if(argc > 2)
++        results_path = argv[2];
++
++    // Read corpus
++    std::ifstream corpus_file(corpus_path);
++    if(!corpus_file.is_open()) {
++        std::cerr << "ERROR: Could not open corpus file: " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::vector<CaseResult> results;
++    std::string line;
++    int line_num = 0;
++
++    while(std::getline(corpus_file, line)) {
++        ++line_num;
++        if(line.empty())
++            continue;
++
++        CorpusCase cc = parse_corpus_line(line);
++
++        CaseResult cr;
++        cr.dtype = cc.dtype;
++        if(cc.dtype == "int") {
++            cr.expected_int_values = cc.expected_int_values;
++        } else {
++            cr.expected_str_values = cc.expected_str_values;
++        }
++
++        // Create temp config file
++        std::string tmp_path = repo_root + "/brata_results/tmp_config_" + cc.case_id + ".toml";
++        {
++            std::ofstream tmp_file(tmp_path);
++            if(!tmp_file.is_open()) {
++                cr.ok = false;
++                cr.exit_code = 1;
++                cr.status = "error";
++                cr.exception_type = "file_error";
++                cr.exception_msg = "Could not create temp file: " + tmp_path;
++                results.push_back(cr);
++                continue;
++            }
++            tmp_file << cc.toml_content;
++        }
++
++        try {
++            CLI::App app;
++            app.set_config("--config", tmp_path);
++
++            if(cc.dtype == "int") {
++                std::vector<int> vals;
++                app.add_option("--" + cc.option_name, vals);
++                app.parse("--config " + tmp_path);
++                cr.parsed_int_values = vals;
++                cr.parsed_values.clear();
++
++                // Check expected values
++                bool match = (vals.size() == cc.expected_int_values.size());
++                if(match) {
++                    for(size_t i = 0; i < vals.size(); ++i) {
++                        if(vals[i] != cc.expected_int_values[i]) {
++                            match = false;
++                            break;
++                        }
++                    }
++                }
++
++                if(match) {
++                    cr.ok = true;
++                    cr.exit_code = 0;
++                    cr.status = "pass";
++                } else {
++                    cr.ok = false;
++                    cr.exit_code = 1;
++                    cr.status = "fail";
++                    cr.exception_type = "value_mismatch";
++                    cr.exception_msg = "Parsed values don't match expected";
++                }
++            } else {
++                std::vector<std::string> vals;
++                app.add_option("--" + cc.option_name, vals);
++                app.parse("--config " + tmp_path);
++                cr.parsed_values = vals;
++
++                // Check expected values
++                bool match = (vals.size() == cc.expected_str_values.size());
++                if(match) {
++                    for(size_t i = 0; i < vals.size(); ++i) {
++                        if(vals[i] != cc.expected_str_values[i]) {
++                            match = false;
++                            break;
++                        }
++                    }
++                }
++
++                if(match) {
++                    cr.ok = true;
++                    cr.exit_code = 0;
++                    cr.status = "pass";
++                } else {
++                    cr.ok = false;
++                    cr.exit_code = 1;
++                    cr.status = "fail";
++                    cr.exception_type = "value_mismatch";
++                    cr.exception_msg = "Parsed values don't match expected";
++                }
++            }
++        } catch(const CLI::ParseError &e) {
++            cr.ok = false;
++            cr.exit_code = e.get_exit_code();
++            cr.status = "fail";
++            cr.exception_type = "CLI::ParseError";
++            cr.exception_msg = e.what();
++        } catch(const std::exception &e) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "error";
++            cr.exception_type = "std::exception";
++            cr.exception_msg = e.what();
++        }
++
++        // Clean up temp file
++        std::remove(tmp_path.c_str());
++
++        results.push_back(cr);
++    }
++
++    // Write results
++    {
++        std::string results_dir = repo_root + "/brata_results";
++        std::string mkdir_cmd = "mkdir -p " + results_dir;
++        std::system(mkdir_cmd.c_str());
++
++        std::ofstream results_file(results_path);
++        if(!results_file.is_open()) {
++            std::cerr << "ERROR: Could not open results file for writing: " << results_path << std::endl;
++            return 1;
++        }
++
++        for(const auto &cr : results) {
++            results_file << cr.to_json() << "\n";
++        }
++    }
++
++    std::cout << "Processed " << results.size() << " cases, results written to " << results_path << std::endl;
++    return 0;
++}

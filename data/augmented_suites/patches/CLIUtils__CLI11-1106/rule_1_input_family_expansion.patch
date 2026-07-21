@@ -1,0 +1,442 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -178,6 +178,12 @@
+   endif()
+ endforeach()
+ 
++
++# BRATA harness for configurable subcommand help-priority testing
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness PRIVATE CLI11)
++target_include_directories(brata_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++
+ foreach(T IN LISTS CLI11_MULTIONLY_TESTS)
+   add_executable(${T} ${T}.cpp)
+   add_dependent_application_definitions(${T})
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,122 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA configurable-subcommand help-priority harness."""
++
++"""Generate corpus.jsonl for BRATA configurable-subcommand help-priority harness."""
++
++import json
++import os
++import tempfile
++
++CORPUS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "brata_corpus")
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++def make_config(content: str) -> str:
++    """Write a temp config file and return its path."""
++    fd, path = tempfile.mkstemp(suffix=".toml", prefix="brata_cfg_", dir=CORPUS_DIR)
++    with os.fdopen(fd, "w") as f:
++        f.write(content)
++    return path
++
++def case(case_id: str, config_content: str, cmdline_args: list, expect_exception: str, expect_msg_contains: str = ""):
++    """Create a corpus entry."""
++    cfg_path = make_config(config_content)
++    return {
++        "case_id": case_id,
++        "config_file": cfg_path,
++        "cmdline_args": cmdline_args,
++        "expect_exception": expect_exception,
++        "expect_msg_contains": expect_msg_contains,
++    }
++
++cases = []
++
++# Case 0: Basic --help with configurable subcommand in config file
++# This is the core issue scenario
++cases.append(case(
++    "configurable_subcommand_help_priority",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    ["--help"],
++    "CLI::CallForHelp",
++    "Print this help message"
++))
++
++# Case 1: Empty config file with --help
++cases.append(case(
++    "empty_config_with_help",
++    "",
++    ["--help"],
++    "CLI::CallForHelp",
++    "Print this help message"
++))
++
++# Case 2: Config file with multiple configurable subcommands + --help
++cases.append(case(
++    "multiple_configurable_subcommands",
++    "[security]\nssl-cert = \"/etc/ssl/certs\"\n[database]\nhost = \"localhost\"\nport = 5432\n",
++    ["--help"],
++    "CLI::CallForHelp",
++    "Print this help message"
++))
++
++# Case 3: Config file with both main and subcommand options + --help
++cases.append(case(
++    "main_and_subcommand_options",
++    "verbose = true\n[security]\nssl-cert = \"/etc/ssl/certs\"\n",
++    ["--help"],
++    "CLI::CallForHelp",
++    "Print this help message"
++))
++
++# Case 4: Config file with non-configurable subcommand (should be ignored) + --help
++cases.append(case(
++    "non_configurable_subcommand_in_config",
++    "[other]\noption = \"value\"\n",
++    ["--help"],
++    "CLI::CallForHelp",
++    "Print this help message"
++))
++
++# Case 5: --help with config file that has ++ section markers
++cases.append(case(
++    "config_with_section_markers",
++    "++\n[security]\nssl-cert = \"/etc/ssl/certs\"\n--\n",
++    ["--help"],
++    "CLI::CallForHelp",
++    "Print this help message"
++))
++
++# Case 6: Explicit subcommand help (--help security) with config file
++# This should show subcommand-specific help (CallForHelp from subcommand)
++cases.append(case(
++    "explicit_subcommand_help",
++    "[security]\nssl-cert = \"/etc/ssl/certs\"\n",
++    ["security", "--help"],
++    "CLI::CallForHelp",
++    "security"
++))
++
++# Case 7: --help with config file that has ++ section open only
++cases.append(case(
++    "config_with_section_open",
++    "++\n[security]\nssl-cert = \"/etc/ssl/certs\"\n",
++    ["--help"],
++    "CLI::CallForHelp",
++    "Print this help message"
++))
++
++# Case 8: --help-all with configurable subcommand in config
++cases.append(case(
++    "help_all_with_configurable_subcommand",
++    "[security]\nssl-cert = \"/etc/ssl/certs\"\n",
++    ["--help-all"],
++    "CLI::CallForAllHelp",
++    ""
++))
++
++# Write corpus
++corpus_path = os.path.join(CORPUS_DIR, "corpus.jsonl")
++with open(corpus_path, "w") as f:
++    for c in cases:
++        f.write(json.dumps(c) + "\n")
++
++print(f"Generated {len(cases)} cases in {corpus_path}")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,299 @@
++// BRATA Harness: configurable subcommand help-priority semantic differential test
++// Reads corpus.jsonl, runs each case, writes case_results.jsonl
++
++#include "CLI/CLI.hpp"
++#include <algorithm>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstring>
++#include <sys/stat.h>
++
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++        case '"': out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b"; break;
++        case '\f': out += "\\f"; break;
++        case '\n': out += "\\n"; break;
++        case '\r': out += "\\r"; break;
++        case '\t': out += "\\t"; break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok = false;
++    int exit_code = 0;
++    std::string status = "error";
++    std::string exception_type;
++    std::string exception_msg;
++    std::string expected_exception;
++    std::string help_output;
++};
++
++std::string to_json(const CaseResult &r) {
++    std::string j = "{";
++    j += "\"case_id\":\"" + json_escape(r.case_id) + "\",";
++    j += std::string("\"ok\":") + (r.ok ? "true" : "false") + ",";
++    j += "\"exit_code\":" + std::to_string(r.exit_code) + ",";
++    j += "\"status\":\"" + json_escape(r.status) + "\",";
++    j += "\"exception_type\":\"" + json_escape(r.exception_type) + "\",";
++    j += "\"exception_msg\":\"" + json_escape(r.exception_msg) + "\",";
++    j += "\"expected_exception\":\"" + json_escape(r.expected_exception) + "\",";
++    j += "\"help_output\":\"" + json_escape(r.help_output) + "\"";
++    j += "}";
++    return j;
++}
++
++struct CorpusEntry {
++    std::string case_id;
++    std::string config_file;
++    std::vector<std::string> cmdline_args;
++    std::string expect_exception;
++    std::string expect_msg_contains;
++};
++
++std::vector<CorpusEntry> read_corpus(const std::string &path) {
++    std::vector<CorpusEntry> entries;
++    std::ifstream file(path);
++    if (!file.is_open()) {
++        std::cerr << "ERROR: Cannot open corpus: " << path << std::endl;
++        return entries;
++    }
++    std::string line;
++    while (std::getline(file, line)) {
++        if (line.empty())
++            continue;
++
++        CorpusEntry entry;
++
++        auto find_str = [&](const std::string &field) -> std::string {
++            std::string key = "\"" + field + "\":";
++            size_t pos = line.find(key);
++            if (pos == std::string::npos)
++                return "";
++            pos += key.size();
++            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t'))
++                pos++;
++            if (pos >= line.size() || line[pos] != '"')
++                return "";
++            pos++;
++            std::string val;
++            while (pos < line.size() && line[pos] != '"') {
++                if (line[pos] == '\\') { pos++; if (pos < line.size()) val += line[pos]; }
++                else { val += line[pos]; }
++                pos++;
++            }
++            return val;
++        };
++
++        auto find_array = [&](const std::string &field) -> std::vector<std::string> {
++            std::vector<std::string> result;
++            std::string key = "\"" + field + "\":";
++            size_t pos = line.find(key);
++            if (pos == std::string::npos) return result;
++            pos += key.size();
++            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++            if (pos >= line.size() || line[pos] != '[') return result;
++            pos++;
++            while (pos < line.size()) {
++                while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == ',')) pos++;
++                if (pos >= line.size() || line[pos] == ']') break;
++                if (line[pos] == '"') {
++                    pos++;
++                    std::string val;
++                    while (pos < line.size() && line[pos] != '"') {
++                        if (line[pos] == '\\') { pos++; if (pos < line.size()) val += line[pos]; }
++                        else { val += line[pos]; }
++                        pos++;
++                    }
++                    if (pos < line.size()) pos++;
++                    if (!val.empty()) result.push_back(val);
++                } else {
++                    size_t end = pos;
++                    while (end < line.size() && line[end] != ',' && line[end] != ']') end++;
++                    std::string val = line.substr(pos, end - pos);
++                    while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(0, 1);
++                    while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
++                    if (!val.empty()) result.push_back(val);
++                    pos = end;
++                }
++            }
++            return result;
++        };
++
++        entry.case_id = find_str("case_id");
++        entry.config_file = find_str("config_file");
++        entry.expect_exception = find_str("expect_exception");
++        entry.expect_msg_contains = find_str("expect_msg_contains");
++        entry.cmdline_args = find_array("cmdline_args");
++
++        if (!entry.case_id.empty()) {
++            entries.push_back(entry);
++        }
++    }
++    return entries;
++}
++
++CaseResult run_case(const CorpusEntry &entry) {
++    CaseResult result;
++    result.case_id = entry.case_id;
++    result.expected_exception = entry.expect_exception;
++
++    try {
++        CLI::App app("TestApp");
++
++        app.set_config("--config", "", "Config file", false);
++        app.set_help_all_flag("--help-all", "Print all help");
++
++        CLI::App *sub = app.add_subcommand("security", "Security properties");
++        sub->configurable();
++        std::string ssl_cert;
++        sub->add_option("--ssl-cert", ssl_cert, "SSL cert location");
++
++        CLI::App *db_sub = app.add_subcommand("database", "Database config");
++        db_sub->configurable();
++        std::string db_host;
++        int db_port = 0;
++        db_sub->add_option("--host", db_host, "Database host");
++        db_sub->add_option("--port", db_port, "Database port");
++
++        app.add_subcommand("other", "Other options");
++
++        bool verbose = false;
++        app.add_flag("--verbose", verbose, "Verbose output");
++
++        // Build args in reverse order (parse expects last CLI arg first)
++        std::vector<std::string> rev_args;
++        for (const auto &a : entry.cmdline_args) {
++            rev_args.push_back(a);
++        }
++        if (!entry.config_file.empty()) {
++            rev_args.push_back("--config=" + entry.config_file);
++        }
++        std::reverse(rev_args.begin(), rev_args.end());
++
++        app.parse(rev_args);
++
++        result.exit_code = 0;
++        result.status = "pass";
++        result.ok = true;
++        result.exception_type = "none";
++
++    } catch (const CLI::CallForHelp &e) {
++        result.exit_code = 0;
++        result.status = "pass";
++        result.ok = true;
++        result.exception_type = "CLI::CallForHelp";
++        result.exception_msg = e.what();
++        // Capture help output by calling help() on the app
++        // We can't access the app here since it's out of scope, but the exception message
++        // already contains the help text description
++    } catch (const CLI::CallForAllHelp &e) {
++        result.exit_code = 0;
++        result.status = "pass";
++        result.ok = true;
++        result.exception_type = "CLI::CallForAllHelp";
++        result.exception_msg = e.what();
++    } catch (const CLI::FileError &e) {
++        result.exit_code = e.get_exit_code();
++        result.status = "fail";
++        result.ok = false;
++        result.exception_type = "CLI::FileError";
++        result.exception_msg = e.what();
++    } catch (const CLI::ParseError &e) {
++        result.exit_code = e.get_exit_code();
++        result.status = "fail";
++        result.ok = false;
++        result.exception_type = e.get_name();
++        result.exception_msg = e.what();
++    } catch (const std::exception &e) {
++        result.exit_code = 1;
++        result.status = "error";
++        result.ok = false;
++        result.exception_type = "std::exception";
++        result.exception_msg = e.what();
++    }
++
++    if (result.exception_type == result.expected_exception) {
++        result.ok = true;
++        result.status = "pass";
++    } else if (result.expected_exception.empty()) {
++        result.ok = (result.exception_type == "none");
++        result.status = result.ok ? "pass" : "fail";
++    } else {
++        result.ok = false;
++        result.status = "fail";
++    }
++
++    return result;
++}
++
++int main() {
++    std::string corpus_path = "/home/CLI11/brata_corpus/corpus.jsonl";
++    std::string results_path = "/home/CLI11/brata_results/case_results.jsonl";
++
++    std::ifstream test(corpus_path);
++    if (!test.is_open()) {
++        std::cerr << "ERROR: Cannot open corpus: " << corpus_path << std::endl;
++        return 1;
++    }
++    test.close();
++
++    auto entries = read_corpus(corpus_path);
++    if (entries.empty()) {
++        std::cerr << "ERROR: No corpus entries found in " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::vector<CaseResult> results;
++    for (const auto &entry : entries) {
++        results.push_back(run_case(entry));
++    }
++
++    mkdir("/home/CLI11/brata_results", 0755);
++
++    std::ofstream of(results_path);
++    if (!of.is_open()) {
++        std::cerr << "ERROR: Cannot write results to " << results_path << std::endl;
++        return 1;
++    }
++
++    for (const auto &r : results) {
++        of << to_json(r) << "\n";
++    }
++    of.close();
++
++    std::cout << "Wrote " << results.size() << " results to " << results_path << std::endl;
++
++    std::ifstream rfile(results_path);
++    std::string rline;
++    while (std::getline(rfile, rline)) {
++        std::cerr << "RESULT: " << rline << std::endl;
++    }
++
++    int passed = 0, failed = 0;
++    for (const auto &r : results) {
++        if (r.ok) passed++;
++        else failed++;
++    }
++    std::cout << "Passed: " << passed << ", Failed: " << failed << std::endl;
++
++    return failed > 0 ? 1 : 0;
++}

@@ -1,0 +1,593 @@
+--- a/tests/brata_gen_corpus.cpp
++++ b/tests/brata_gen_corpus.cpp
+@@ -0,0 +1,44 @@
++// Corpus generator for BRATA CURVE/Z85 harness
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <cstdlib>
++
++int main()
++{
++    std::string dir = "brata_corpus";
++    std::string path = dir + "/corpus.jsonl";
++
++    std::string mkdir_cmd = "mkdir -p " + dir;
++    system(mkdir_cmd.c_str());
++
++    std::ofstream out(path);
++    if (!out.is_open()) {
++        std::cerr << "ERROR: cannot open " << path << std::endl;
++        return 1;
++    }
++
++    auto w = [&](const std::string &s) { out << s << "\n"; };
++
++    // curve_keypair (will be skipped if CURVE not available)
++    w("{\"case_id\":\"curve_keypair_uniqueness\",\"action\":\"curve_keypair_uniqueness\",\"num_calls\":2}");
++
++    // curve_public (will be skipped if CURVE not available)
++    w("{\"case_id\":\"curve_public_valid\",\"action\":\"curve_public\",\"secret_key\":\"D:)Q[IlAW!ahhC2ac:9*A}h:p?([4%wOTJ%JR%cs\",\"expect_exception\":null,\"expected_public\":\"Yne@$w-vo<fVvi]a<NY6T1ed:M$fCG*[IaLV{hID\"}");
++
++    // z85_encode
++    w("{\"case_id\":\"z85_encode_4bytes\",\"action\":\"z85_encode\",\"data\":[1,2,3,4]}");
++    w("{\"case_id\":\"z85_encode_8bytes\",\"action\":\"z85_encode\",\"data\":[1,2,3,4,5,6,7,8]}");
++    w("{\"case_id\":\"z85_encode_allff\",\"action\":\"z85_encode\",\"data\":[255,255,255,255]}");
++
++    // z85_decode valid
++    w("{\"case_id\":\"z85_decode_valid\",\"action\":\"z85_decode\",\"encoded\":\"0rJua1Qkhq\",\"expect_exception\":null,\"expected_data\":[1,2,3,4,5,6,7,8]}");
++
++    // z85 round-trip
++    w("{\"case_id\":\"z85_roundtrip_4bytes\",\"action\":\"z85_roundtrip\",\"data\":[0,1,2,3]}");
++    w("{\"case_id\":\"z85_roundtrip_8bytes\",\"action\":\"z85_roundtrip\",\"data\":[0,1,2,3,4,5,6,7]}");
++
++    out.close();
++    std::cout << "Generated corpus to " << path << std::endl;
++    return 0;
++}
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,227 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA CURVE/Z85 harness.
++
++Covers boundary families:
++  - curve_keypair: multiple calls (uniqueness)
++  - curve_public: wrong-length keys, invalid content
++  - z85_encode: various data sizes and contents
++  - z85_decode: invalid inputs
++  - z85 round-trip: encode then decode
++"""
++import json
++import os
++import sys
++
++CORPUS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "brata_corpus")
++os.makedirs(CORPUS_DIR, exist_ok=True)
++CORPUS_PATH = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++cases = []
++
++# === curve_keypair: uniqueness ===
++# Call twice and check keys differ
++cases.append({
++    "case_id": "curve_keypair_uniqueness",
++    "action": "curve_keypair_uniqueness",
++    "num_calls": 2,
++    "description": "Call curve_keypair() twice and verify secret keys differ"
++})
++
++cases.append({
++    "case_id": "curve_keypair_multiple",
++    "action": "curve_keypair_uniqueness",
++    "num_calls": 5,
++    "description": "Call curve_keypair() 5 times and verify all secret keys are unique"
++})
++
++# === curve_public: error cases ===
++# Empty string
++cases.append({
++    "case_id": "curve_public_empty",
++    "action": "curve_public",
++    "secret_key": "",
++    "expect_exception": "std::runtime_error",
++    "description": "curve_public with empty string should throw std::runtime_error"
++})
++
++# 39-char string (too short)
++cases.append({
++    "case_id": "curve_public_39chars",
++    "action": "curve_public",
++    "secret_key": "D:)Q[IlAW!ahhC2ac:9*A}h:p?([4%wOTJ%JR%",
++    "expect_exception": "std::runtime_error",
++    "description": "curve_public with 39-char string should throw std::runtime_error"
++})
++
++# 41-char string (too long)
++cases.append({
++    "case_id": "curve_public_41chars",
++    "action": "curve_public",
++    "secret_key": "D:)Q[IlAW!ahhC2ac:9*A}h:p?([4%wOTJ%JR%csX",
++    "expect_exception": "std::runtime_error",
++    "description": "curve_public with 41-char string should throw std::runtime_error"
++})
++
++# 40-char string with invalid Z85 characters (contains lowercase which is invalid in Z85)
++cases.append({
++    "case_id": "curve_public_invalid_z85",
++    "action": "curve_public",
++    "secret_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
++    "expect_exception": "zmq::error_t",
++    "description": "curve_public with 40-char invalid Z85 string should throw zmq::error_t"
++})
++
++# Valid 40-char secret key (happy path)
++cases.append({
++    "case_id": "curve_public_valid",
++    "action": "curve_public",
++    "secret_key": "D:)Q[IlAW!ahhC2ac:9*A}h:p?([4%wOTJ%JR%cs",
++    "expect_exception": None,
++    "expected_public": "Yne@$w-vo<fVvi]a<NY6T1ed:M$fCG*[IaLV{hID",
++    "description": "curve_public with valid secret key should return expected public key"
++})
++
++# === z85_encode: boundary sizes ===
++# Empty vector
++cases.append({
++    "case_id": "z85_encode_empty",
++    "action": "z85_encode",
++    "data": [],
++    "description": "z85_encode with empty data"
++})
++
++# 1 byte
++cases.append({
++    "case_id": "z85_encode_1byte",
++    "action": "z85_encode",
++    "data": [42],
++    "description": "z85_encode with 1 byte"
++})
++
++# 4 bytes (one Z85 block: 4 bytes -> 5 chars)
++cases.append({
++    "case_id": "z85_encode_4bytes",
++    "action": "z85_encode",
++    "data": [1, 2, 3, 4],
++    "description": "z85_encode with 4 bytes (one Z85 block)"
++})
++
++# 5 bytes (not a multiple of 4)
++cases.append({
++    "case_id": "z85_encode_5bytes",
++    "action": "z85_encode",
++    "data": [1, 2, 3, 4, 5],
++    "description": "z85_encode with 5 bytes (not multiple of 4)"
++})
++
++# 8 bytes (two Z85 blocks)
++cases.append({
++    "case_id": "z85_encode_8bytes",
++    "action": "z85_encode",
++    "data": [1, 2, 3, 4, 5, 6, 7, 8],
++    "description": "z85_encode with 8 bytes (two Z85 blocks)"
++})
++
++# All zeros
++cases.append({
++    "case_id": "z85_encode_allzeros",
++    "action": "z85_encode",
++    "data": [0, 0, 0, 0, 0, 0, 0, 0],
++    "description": "z85_encode with all-zero data"
++})
++
++# All 0xFF
++cases.append({
++    "case_id": "z85_encode_allff",
++    "action": "z85_encode",
++    "data": [255, 255, 255, 255],
++    "description": "z85_encode with all-0xFF data"
++})
++
++# 100 bytes
++cases.append({
++    "case_id": "z85_encode_100bytes",
++    "action": "z85_encode",
++    "data": list(range(100)),
++    "description": "z85_encode with 100 bytes"
++})
++
++# === z85_decode: error cases ===
++# Empty string
++cases.append({
++    "case_id": "z85_decode_empty",
++    "action": "z85_decode",
++    "encoded": "",
++    "expect_exception": "zmq::error_t",
++    "description": "z85_decode with empty string should throw zmq::error_t"
++})
++
++# 1-char string (not multiple of 5)
++cases.append({
++    "case_id": "z85_decode_1char",
++    "action": "z85_decode",
++    "encoded": "a",
++    "expect_exception": "zmq::error_t",
++    "description": "z85_decode with 1-char string should throw zmq::error_t"
++})
++
++# 4-char string (not multiple of 5)
++cases.append({
++    "case_id": "z85_decode_4chars",
++    "action": "z85_decode",
++    "encoded": "abcd",
++    "expect_exception": "zmq::error_t",
++    "description": "z85_decode with 4-char string should throw zmq::error_t"
++})
++
++# Invalid Z85 characters (lowercase letters are not valid Z85)
++cases.append({
++    "case_id": "z85_decode_invalid_chars",
++    "action": "z85_decode",
++    "encoded": "hello-world!!!",
++    "expect_exception": "zmq::error_t",
++    "description": "z85_decode with invalid Z85 characters should throw zmq::error_t"
++})
++
++# Valid decode
++cases.append({
++    "case_id": "z85_decode_valid",
++    "action": "z85_decode",
++    "encoded": "0rJua1Qkhq",
++    "expect_exception": None,
++    "expected_data": [1, 2, 3, 4, 5, 6, 7, 8],
++    "description": "z85_decode with valid encoded string"
++})
++
++# === z85 round-trip: encode then decode ===
++# Various sizes for round-trip verification
++for size, label in [(0, "empty"), (4, "4bytes"), (5, "5bytes"), (8, "8bytes"), (20, "20bytes")]:
++    data = [i % 256 for i in range(size)]
++    cases.append({
++        "case_id": f"z85_roundtrip_{label}",
++        "action": "z85_roundtrip",
++        "data": data,
++        "description": f"z85 round-trip with {label} data"
++    })
++
++# Round-trip with all zeros
++cases.append({
++    "case_id": "z85_roundtrip_allzeros",
++    "action": "z85_roundtrip",
++    "data": [0, 0, 0, 0],
++    "description": "z85 round-trip with all-zero data"
++})
++
++# Round-trip with all 0xFF
++cases.append({
++    "case_id": "z85_roundtrip_allff",
++    "action": "z85_roundtrip",
++    "data": [255, 255, 255, 255, 255, 255, 255, 255],
++    "description": "z85 round-trip with all-0xFF data"
++})
++
++with open(CORPUS_PATH, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} cases to {CORPUS_PATH}")
+--- a/tests/brata_replay.cpp
++++ b/tests/brata_replay.cpp
+@@ -0,0 +1,313 @@
++#include <zmq.hpp>
++#include <string>
++#include <vector>
++#include <fstream>
++#include <iostream>
++#include <cstdlib>
++#include <cstring>
++#include <algorithm>
++#include <set>
++
++static std::string json_escape(const std::string &s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++static void write_result(std::ofstream &out,
++                         const std::string &case_id,
++                         bool ok,
++                         int exit_code,
++                         const std::string &status,
++                         const std::string &exception_type = "",
++                         const std::string &exception_msg = "",
++                         const std::string &serialized_outputs = "",
++                         const std::string &numeric_outputs = "")
++{
++    out << "{"
++        << "\"case_id\":\"" << json_escape(case_id) << "\""
++        << ",\"ok\":" << (ok ? "true" : "false")
++        << ",\"exit_code\":" << exit_code
++        << ",\"status\":\"" << json_escape(status) << "\"";
++    if (!exception_type.empty())
++        out << ",\"exception_type\":\"" << json_escape(exception_type) << "\"";
++    if (!exception_msg.empty())
++        out << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++    if (!serialized_outputs.empty())
++        out << ",\"serialized_outputs\":" << serialized_outputs;
++    if (!numeric_outputs.empty())
++        out << ",\"numeric_outputs\":" << numeric_outputs;
++    out << "}\n";
++}
++
++static std::string vec_to_json(const std::vector<uint8_t> &v)
++{
++    std::string s = "[";
++    for (size_t i = 0; i < v.size(); ++i) {
++        if (i > 0) s += ",";
++        s += std::to_string(static_cast<int>(v[i]));
++    }
++    s += "]";
++    return s;
++}
++
++struct TestCase {
++    std::string case_id;
++    std::string action;
++    std::string secret_key;
++    std::string encoded;
++    std::string expect_exception;
++    std::string expected_public;
++    std::vector<uint8_t> data;
++    std::vector<uint8_t> expected_data;
++    int num_calls = 0;
++};
++
++static TestCase parse_case(const std::string &line)
++{
++    TestCase tc;
++    
++    auto get_str = [&](const std::string &key) -> std::string {
++        std::string search = "\"" + key + "\":\"";
++        auto pos = line.find(search);
++        if (pos == std::string::npos) return "";
++        pos += search.size();
++        std::string r;
++        while (pos < line.size() && line[pos] != '"') {
++            if (line[pos] == '\\' && pos+1 < line.size()) {
++                if (line[pos+1] == '"') { r += '"'; pos += 2; }
++                else if (line[pos+1] == '\\') { r += '\\'; pos += 2; }
++                else if (line[pos+1] == 'n') { r += '\n'; pos += 2; }
++                else { r += line[pos]; ++pos; }
++            } else { r += line[pos]; ++pos; }
++        }
++        return r;
++    };
++
++    auto get_int_array = [&](const std::string &key) -> std::vector<uint8_t> {
++        std::vector<uint8_t> r;
++        std::string search = "\"" + key + "\":";
++        auto pos = line.find(search);
++        if (pos == std::string::npos) return r;
++        pos += search.size();
++        while (pos < line.size() && (line[pos]==' '||line[pos]=='\t')) ++pos;
++        if (pos >= line.size() || line[pos] != '[') return r;
++        ++pos;
++        while (pos < line.size()) {
++            while (pos < line.size() && (line[pos]==' '||line[pos]=='\t'||line[pos]=='\n')) ++pos;
++            if (pos >= line.size() || line[pos] == ']') break;
++            char *end = nullptr;
++            long val = strtol(line.c_str() + pos, &end, 10);
++            if (end == line.c_str() + pos) break;
++            r.push_back(static_cast<uint8_t>(val));
++            pos = end - line.c_str();
++            while (pos < line.size() && (line[pos]==' '||line[pos]=='\t'||line[pos]==',')) ++pos;
++        }
++        return r;
++    };
++
++    auto get_expect = [&]() -> std::string {
++        std::string search = "\"expect_exception\":";
++        auto pos = line.find(search);
++        if (pos == std::string::npos) return "";
++        pos += search.size();
++        while (pos < line.size() && (line[pos]==' '||line[pos]=='\t')) ++pos;
++        if (pos < line.size() && line[pos] == 'n') return "";
++        if (pos < line.size() && line[pos] == '"') {
++            ++pos; std::string r;
++            while (pos < line.size() && line[pos] != '"') {
++                if (line[pos] == '\\' && pos+1 < line.size()) {
++                    if (line[pos+1] == '"') { r += '"'; pos += 2; }
++                    else { r += line[pos]; ++pos; }
++                } else { r += line[pos]; ++pos; }
++            }
++            return r;
++        }
++        return "";
++    };
++
++    auto get_int = [&](const std::string &key) -> int {
++        std::string search = "\"" + key + "\":";
++        auto pos = line.find(search);
++        if (pos == std::string::npos) return 0;
++        pos += search.size();
++        char *end = nullptr;
++        return static_cast<int>(strtol(line.c_str() + pos, &end, 10));
++    };
++
++    tc.case_id = get_str("case_id");
++    tc.action = get_str("action");
++    tc.secret_key = get_str("secret_key");
++    tc.encoded = get_str("encoded");
++    tc.expect_exception = get_expect();
++    tc.expected_public = get_str("expected_public");
++    tc.data = get_int_array("data");
++    tc.expected_data = get_int_array("expected_data");
++    tc.num_calls = get_int("num_calls");
++    
++    return tc;
++}
++
++int main()
++{
++    std::ifstream corpus("/home/cppzmq/brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: cannot open corpus file" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results("/home/cppzmq/brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        std::cerr << "ERROR: cannot open results file" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    while (std::getline(corpus, line)) {
++        if (line.empty()) continue;
++
++        TestCase tc = parse_case(line);
++
++        try {
++            if (tc.action == "curve_keypair_uniqueness") {
++#ifdef ZMQ_HAVE_CURVE
++                int n = (tc.num_calls < 2) ? 2 : tc.num_calls;
++                std::vector<std::string> secret_keys;
++                for (int i = 0; i < n; ++i) {
++                    auto keys = zmq::curve_keypair();
++                    secret_keys.push_back(keys.second);
++                }
++                std::set<std::string> unique_secrets(secret_keys.begin(), secret_keys.end());
++                bool all_unique = (unique_secrets.size() == static_cast<size_t>(n));
++                std::string s = "{\"num_calls\":" + std::to_string(n);
++                s += ",\"all_unique\":" + std::string(all_unique ? "true" : "false");
++                s += ",\"secret_key_count\":" + std::to_string(unique_secrets.size()) + "}";
++                write_result(results, tc.case_id, all_unique, 0,
++                             all_unique ? "pass" : "fail", "", "", s, "");
++#else
++                write_result(results, tc.case_id, true, 0, "pass",
++                             "", "CURVE not available",
++                             "{\"curve_available\":false}", "");
++#endif
++            }
++            else if (tc.action == "curve_public") {
++#ifdef ZMQ_HAVE_CURVE
++                std::string pk = zmq::curve_public(tc.secret_key);
++                if (!tc.expect_exception.empty()) {
++                    write_result(results, tc.case_id, false, 0, "fail",
++                                 "", "Expected exception " + tc.expect_exception,
++                                 "{\"public_key\":\"" + json_escape(pk) + "\"}", "");
++                } else {
++                    bool match = tc.expected_public.empty() || pk == tc.expected_public;
++                    std::string s = "{\"public_key\":\"" + json_escape(pk) + "\"";
++                    s += ",\"match\":" + std::string(match ? "true" : "false") + "}";
++                    write_result(results, tc.case_id, match, 0,
++                                 match ? "pass" : "fail", "", "", s, "");
++                }
++#else
++                write_result(results, tc.case_id, true, 0, "pass",
++                             "", "CURVE not available",
++                             "{\"curve_available\":false}", "");
++#endif
++            }
++            else if (tc.action == "z85_encode") {
++                std::string encoded = zmq::z85_encode(tc.data);
++                std::string s = "{\"encoded\":\"" + json_escape(encoded) + "\"";
++                s += ",\"input_size\":" + std::to_string(tc.data.size());
++                s += ",\"output_size\":" + std::to_string(encoded.size()) + "}";
++                write_result(results, tc.case_id, true, 0, "pass", "", "", s, "");
++            }
++            else if (tc.action == "z85_decode") {
++                auto decoded = zmq::z85_decode(tc.encoded);
++                if (!tc.expect_exception.empty()) {
++                    write_result(results, tc.case_id, false, 0, "fail",
++                                 "", "Expected exception " + tc.expect_exception,
++                                 "{\"decoded\":" + vec_to_json(decoded) + "}", "");
++                } else {
++                    bool match = tc.expected_data.empty() || decoded == tc.expected_data;
++                    std::string s = "{\"decoded\":" + vec_to_json(decoded) + "}";
++                    if (!tc.expected_data.empty()) {
++                        s += ",\"match\":" + std::string(match ? "true" : "false") + "}";
++                    } else {
++                        s += "}";
++                    }
++                    write_result(results, tc.case_id, match, 0,
++                                 match ? "pass" : "fail", "", "", s, "");
++                }
++            }
++            else if (tc.action == "z85_decode_encoded") {
++                // First encode the data, then decode the result
++                std::string encoded = zmq::z85_encode(tc.data);
++                auto decoded = zmq::z85_decode(encoded);
++                bool match = (decoded == tc.data);
++                std::string s = "{";
++                s += "\"input\":" + vec_to_json(tc.data) + ",";
++                s += "\"encoded\":\"" + json_escape(encoded) + "\",";
++                s += "\"decoded\":" + vec_to_json(decoded) + ",";
++                s += "\"match\":" + std::string(match ? "true" : "false");
++                s += "}";
++                write_result(results, tc.case_id, match, 0,
++                             match ? "pass" : "fail", "", "", s, "");
++            }
++            else if (tc.action == "z85_roundtrip") {
++                std::string encoded = zmq::z85_encode(tc.data);
++                auto decoded = zmq::z85_decode(encoded);
++                bool match = (decoded == tc.data);
++                std::string s = "{";
++                s += "\"input\":" + vec_to_json(tc.data) + ",";
++                s += "\"encoded\":\"" + json_escape(encoded) + "\",";
++                s += "\"decoded\":" + vec_to_json(decoded) + ",";
++                s += "\"match\":" + std::string(match ? "true" : "false");
++                s += "}";
++                write_result(results, tc.case_id, match, 0,
++                             match ? "pass" : "fail", "", "", s, "");
++            }
++            else {
++                write_result(results, tc.case_id, false, 1, "error",
++                             "", "Unknown action: " + tc.action, "", "");
++            }
++        }
++        catch (const zmq::error_t &e) {
++            bool expected = (tc.expect_exception == "zmq::error_t");
++            write_result(results, tc.case_id, expected, 0,
++                         expected ? "pass" : "fail",
++                         "zmq::error_t", e.what(), "", "");
++        }
++        catch (const std::runtime_error &e) {
++            bool expected = (tc.expect_exception == "std::runtime_error");
++            write_result(results, tc.case_id, expected, 0,
++                         expected ? "pass" : "fail",
++                         "std::runtime_error", e.what(), "", "");
++        }
++        catch (const std::exception &e) {
++            write_result(results, tc.case_id, false, 1, "error",
++                         "std::exception", e.what(), "", "");
++        }
++        catch (...) {
++            write_result(results, tc.case_id, false, 1, "error",
++                         "unknown", "Unknown exception", "", "");
++        }
++    }
++
++    results.close();
++    corpus.close();
++    return 0;
++}

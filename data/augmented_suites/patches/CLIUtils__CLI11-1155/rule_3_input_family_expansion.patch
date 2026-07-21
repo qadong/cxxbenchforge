@@ -1,0 +1,498 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -372,3 +372,9 @@
+     set_property(TEST package-config-tests PROPERTY LABELS Packaging)
+   endif()
+ endif()
++
++# BRATA harness for config round-trip testing
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness PRIVATE CLI11)
++target_include_directories(brata_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,126 @@
++#!/usr/bin/env python3
++"""Generate corpus for BRATA config round-trip harness.
++
++Tests the invariant: For any option with type_size > 1, config_to_str output
++must be parseable back via parse_from_stream, producing the same values.
++"""
++
++import json
++import os
++
++CORPUS_PATH = os.environ.get('BRATA_CORPUS_DIR', '/home/CLI11/brata_corpus')
++os.makedirs(CORPUS_PATH, exist_ok=True)
++
++
++def make_case(case_id, option_type, type_size, default_values, description=""):
++    """Create a test case for the harness."""
++    return {
++        "case_id": case_id,
++        "option_type": option_type,
++        "type_size": type_size,
++        "default_values": default_values,
++        "description": description
++    }
++
++
++cases = []
++
++# === Boundary family 1: std::array<float, 2> (original issue) ===
++cases.append(make_case(
++    "array_float_2_default", "array_float_2", 2,
++    ["-1.0", "1.0"],
++    "Original issue: std::array<float,2> with capture_default_str"
++))
++cases.append(make_case(
++    "array_float_2_negatives", "array_float_2", 2,
++    ["-5.5", "-0.001"],
++    "Array with negative values"
++))
++cases.append(make_case(
++    "array_float_2_zeros", "array_float_2", 2,
++    ["0.0", "0.0"],
++    "Array with zero values"
++))
++cases.append(make_case(
++    "array_float_2_extreme", "array_float_2", 2,
++    ["1e-10", "1e10"],
++    "Array with extreme float values"
++))
++cases.append(make_case(
++    "array_float_2_positive", "array_float_2", 2,
++    ["3.14", "2.718"],
++    "Array with positive float values"
++))
++
++# === Boundary family 2: std::array<float, 3> ===
++cases.append(make_case(
++    "array_float_3_default", "array_float_3", 3,
++    ["1.0", "2.0", "3.0"],
++    "std::array<float,3> with capture_default_str"
++))
++cases.append(make_case(
++    "array_float_3_mixed", "array_float_3", 3,
++    ["-1.0", "0.0", "1.0"],
++    "std::array<float,3> with mixed signs"
++))
++
++# === Boundary family 3: std::array<float, 4> ===
++cases.append(make_case(
++    "array_float_4_default", "array_float_4", 4,
++    ["1.0", "2.0", "3.0", "4.0"],
++    "Larger array: std::array<float,4> with capture_default_str"
++))
++
++# === Boundary family 4: std::array<int, 2> ===
++cases.append(make_case(
++    "array_int_2_default", "array_int_2", 2,
++    ["42", "100"],
++    "std::array<int,2> with capture_default_str"
++))
++cases.append(make_case(
++    "array_int_2_boundary", "array_int_2", 2,
++    ["-1", "0"],
++    "std::array<int,2> with boundary values"
++))
++
++# === Boundary family 5: std::array<int, 3> ===
++cases.append(make_case(
++    "array_int_3_default", "array_int_3", 3,
++    ["-1", "0", "1"],
++    "std::array<int,3> with boundary values"
++))
++
++# === Boundary family 6: std::array<double, 2> ===
++cases.append(make_case(
++    "array_double_2_default", "array_double_2", 2,
++    ["1.5", "2.5"],
++    "std::array<double,2> with capture_default_str"
++))
++
++# === Boundary family 7: std::pair<int, int> (type_size=2) ===
++cases.append(make_case(
++    "pair_int_int", "pair_int", 2,
++    ["10", "20"],
++    "std::pair<int,int> with capture_default_str"
++))
++
++# === Boundary family 8: std::vector<int> with expected() ===
++cases.append(make_case(
++    "vector_int_expected_2", "vector_int", 0,
++    ["5", "15"],
++    "std::vector<int> with expected(2) and capture_default_str"
++))
++cases.append(make_case(
++    "vector_int_expected_3", "vector_int", 0,
++    ["1", "2", "3"],
++    "std::vector<int> with expected(3) and capture_default_str"
++))
++
++
++# Write corpus
++corpus_file = os.path.join(CORPUS_PATH, 'corpus.jsonl')
++with open(corpus_file, 'w') as f:
++    for case in cases:
++        f.write(json.dumps(case) + '\n')
++
++print(f"Generated {len(cases)} test cases to {corpus_file}")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,354 @@
++// BRATA Replay Harness for config round-trip testing
++// Tests the invariant: For any option with type_size > 1, config_to_str output
++// must be parseable back via parse_from_stream, producing the same values.
++
++#include "CLI/CLI.hpp"
++#include <array>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <utility>
++
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if(static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct TestCase {
++    std::string case_id;
++    std::string option_type;
++    int type_size;
++    std::vector<std::string> default_values;
++};
++
++std::string extract_string(const std::string &json, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if(pos == std::string::npos) return "";
++    pos = json.find('"', pos + search.size());
++    if(pos == std::string::npos) return "";
++    pos++;
++    auto end = json.find('"', pos);
++    if(end == std::string::npos) return "";
++    return json.substr(pos, end - pos);
++}
++
++int extract_int(const std::string &json, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if(pos == std::string::npos) return 0;
++    pos += search.size();
++    while(pos < json.size() && json[pos] == ' ') pos++;
++    auto end = json.find_first_of(",}", pos);
++    if(end == std::string::npos) return 0;
++    return std::stoi(json.substr(pos, end - pos));
++}
++
++std::vector<std::string> extract_string_array(const std::string &json, const std::string &key) {
++    std::vector<std::string> result;
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if(pos == std::string::npos) return result;
++    pos = json.find('[', pos + search.size());
++    if(pos == std::string::npos) return result;
++    pos++;
++    while(pos < json.size() && json[pos] != ']') {
++        if(json[pos] == '"') {
++            pos++;
++            auto end = json.find('"', pos);
++            if(end == std::string::npos) break;
++            result.push_back(json.substr(pos, end - pos));
++            pos = end + 1;
++        } else {
++            pos++;
++        }
++    }
++    return result;
++}
++
++TestCase parse_case(const std::string &line) {
++    TestCase tc;
++    tc.case_id = extract_string(line, "case_id");
++    tc.option_type = extract_string(line, "option_type");
++    tc.type_size = extract_int(line, "type_size");
++    tc.default_values = extract_string_array(line, "default_values");
++    return tc;
++}
++
++void write_result(std::ostream &out, const std::string &case_id, bool ok,
++                  int exit_code, const std::string &status,
++                  const std::string &exception_type = "",
++                  const std::string &exception_msg = "",
++                  const std::string &serialized_output = "") {
++    out << "{";
++    out << "\"case_id\":\"" << json_escape(case_id) << "\",";
++    out << "\"ok\":" << (ok ? "true" : "false") << ",";
++    out << "\"exit_code\":" << exit_code << ",";
++    out << "\"status\":\"" << json_escape(status) << "\"";
++    if(!exception_type.empty()) {
++        out << ",\"exception_type\":\"" << json_escape(exception_type) << "\"";
++    }
++    if(!exception_msg.empty()) {
++        out << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++    }
++    if(!serialized_output.empty()) {
++        out << ",\"serialized_outputs\":{\"config_str\":\"" << json_escape(serialized_output) << "\"}";
++    }
++    out << "}\n";
++    out.flush();
++}
++
++template <typename T>
++int test_array_roundtrip(const TestCase &tc, std::ostream &result_out, T &arr) {
++    try {
++        for(size_t i = 0; i < arr.size() && i < tc.default_values.size(); ++i) {
++            std::istringstream iss(tc.default_values[i]);
++            typename T::value_type val;
++            iss >> val;
++            arr[i] = val;
++        }
++
++        CLI::App app{"test"};
++        auto *opt = app.add_option("-a", arr);
++        opt->capture_default_str();
++
++        app.parse(std::vector<std::string>{});
++
++        std::string config_out = app.config_to_str(true, true);
++
++        app.clear();
++        for(auto &v : arr) v = static_cast<typename T::value_type>(-999);
++        std::stringstream config_stream(config_out);
++        app.parse_from_stream(config_stream);
++
++        bool match = true;
++        for(size_t i = 0; i < tc.default_values.size() && i < arr.size(); ++i) {
++            typename T::value_type expected;
++            std::istringstream iss(tc.default_values[i]);
++            iss >> expected;
++            if(std::abs(static_cast<double>(arr[i] - expected)) > 0.001) {
++                match = false;
++                break;
++            }
++        }
++
++        write_result(result_out, tc.case_id, match, 0,
++                     match ? "pass" : "fail", "", "", config_out);
++        return match ? 0 : 1;
++    } catch(const CLI::ParseError &e) {
++        write_result(result_out, tc.case_id, false, 1, "error",
++                     "CLI::ParseError", e.what());
++        return 1;
++    } catch(const std::exception &e) {
++        write_result(result_out, tc.case_id, false, 1, "error",
++                     "std::exception", e.what());
++        return 1;
++    } catch(...) {
++        write_result(result_out, tc.case_id, false, 1, "error",
++                     "unknown", "Unknown exception");
++        return 1;
++    }
++}
++
++int test_pair_roundtrip(const TestCase &tc, std::ostream &result_out) {
++    try {
++        std::pair<int, int> val{0, 0};
++        if(tc.default_values.size() >= 1) val.first = std::stoi(tc.default_values[0]);
++        if(tc.default_values.size() >= 2) val.second = std::stoi(tc.default_values[1]);
++
++        CLI::App app{"test"};
++        auto *opt = app.add_option("-a", val);
++        opt->capture_default_str();
++
++        app.parse(std::vector<std::string>{});
++
++        std::string config_out = app.config_to_str(true, true);
++        app.clear();
++        val.first = -999;
++        val.second = -999;
++        std::stringstream config_stream(config_out);
++        app.parse_from_stream(config_stream);
++
++        int e0 = tc.default_values.empty() ? 0 : std::stoi(tc.default_values[0]);
++        int e1 = tc.default_values.size() < 2 ? 0 : std::stoi(tc.default_values[1]);
++        bool match = (val.first == e0 && val.second == e1);
++        write_result(result_out, tc.case_id, match, 0,
++                     match ? "pass" : "fail", "", "", config_out);
++        return match ? 0 : 1;
++    } catch(const CLI::ParseError &e) {
++        write_result(result_out, tc.case_id, false, 1, "error",
++                     "CLI::ParseError", e.what());
++        return 1;
++    } catch(const std::exception &e) {
++        write_result(result_out, tc.case_id, false, 1, "error",
++                     "std::exception", e.what());
++        return 1;
++    }
++}
++
++int test_vector_roundtrip(const TestCase &tc, std::ostream &result_out) {
++    try {
++        std::vector<int> vec;
++        for(const auto &v : tc.default_values) {
++            vec.push_back(std::stoi(v));
++        }
++
++        CLI::App app{"test"};
++        auto *opt = app.add_option("-a", vec);
++        opt->capture_default_str();
++        if(!tc.default_values.empty()) {
++            opt->expected(static_cast<int>(tc.default_values.size()));
++        }
++
++        app.parse(std::vector<std::string>{});
++
++        std::string config_out = app.config_to_str(true, true);
++        app.clear();
++        vec.clear();
++        std::stringstream config_stream(config_out);
++        app.parse_from_stream(config_stream);
++
++        bool match = true;
++        if(!tc.default_values.empty()) {
++            if(vec.size() != tc.default_values.size()) {
++                match = false;
++            } else {
++                for(size_t i = 0; i < vec.size(); ++i) {
++                    if(vec[i] != std::stoi(tc.default_values[i])) {
++                        match = false;
++                        break;
++                    }
++                }
++            }
++        }
++        write_result(result_out, tc.case_id, match, 0,
++                     match ? "pass" : "fail", "", "", config_out);
++        return match ? 0 : 1;
++    } catch(const CLI::ParseError &e) {
++        write_result(result_out, tc.case_id, false, 1, "error",
++                     "CLI::ParseError", e.what());
++        return 1;
++    } catch(const std::exception &e) {
++        write_result(result_out, tc.case_id, false, 1, "error",
++                     "std::exception", e.what());
++        return 1;
++    }
++}
++
++int run_test_case(const TestCase &tc, std::ostream &result_out) {
++    if(tc.option_type == "array_float_2") {
++        std::array<float, 2> arr{0.0f, 0.0f};
++        return test_array_roundtrip(tc, result_out, arr);
++    }
++    if(tc.option_type == "array_float_3") {
++        std::array<float, 3> arr{0.0f, 0.0f, 0.0f};
++        return test_array_roundtrip(tc, result_out, arr);
++    }
++    if(tc.option_type == "array_float_4") {
++        std::array<float, 4> arr{0.0f, 0.0f, 0.0f, 0.0f};
++        return test_array_roundtrip(tc, result_out, arr);
++    }
++    if(tc.option_type == "array_int_2") {
++        std::array<int, 2> arr{0, 0};
++        return test_array_roundtrip(tc, result_out, arr);
++    }
++    if(tc.option_type == "array_int_3") {
++        std::array<int, 3> arr{0, 0, 0};
++        return test_array_roundtrip(tc, result_out, arr);
++    }
++    if(tc.option_type == "array_double_2") {
++        std::array<double, 2> arr{0.0, 0.0};
++        return test_array_roundtrip(tc, result_out, arr);
++    }
++    if(tc.option_type == "pair_int") {
++        return test_pair_roundtrip(tc, result_out);
++    }
++    if(tc.option_type == "vector_int") {
++        return test_vector_roundtrip(tc, result_out);
++    }
++
++    write_result(result_out, tc.case_id, false, 1, "error",
++                 "std::runtime_error", "Unknown option_type: " + tc.option_type);
++    return 1;
++}
++
++int main(int, char *[]) {
++    const char *corpus_path = std::getenv("BRATA_CORPUS_DIR");
++    std::string corpus_file;
++    if(corpus_path) {
++        corpus_file = std::string(corpus_path) + "/corpus.jsonl";
++    } else {
++        corpus_file = "/home/CLI11/brata_corpus/corpus.jsonl";
++    }
++
++    const char *results_path_env = std::getenv("BRATA_RESULTS_DIR");
++    std::string results_file;
++    if(results_path_env) {
++        results_file = std::string(results_path_env) + "/case_results.jsonl";
++    } else {
++        results_file = "/home/CLI11/brata_results/case_results.jsonl";
++    }
++
++    std::ifstream corpus_in(corpus_file);
++    if(!corpus_in.is_open()) {
++        std::cerr << "ERROR: Cannot open corpus file: " << corpus_file << std::endl;
++        return 1;
++    }
++
++    std::string results_dir = results_file.substr(0, results_file.rfind('/'));
++    std::string mkdir_cmd = "mkdir -p " + results_dir;
++    system(mkdir_cmd.c_str());
++
++    std::ofstream results_out(results_file);
++    if(!results_out.is_open()) {
++        std::cerr << "ERROR: Cannot open results file: " << results_file << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int total = 0;
++    int passed = 0;
++    int failed = 0;
++
++    while(std::getline(corpus_in, line)) {
++        if(line.empty()) continue;
++        total++;
++        TestCase tc = parse_case(line);
++        int ret = run_test_case(tc, results_out);
++        if(ret == 0) {
++            passed++;
++        } else {
++            failed++;
++        }
++    }
++
++    results_out.close();
++
++    std::cerr << "SUMMARY: " << total << " cases, " << passed << " passed, "
++              << failed << " failed" << std::endl;
++
++    return (failed > 0) ? 1 : 0;
++}

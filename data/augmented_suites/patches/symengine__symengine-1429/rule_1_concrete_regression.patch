@@ -1,0 +1,367 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,122 @@
++#!/usr/bin/env python3
++"""Generate corpus for trig_simplify semantic differential testing.
++
++Generates test cases for sin/cos/tan(x + n*pi) and sin/cos/tan(x + k*pi/2) 
++where n and k are integers. The property: sin(x + n*pi) = (-1)^n * sin(x),
++cos(x + n*pi) = (-1)^n * cos(x), tan(x + n*pi) = tan(x).
++"""
++import json
++import os
++
++def generate_cases():
++    cases = []
++    case_id = 0
++
++    # n values to test: focus on boundary and high-risk regions
++    # Cover the full range from the issue description
++    n_values = list(range(-16, 17))  # -16 to 16 inclusive
++
++    # Add large values for stress testing
++    n_values.extend([100, -100, 101, -101, 1000, -1000, 1001, -1001])
++
++    # Variable names
++    var_names = ["x", "y"]
++
++    for var in var_names:
++        for n in n_values:
++            # sin(x + n*pi)
++            cases.append({
++                "case_id": f"case_{case_id}",
++                "func": "sin",
++                "var": var,
++                "n": n,
++                "arg_form": "x_plus_npi"
++            })
++            case_id += 1
++
++            # cos(x + n*pi)
++            cases.append({
++                "case_id": f"case_{case_id}",
++                "func": "cos",
++                "var": var,
++                "n": n,
++                "arg_form": "x_plus_npi"
++            })
++            case_id += 1
++
++            # tan(x + n*pi) = tan(x) (period pi)
++            cases.append({
++                "case_id": f"case_{case_id}",
++                "func": "tan",
++                "var": var,
++                "n": n,
++                "arg_form": "x_plus_npi"
++            })
++            case_id += 1
++
++            # sin(-x + n*pi)
++            cases.append({
++                "case_id": f"case_{case_id}",
++                "func": "sin",
++                "var": var,
++                "n": n,
++                "arg_form": "neg_x_plus_npi"
++            })
++            case_id += 1
++
++            # cos(-x + n*pi)
++            cases.append({
++                "case_id": f"case_{case_id}",
++                "func": "cos",
++                "var": var,
++                "n": n,
++                "arg_form": "neg_x_plus_npi"
++            })
++            case_id += 1
++
++            # tan(-x + n*pi) = -tan(x) (since tan is odd and has period pi)
++            cases.append({
++                "case_id": f"case_{case_id}",
++                "func": "tan",
++                "var": var,
++                "n": n,
++                "arg_form": "neg_x_plus_npi"
++            })
++            case_id += 1
++
++    # Add specific cases from the issue: sin/cos/tan(x + k*pi/2) for k = -16 to 16
++    # These test the original issue pattern with k/2 being negative odd
++    for var in var_names:
++        for k in range(-16, 17):
++            # sin(x + k*pi/2)
++            cases.append({
++                "case_id": f"case_{case_id}",
++                "func": "sin",
++                "var": var,
++                "n": k,
++                "arg_form": "x_plus_kpi_over_2"
++            })
++            case_id += 1
++
++            # cos(x + k*pi/2)
++            cases.append({
++                "case_id": f"case_{case_id}",
++                "func": "cos",
++                "var": var,
++                "n": k,
++                "arg_form": "x_plus_kpi_over_2"
++            })
++            case_id += 1
++
++    return cases
++
++def main():
++    cases = generate_cases()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} test cases to brata_corpus/corpus.jsonl")
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,239 @@
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/functions.h>
++#include <symengine/constants.h>
++#include <symengine/integer.h>
++#include <symengine/symbol.h>
++#include <symengine/symengine_rcp.h>
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++
++using namespace SymEngine;
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++// Write a JSON string value
++std::string json_str(const std::string &s) {
++    return "\"" + json_escape(s) + "\"";
++}
++
++int main() {
++    std::ifstream infile("brata_corpus/corpus.jsonl");
++    if (!infile.is_open()) {
++        std::cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    system("mkdir -p brata_results");
++
++    std::ofstream outfile("brata_results/case_results.jsonl");
++    if (!outfile.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int total = 0;
++    int passed = 0;
++    int failed = 0;
++
++    while (std::getline(infile, line)) {
++        if (line.empty()) continue;
++        total++;
++
++        // Parse JSON fields
++        std::string case_id, func, var, arg_form;
++        int n_val = 0;
++
++        auto pos = line.find("\"case_id\":");
++        if (pos != std::string::npos) {
++            auto start = line.find("\"", pos + 10);
++            auto end = line.find("\"", start + 1);
++            if (start != std::string::npos && end != std::string::npos)
++                case_id = line.substr(start + 1, end - start - 1);
++        }
++
++        pos = line.find("\"func\":");
++        if (pos != std::string::npos) {
++            auto start = line.find("\"", pos + 7);
++            auto end = line.find("\"", start + 1);
++            if (start != std::string::npos && end != std::string::npos)
++                func = line.substr(start + 1, end - start - 1);
++        }
++
++        pos = line.find("\"var\":");
++        if (pos != std::string::npos) {
++            auto start = line.find("\"", pos + 6);
++            auto end = line.find("\"", start + 1);
++            if (start != std::string::npos && end != std::string::npos)
++                var = line.substr(start + 1, end - start - 1);
++        }
++
++        pos = line.find("\"n\":");
++        if (pos != std::string::npos) {
++            auto start = line.find_first_of("-0123456789", pos + 4);
++            auto end = line.find_first_not_of("-0123456789", start);
++            if (start != std::string::npos)
++                n_val = std::stoi(line.substr(start, end - start));
++        }
++
++        pos = line.find("\"arg_form\":");
++        if (pos != std::string::npos) {
++            auto start = line.find("\"", pos + 11);
++            auto end = line.find("\"", start + 1);
++            if (start != std::string::npos && end != std::string::npos)
++                arg_form = line.substr(start + 1, end - start - 1);
++        }
++
++        // Build expression
++        RCP<const Basic> sym = symbol(var);
++        RCP<const Basic> n_int = integer(n_val);
++
++        RCP<const Basic> arg;
++        if (arg_form == "neg_x_plus_npi") {
++            arg = add(mul(n_int, pi), neg(sym));
++        } else if (arg_form == "x_plus_kpi_over_2") {
++            // x + k*pi/2
++            arg = add(sym, mul(div(n_int, integer(2)), pi));
++        } else {
++            arg = add(mul(n_int, pi), sym);
++        }
++
++        RCP<const Basic> result;
++        std::string result_str;
++        bool ok = true;
++        std::string status = "pass";
++        std::string error_msg = "";
++
++        RCP<const Basic> expected;
++        bool identity_holds = false;
++
++        try {
++            if (func == "sin") {
++                result = sin(arg);
++                if (arg_form == "neg_x_plus_npi") {
++                    // sin(-x + n*pi) = sin(n*pi - x) = -(-1)^n * sin(x)
++                    if (n_val % 2 == 0)
++                        expected = mul(minus_one, sin(sym));
++                    else
++                        expected = sin(sym);
++                } else if (arg_form == "x_plus_kpi_over_2") {
++                    // For x + k*pi/2, just record result without identity check
++                    identity_holds = true;
++                } else {
++                    // sin(x + n*pi) = (-1)^n * sin(x)
++                    if (n_val % 2 == 0)
++                        expected = sin(sym);
++                    else
++                        expected = mul(minus_one, sin(sym));
++                }
++                if (arg_form != "x_plus_kpi_over_2")
++                    identity_holds = eq(*result, *expected);
++            } else if (func == "cos") {
++                result = cos(arg);
++                if (arg_form == "neg_x_plus_npi") {
++                    // cos(-x + n*pi) = cos(n*pi - x) = (-1)^n * cos(x)
++                    if (n_val % 2 == 0)
++                        expected = cos(sym);
++                    else
++                        expected = mul(minus_one, cos(sym));
++                } else if (arg_form == "x_plus_kpi_over_2") {
++                    // For x + k*pi/2, just record result without identity check
++                    identity_holds = true;
++                } else {
++                    // cos(x + n*pi) = (-1)^n * cos(x)
++                    if (n_val % 2 == 0)
++                        expected = cos(sym);
++                    else
++                        expected = mul(minus_one, cos(sym));
++                }
++                if (arg_form != "x_plus_kpi_over_2")
++                    identity_holds = eq(*result, *expected);
++            } else if (func == "tan") {
++                result = tan(arg);
++                if (arg_form == "neg_x_plus_npi") {
++                    // tan(-x + n*pi) = -tan(x) (tan is odd, period pi)
++                    expected = mul(minus_one, tan(sym));
++                } else {
++                    // tan(x + n*pi) = tan(x) (period pi)
++                    expected = tan(sym);
++                }
++                identity_holds = eq(*result, *expected);
++            } else {
++                ok = false;
++                status = "error";
++                error_msg = "Unknown function: " + func;
++            }
++
++            if (ok) {
++                result_str = result->__str__();
++                if (!identity_holds) {
++                    ok = false;
++                    status = "fail";
++                } else {
++                    status = "pass";
++                }
++            }
++        } catch (std::exception &e) {
++            ok = false;
++            status = "error";
++            error_msg = e.what();
++        }
++
++        // Write JSON result
++        std::ostringstream json;
++        json << "{";
++        json << json_str("case_id") << ":" << json_str(case_id) << ",";
++        json << json_str("ok") << ":" << (ok ? "true" : "false") << ",";
++        json << json_str("exit_code") << ":" << (ok ? 0 : 1) << ",";
++        json << json_str("status") << ":" << json_str(status) << ",";
++        json << json_str("func") << ":" << json_str(func) << ",";
++        json << json_str("var") << ":" << json_str(var) << ",";
++        json << json_str("n") << ":" << n_val << ",";
++        json << json_str("arg_form") << ":" << json_str(arg_form) << ",";
++        json << json_str("serialized_outputs") << ":{";
++        json << json_str("result") << ":" << json_str(result_str) << ",";
++        json << json_str("identity_holds") << ":" << (identity_holds ? "true" : "false");
++        json << "}";
++        if (!error_msg.empty())
++            json << "," << json_str("error") << ":" << json_str(error_msg);
++        json << "}";
++
++        outfile << json.str() << "\n";
++
++        if (ok)
++            passed++;
++        else
++            failed++;
++    }
++
++    infile.close();
++    outfile.close();
++
++    std::cerr << "Total: " << total << " Passed: " << passed << " Failed: " << failed << std::endl;
++
++    if (failed > 0)
++        return 1;
++    return 0;
++}

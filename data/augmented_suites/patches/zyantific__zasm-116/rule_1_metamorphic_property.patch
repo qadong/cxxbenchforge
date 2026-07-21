@@ -1,0 +1,536 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -551,3 +551,16 @@
+ 	)
+ 
+ endif()
++
++# Target: brata_harness
++add_executable(brata_harness
++    "tests/brata_replay_harness.cpp"
++)
++target_link_libraries(brata_harness PRIVATE
++    zasm::common
++    zasm::zasm
++)
++target_include_directories(brata_harness PRIVATE
++    include
++)
++
+--- a/cmake.toml
++++ b/cmake.toml
+@@ -203,3 +203,12 @@
+ condition = "tests"
+ name = "tests"
+ command = "$<TARGET_FILE:zasm_tests>"
++
++[target.brata_harness]
++type = "executable"
++sources = ["tests/brata_replay_harness.cpp"]
++link-libraries = [
++    "zasm::common",
++    "zasm::zasm",
++]
++include-directories = ["include"]
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,146 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for zasm serializer convergence test.
++
++Generates programs where forward jumps change encoding size (far->short)
++after label binding, with align directives that can compensate drift to zero.
++This targets the bug where the serializer loop terminates prematurely when
++drift=0 but needsExtraPass is still true.
++"""
++
++import json
++import os
++import sys
++
++
++def gen_case(case_id, mode, nop_count, align_val, extra_jumps=0, extra_aligns=None):
++    """Generate a program case description.
++
++    The core pattern:
++        jmp label       ; forward jump, initially 5 bytes (far)
++        nop * nop_count ; padding
++        align(align_val); optional alignment
++        bind(label)     ; label bound here
++        int3            ; target instruction
++        align(align_val); optional alignment after target
++
++    When the label is bound, the jmp can become short (2 bytes).
++    The align operations may compensate the drift to zero.
++    """
++    if extra_aligns is None:
++        extra_aligns = []
++    
++    case = {
++        "case_id": case_id,
++        "mode": mode,
++        "nop_count": nop_count,
++        "align_val": align_val,
++        "extra_jumps": extra_jumps,
++        "extra_aligns": extra_aligns,
++    }
++    return case
++
++
++def generate_corpus():
++    cases = []
++    case_id = 0
++
++    # === Core scenario from the issue ===
++    # Forward jmp that shrinks from 5 to 2 bytes, with align compensating drift
++    for mode in ["I386", "AMD64"]:
++        for nops in [100, 110, 120, 124, 126]:
++            for align in [8, 10, 16, 32]:
++                cases.append(gen_case(f"case_{case_id}", mode, nops, align))
++                case_id += 1
++
++    # === Boundary: exactly at the short jump limit (127 bytes forward) ===
++    for mode in ["I386", "AMD64"]:
++        for nops in [124, 125, 126, 127]:
++            cases.append(gen_case(f"case_{case_id}", mode, nops, 1))
++            case_id += 1
++
++    # === Boundary: align exactly compensates drift ===
++    # jmp goes from 5 to 2 bytes => drift = 3
++    # align of size 3 would compensate exactly
++    for mode in ["I386", "AMD64"]:
++        for nops in [100, 110, 120]:
++            cases.append(gen_case(f"case_{case_id}", mode, nops, 3))
++            case_id += 1
++
++    # === Multiple jumps ===
++    for mode in ["I386", "AMD64"]:
++        for nops in [100, 110]:
++            for align in [8, 16]:
++                cases.append(gen_case(f"case_{case_id}", mode, nops, align, extra_jumps=1))
++                case_id += 1
++                cases.append(gen_case(f"case_{case_id}", mode, nops, align, extra_jumps=2))
++                case_id += 1
++
++    # === Align before and after ===
++    for mode in ["I386", "AMD64"]:
++        for nops in [100, 110]:
++            for align in [4, 8, 16]:
++                cases.append(gen_case(f"case_{case_id}", mode, nops, align, extra_aligns=[align]))
++                case_id += 1
++
++    # === Edge: very small nop count (jump stays far/rel32) ===
++    for mode in ["I386", "AMD64"]:
++        for nops in [0, 1, 2, 5, 10]:
++            for align in [1, 2, 4, 8]:
++                cases.append(gen_case(f"case_{case_id}", mode, nops, align))
++                case_id += 1
++
++    # === Edge: large align values ===
++    for mode in ["I386", "AMD64"]:
++        for nops in [100, 120]:
++            for align in [64, 128, 256]:
++                cases.append(gen_case(f"case_{case_id}", mode, nops, align))
++                case_id += 1
++
++    # === rel8/rel32 boundary: nop count that makes jump oscillate ===
++    # With 128 nops, the jump in pass 2 is rel8 (fits), but in pass 3
++    # the target shifts and it might need rel32
++    for mode in ["I386", "AMD64"]:
++        for nops in [128, 129, 130, 131, 132]:
++            cases.append(gen_case(f"case_{case_id}", mode, nops, 1))
++            case_id += 1
++
++    # === Multiple align operations that create complex drift patterns ===
++    for mode in ["I386", "AMD64"]:
++        for nops in [100, 110]:
++            for align1 in [4, 8]:
++                for align2 in [8, 16]:
++                    cases.append(gen_case(f"case_{case_id}", mode, nops, align1, extra_aligns=[align2]))
++                    case_id += 1
++
++    # === No align at all (pure jump size change) ===
++    for mode in ["I386", "AMD64"]:
++        for nops in [100, 110, 120, 126]:
++            cases.append(gen_case(f"case_{case_id}", mode, nops, 1))
++            case_id += 1
++
++    # === Align that creates drift in opposite direction ===
++    # Align BEFORE the jump target that shrinks when jump shrinks
++    for mode in ["I386", "AMD64"]:
++        for nops in [100, 110]:
++            for align in [8, 16, 32]:
++                cases.append(gen_case(f"case_{case_id}", mode, nops, align, extra_aligns=[align, align]))
++                case_id += 1
++
++    return cases
++
++
++def main():
++    out_dir = os.environ.get("BRATA_CORPUS_DIR", "/home/zasm/brata_corpus")
++    os.makedirs(out_dir, exist_ok=True)
++    out_path = os.path.join(out_dir, "corpus.jsonl")
++
++    cases = generate_corpus()
++    with open(out_path, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    
++    print(f"Generated {len(cases)} cases to {out_path}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_replay_harness.cpp
++++ b/tests/brata_replay_harness.cpp
+@@ -0,0 +1,350 @@
++/**
++ * BRATA replay harness for zasm serializer convergence test.
++ *
++ * Reads corpus.jsonl, builds programs with forward jumps and align directives,
++ * serializes them, and checks label addresses for correctness.
++ *
++ * The key invariant: after serialization, all label addresses must be correct
++ * regardless of whether drift happened to be zeroed by align operations.
++ * Specifically, a jump that was initially encoded as 5 bytes (far) and later
++ * shortened to 2 bytes (short) must have its target address correctly updated.
++ */
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include <zasm/zasm.hpp>
++
++// Simple JSON string escape for safe JSON output.
++static std::string json_escape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b";  break;
++            case '\f': out += "\\f";  break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok = false;
++    int exit_code = 0;
++    std::string status = "error";
++    std::string error_msg;
++    std::vector<std::int64_t> label_addresses;
++    std::size_t code_size = 0;
++    std::vector<int> code_bytes;
++};
++static std::string result_to_json(const CaseResult& r) {
++    std::ostringstream oss;
++    oss << "{";
++    oss << "\"case_id\":\"" << json_escape(r.case_id) << "\",";
++    oss << "\"ok\":" << (r.ok ? "true" : "false") << ",";
++    oss << "\"exit_code\":" << r.exit_code << ",";
++    oss << "\"status\":\"" << json_escape(r.status) << "\"";
++    if (!r.error_msg.empty()) {
++        oss << ",\"error_msg\":\"" << json_escape(r.error_msg) << "\"";
++    }
++    if (!r.label_addresses.empty()) {
++        oss << ",\"label_addresses\":[";
++        for (std::size_t i = 0; i < r.label_addresses.size(); ++i) {
++            if (i > 0) oss << ",";
++            oss << r.label_addresses[i];
++        }
++        oss << "]";
++    }
++    oss << ",\"code_size\":" << r.code_size;
++    if (!r.code_bytes.empty()) {
++        oss << ",\"code_bytes\":[";
++        for (std::size_t i = 0; i < r.code_bytes.size(); ++i) {
++            if (i > 0) oss << ",";
++            oss << r.code_bytes[i];
++        }
++        oss << "]";
++    }
++    oss << "}";
++    return oss.str();
++}
++
++
++
++struct ProgramCase {
++    std::string case_id;
++    std::string mode; // "I386" or "AMD64"
++    int nop_count = 0;
++    int align_val = 1;
++    int extra_jumps = 0;
++    std::vector<int> extra_aligns;
++};
++
++static ProgramCase parse_case(const std::string& line) {
++    ProgramCase pc;
++    // Simple JSON parsing - find fields by key
++    auto find_str = [&](const std::string& key) -> std::string {
++        auto pos = line.find("\"" + key + "\"");
++        if (pos == std::string::npos) return "";
++        pos = line.find(':', pos);
++        if (pos == std::string::npos) return "";
++        pos = line.find('"', pos);
++        if (pos == std::string::npos) return "";
++        auto start = pos + 1;
++        auto end = line.find('"', start);
++        if (end == std::string::npos) return "";
++        return line.substr(start, end - start);
++    };
++    auto find_int = [&](const std::string& key) -> int {
++        auto pos = line.find("\"" + key + "\"");
++        if (pos == std::string::npos) return 0;
++        pos = line.find(':', pos);
++        if (pos == std::string::npos) return 0;
++        pos = line.find_first_of("0123456789-", pos);
++        if (pos == std::string::npos) return 0;
++        char* end = nullptr;
++        return static_cast<int>(std::strtol(line.c_str() + pos, &end, 10));
++    };
++
++    pc.case_id = find_str("case_id");
++    pc.mode = find_str("mode");
++    pc.nop_count = find_int("nop_count");
++    pc.align_val = find_int("align_val");
++    pc.extra_jumps = find_int("extra_jumps");
++
++    // Parse extra_aligns array
++    auto pos = line.find("\"extra_aligns\"");
++    if (pos != std::string::npos) {
++        pos = line.find('[', pos);
++        if (pos != std::string::npos) {
++            auto end = line.find(']', pos);
++            if (end != std::string::npos) {
++                auto arr_str = line.substr(pos + 1, end - pos - 1);
++                std::istringstream iss(arr_str);
++                std::string token;
++                while (std::getline(iss, token, ',')) {
++                    char* endp = nullptr;
++                    int val = static_cast<int>(std::strtol(token.c_str(), &endp, 10));
++                    pc.extra_aligns.push_back(val);
++                }
++            }
++        }
++    }
++
++    return pc;
++}
++
++static CaseResult run_case(const ProgramCase& pc) {
++    CaseResult result;
++    result.case_id = pc.case_id;
++
++    try {
++        zasm::MachineMode mode = (pc.mode == "AMD64") ? zasm::MachineMode::AMD64 : zasm::MachineMode::I386;
++        zasm::Program program(mode);
++        zasm::x86::Assembler assembler(program);
++
++        // Create labels
++        auto label = assembler.createLabel();
++        std::vector<zasm::Label> extra_labels;
++        for (int i = 0; i < pc.extra_jumps; ++i) {
++            extra_labels.push_back(assembler.createLabel());
++        }
++
++        // Forward jump to label (initially far/5 bytes, becomes short/2 bytes after binding)
++        auto err = assembler.jmp(label);
++        if (err != zasm::Error::None) {
++            result.status = "fail";
++            result.error_msg = "jmp(label) failed: " + std::string(zasm::getErrorName(err));
++            return result;
++        }
++
++        // Extra forward jumps
++        for (int i = 0; i < pc.extra_jumps && i < static_cast<int>(extra_labels.size()); ++i) {
++            err = assembler.jmp(extra_labels[i]);
++            if (err != zasm::Error::None) {
++                result.status = "fail";
++                result.error_msg = "extra jmp failed: " + std::string(zasm::getErrorName(err));
++                return result;
++            }
++        }
++
++        // NOP padding
++        for (int i = 0; i < pc.nop_count; ++i) {
++            err = assembler.nop();
++            if (err != zasm::Error::None) {
++                result.status = "fail";
++                result.error_msg = "nop failed: " + std::string(zasm::getErrorName(err));
++                return result;
++            }
++        }
++
++        // Align before label (if align_val > 1)
++        if (pc.align_val > 1) {
++            err = assembler.align(zasm::Align::Type::Code, pc.align_val);
++            if (err != zasm::Error::None) {
++                result.status = "fail";
++                result.error_msg = "align before label failed: " + std::string(zasm::getErrorName(err));
++                return result;
++            }
++        }
++
++        // Bind label
++        err = assembler.bind(label);
++        if (err != zasm::Error::None) {
++            result.status = "fail";
++            result.error_msg = "bind(label) failed: " + std::string(zasm::getErrorName(err));
++            return result;
++        }
++
++        // Bind extra labels
++        for (int i = 0; i < pc.extra_jumps && i < static_cast<int>(extra_labels.size()); ++i) {
++            err = assembler.bind(extra_labels[i]);
++            if (err != zasm::Error::None) {
++                result.status = "fail";
++                result.error_msg = "bind(extra_label) failed: " + std::string(zasm::getErrorName(err));
++                return result;
++            }
++        }
++
++        // Target instruction
++        err = assembler.int3();
++        if (err != zasm::Error::None) {
++            result.status = "fail";
++            result.error_msg = "int3 failed: " + std::string(zasm::getErrorName(err));
++            return result;
++        }
++
++        // Extra aligns after target
++        for (int align_val : pc.extra_aligns) {
++            err = assembler.align(zasm::Align::Type::Code, align_val);
++            if (err != zasm::Error::None) {
++                result.status = "fail";
++                result.error_msg = "extra align failed: " + std::string(zasm::getErrorName(err));
++                return result;
++            }
++        }
++
++        // Serialize
++        zasm::Serializer serializer;
++        err = serializer.serialize(program, 0x0000000000401000);
++        if (err != zasm::Error::None) {
++            result.status = "fail";
++            result.error_msg = "serialize failed: " + std::string(zasm::getErrorName(err));
++            return result;
++        }
++
++        // Collect label addresses
++        result.label_addresses.push_back(serializer.getLabelAddress(label.getId()));
++        for (auto& lbl : extra_labels) {
++            result.label_addresses.push_back(serializer.getLabelAddress(lbl.getId()));
++        }
++
++        result.code_size = serializer.getCodeSize();
++
++        // Collect code bytes for richer comparison
++        const auto* code = serializer.getCode();
++        if (code != nullptr) {
++            result.code_bytes.reserve(result.code_size);
++            for (std::size_t i = 0; i < result.code_size; ++i) {
++                result.code_bytes.push_back(static_cast<int>(code[i]));
++            }
++        }
++
++        result.ok = true;
++        result.status = "pass";
++        result.exit_code = 0;
++
++    } catch (const std::exception& e) {
++        result.status = "error";
++        result.error_msg = "exception: " + std::string(e.what());
++        result.exit_code = 1;
++    } catch (...) {
++        result.status = "error";
++        result.error_msg = "unknown exception";
++        result.exit_code = 1;
++    }
++
++    return result;
++}
++
++int main(int argc, char** argv) {
++    const char* corpus_path = std::getenv("BRATA_CORPUS_PATH");
++    if (!corpus_path) {
++        corpus_path = "/home/zasm/brata_corpus/corpus.jsonl";
++    }
++
++    const char* results_path = std::getenv("BRATA_RESULTS_PATH");
++    if (!results_path) {
++        results_path = "/home/zasm/brata_results/case_results.jsonl";
++    }
++
++    std::ifstream corpus_file(corpus_path);
++    if (!corpus_file.is_open()) {
++        std::cerr << "ERROR: Cannot open corpus: " << corpus_path << std::endl;
++        return 1;
++    }
++
++    // Ensure results directory exists
++    std::string results_dir(results_path);
++    auto slash_pos = results_dir.rfind('/');
++    if (slash_pos != std::string::npos) {
++        results_dir = results_dir.substr(0, slash_pos);
++        std::string mkdir_cmd = "mkdir -p " + results_dir;
++        std::system(mkdir_cmd.c_str());
++    }
++
++    std::ofstream results_file(results_path);
++    if (!results_file.is_open()) {
++        std::cerr << "ERROR: Cannot open results file: " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int total = 0;
++    int passed = 0;
++    int failed = 0;
++
++    while (std::getline(corpus_file, line)) {
++        if (line.empty() || line[0] == '#') continue;
++
++        auto pc = parse_case(line);
++        auto result = run_case(pc);
++
++        results_file << result_to_json(result) << "\n";
++
++        total++;
++        if (result.ok) {
++            passed++;
++        } else {
++            failed++;
++        }
++    }
++
++    results_file.close();
++    corpus_file.close();
++
++    std::cerr << "BRATA replay complete: " << total << " total, "
++              << passed << " passed, " << failed << " failed." << std::endl;
++
++    return failed > 0 ? 1 : 0;
++}

@@ -1,0 +1,480 @@
+--- a/tests/brata_analyze.py
++++ b/tests/brata_analyze.py
+@@ -0,0 +1,28 @@
++#!/usr/bin/env python3
++"""Analyze case_results.jsonl to understand failures."""
++import json
++import sys
++
++try:
++    with open("/home/symengine/brata_results/case_results.jsonl") as f:
++        lines = f.readlines()
++except FileNotFoundError:
++    print("No results file found")
++    sys.exit(1)
++
++fails = []
++passes = []
++for line in lines:
++    d = json.loads(line)
++    if d.get("status") == "fail":
++        fails.append(d)
++    elif d.get("status") == "pass":
++        passes.append(d)
++
++print(f"Total: {len(lines)}, Pass: {len(passes)}, Fail: {len(fails)}")
++
++# Show first 30 failures
++for d in fails[:30]:
++    result = d.get("serialized_outputs", {}).get("result", "?")
++    expected = d.get("serialized_outputs", {}).get("expected", "?")
++    print(f"  {d['case_id']}: got '{result}', expected '{expected}'")
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,152 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for trig_simplify semantic differential evaluation.
++
++Generation mode: type_driven with input_family_expansion strategy.
++We generate arguments of the form sin(x + k*pi/2), cos(x + k*pi/2),
++sin(-x + k*pi/2), cos(-x + k*pi/2) for a range of integer k values,
++with heavy bias toward negative odd k (the known failure region).
++
++The oracle compares the string representation of the simplified expression
++against the expected simplified form based on the identity:
++  sin(x + n*pi) = (-1)^n * sin(x)
++  cos(x + n*pi) = (-1)^n * cos(x)
++"""
++
++import json
++import math
++
++def generate_cases():
++    cases = []
++    case_id = 0
++
++    # Key boundary families:
++    # 1. Negative odd k values (the known bug: k/2 is negative odd integer)
++    # 2. Negative even k values
++    # 3. Positive odd k values
++    # 4. Positive even k values
++    # 5. Zero
++    # 6. Large magnitude values
++    # 7. Edge: k = -1, -3, -5, -7 (directly from issue)
++    # 8. Edge: k = 1, 3, 5, 7 (positive counterparts)
++
++    # The argument is: x + k*pi/2
++    # For sin/cos, the simplification depends on k mod 4 (period = 2 for pi-periodic)
++    # sin(x + k*pi/2) where k is integer:
++    #   k % 4 == 0: sin(x)
++    #   k % 4 == 1: cos(x)
++    #   k % 4 == 2: -sin(x)
++    #   k % 4 == 3: -cos(x)
++    # cos(x + k*pi/2):
++    #   k % 4 == 0: cos(x)
++    #   k % 4 == 1: -sin(x)
++    #   k % 4 == 2: -cos(x)
++    #   k % 4 == 3: sin(x)
++
++    # For sin(-x + k*pi/2) = sin(-(x - k*pi/2)):
++    #   sin(-x + k*pi/2) = -sin(x - k*pi/2)
++    #   = -sin(x + (-k)*pi/2)
++    # So we can use the same rules with -k
++
++    # For cos(-x + k*pi/2):
++    #   cos(-x + k*pi/2) = cos(x - k*pi/2) = cos(x + (-k)*pi/2)
++
++    # Generate for a wide range of k values
++    k_values = list(range(-20, 21))  # -20 to 20
++
++    # Add extra large magnitude values
++    k_values.extend([-50, -51, 50, 51, -100, -101, 100, 101])
++
++    # Remove duplicates while preserving order
++    seen = set()
++    k_values_unique = []
++    for k in k_values:
++        if k not in seen:
++            seen.add(k)
++            k_values_unique.append(k)
++
++    for k in k_values_unique:
++        # sin(x + k*pi/2)
++        cases.append({
++            "case_id": f"sin_x_plus_{k}pi2",
++            "expr_type": "sin",
++            "var": "x",
++            "k": k,
++            "op": "plus"
++        })
++
++        # sin(-x + k*pi/2)
++        cases.append({
++            "case_id": f"sin_negx_plus_{k}pi2",
++            "expr_type": "sin",
++            "var": "-x",
++            "k": k,
++            "op": "plus"
++        })
++
++        # cos(x + k*pi/2)
++        cases.append({
++            "case_id": f"cos_x_plus_{k}pi2",
++            "expr_type": "cos",
++            "var": "x",
++            "k": k,
++            "op": "plus"
++        })
++
++        # cos(-x + k*pi/2)
++        cases.append({
++            "case_id": f"cos_negx_plus_{k}pi2",
++            "expr_type": "cos",
++            "var": "-x",
++            "k": k,
++            "op": "plus"
++        })
++
++    # Also add cases with x - k*pi/2 (equivalent to x + (-k)*pi/2 but different input form)
++    for k in k_values_unique[:30]:  # subset for variety
++        if k != 0:
++            cases.append({
++                "case_id": f"sin_x_minus_{k}pi2",
++                "expr_type": "sin",
++                "var": "x",
++                "k": k,
++                "op": "minus"
++            })
++            cases.append({
++                "case_id": f"cos_x_minus_{k}pi2",
++                "expr_type": "cos",
++                "var": "x",
++                "k": k,
++                "op": "minus"
++            })
++
++    # Add cases with different variable names to ensure generalization
++    for var in ["y", "z", "a"]:
++        for k in [-7, -5, -3, -1, 0, 1, 3, 5, 7]:
++            cases.append({
++                "case_id": f"sin_{var}_plus_{k}pi2",
++                "expr_type": "sin",
++                "var": var,
++                "k": k,
++                "op": "plus"
++            })
++            cases.append({
++                "case_id": f"cos_{var}_plus_{k}pi2",
++                "expr_type": "cos",
++                "var": var,
++                "k": k,
++                "op": "plus"
++            })
++
++    return cases
++
++
++def main():
++    cases = generate_cases()
++    with open("/home/symengine/brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} corpus cases")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_replay.cpp
++++ b/tests/brata_replay.cpp
+@@ -0,0 +1,291 @@
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/functions.h>
++#include <symengine/constants.h>
++#include <symengine/integer.h>
++#include <symengine/symbol.h>
++#include <symengine/printer.h>
++
++#include <iostream>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++
++using namespace SymEngine;
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s) {
++    std::ostringstream out;
++    for (char c : s) {
++        switch (c) {
++            case '"': out << "\\\""; break;
++            case '\\': out << "\\\\"; break;
++            case '\b': out << "\\b"; break;
++            case '\f': out << "\\f"; break;
++            case '\n': out << "\\n"; break;
++            case '\r': out << "\\r"; break;
++            case '\t': out << "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    out << "\\u" << std::hex << (int)(unsigned char)c << std::dec;
++                } else {
++                    out << c;
++                }
++        }
++    }
++    return out.str();
++}
++
++// Simplify a trig expression string by applying:
++//   sin(-x) -> -sin(x)
++//   cos(-x) -> cos(x)
++//   -sin(-x) -> sin(x)
++//   -cos(-x) -> -cos(x)
++std::string simplify_neg_var(const std::string &expr) {
++    // Pattern: "sin(-x)" -> "-sin(x)"
++    if (expr == "sin(-x)") return "-sin(x)";
++    if (expr == "cos(-x)") return "cos(x)";
++    if (expr == "-sin(-x)") return "sin(x)";
++    if (expr == "-cos(-x)") return "-cos(x)";
++    // Also handle other variables: sin(-y), cos(-y), etc.
++    // Pattern: "sin(-X)" where X is a single letter
++    if (expr.size() >= 6 && expr.substr(0, 4) == "sin(" && expr[expr.size()-1] == ')') {
++        std::string inner = expr.substr(4, expr.size()-5);
++        if (inner.size() >= 2 && inner[0] == '-') {
++            std::string var = inner.substr(1);
++            return "-sin(" + var + ")";
++        }
++    }
++    if (expr.size() >= 6 && expr.substr(0, 4) == "cos(" && expr[expr.size()-1] == ')') {
++        std::string inner = expr.substr(4, expr.size()-5);
++        if (inner.size() >= 2 && inner[0] == '-') {
++            std::string var = inner.substr(1);
++            return "cos(" + var + ")";
++        }
++    }
++    // Pattern: "-sin(-X)" -> "sin(X)"
++    if (expr.size() >= 7 && expr.substr(0, 5) == "-sin(" && expr[expr.size()-1] == ')') {
++        std::string inner = expr.substr(5, expr.size()-6);
++        if (inner.size() >= 2 && inner[0] == '-') {
++            std::string var = inner.substr(1);
++            return "sin(" + var + ")";
++        }
++    }
++    // Pattern: "-cos(-X)" -> "-cos(X)"
++    if (expr.size() >= 7 && expr.substr(0, 5) == "-cos(" && expr[expr.size()-1] == ')') {
++        std::string inner = expr.substr(5, expr.size()-6);
++        if (inner.size() >= 2 && inner[0] == '-') {
++            std::string var = inner.substr(1);
++            return "-cos(" + var + ")";
++        }
++    }
++    return expr;
++}
++
++// Compute expected simplification for sin(var + k*pi/2) or cos(var + k*pi/2)
++// where var is a variable name (possibly negated like "-x").
++// The identity: sin(x + n*pi) = (-1)^n * sin(x), cos(x + n*pi) = (-1)^n * cos(x)
++// For k*pi/2, we look at k mod 4:
++//   k % 4 == 0: sin(var), cos(var)
++//   k % 4 == 1: cos(var), -sin(var)
++//   k % 4 == 2: -sin(var), -cos(var)
++//   k % 4 == 3: -cos(var), sin(var)
++//
++// For the "minus" case (k*pi/2 - var), the expression is -(var - k*pi/2) = -(var + (-k)*pi/2).
++// So sin(k*pi/2 - var) = -sin(var + (-k)*pi/2) and cos(k*pi/2 - var) = cos(var + (-k)*pi/2).
++std::string expected_simplification(const std::string &expr_type, const std::string &var, int k, const std::string &op) {
++    int effective_k = k;
++    if (op == "minus") {
++        effective_k = -k;
++    }
++
++    int mod = ((effective_k % 4) + 4) % 4;  // handle negative k
++    std::string result;
++
++    if (expr_type == "sin") {
++        switch (mod) {
++            case 0: result = "sin(" + var + ")"; break;
++            case 1: result = "cos(" + var + ")"; break;
++            case 2: result = "-sin(" + var + ")"; break;
++            case 3: result = "-cos(" + var + ")"; break;
++        }
++    } else {  // cos
++        switch (mod) {
++            case 0: result = "cos(" + var + ")"; break;
++            case 1: result = "-sin(" + var + ")"; break;
++            case 2: result = "-cos(" + var + ")"; break;
++            case 3: result = "sin(" + var + ")"; break;
++        }
++    }
++
++    // For the "minus" case with sin, we need to negate the result
++    // because sin(k*pi/2 - var) = -sin(var + (-k)*pi/2)
++    if (op == "minus" && expr_type == "sin") {
++        if (result[0] == '-') {
++            result = result.substr(1);
++        } else {
++            result = "-" + result;
++        }
++    }
++
++    // Simplify negated variable: sin(-x) -> -sin(x), cos(-x) -> cos(x), etc.
++    result = simplify_neg_var(result);
++
++    return result;
++}
++
++int main() {
++    std::ifstream infile("/home/symengine/brata_corpus/corpus.jsonl");
++    if (!infile.is_open()) {
++        std::cerr << "ERROR: Could not open corpus file" << std::endl;
++        return 1;
++    }
++
++    std::ofstream outfile("/home/symengine/brata_results/case_results.jsonl");
++    if (!outfile.is_open()) {
++        std::cerr << "ERROR: Could not open results file" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_count = 0;
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++
++    RCP<const Basic> pi_const = pi;
++    RCP<const Basic> two = integer(2);
++
++    while (std::getline(infile, line)) {
++        if (line.empty()) continue;
++
++        case_count++;
++
++        // Parse JSON manually (simple approach)
++        std::string case_id, expr_type, var, op;
++        int k = 0;
++
++        // Very simple JSON field extraction
++        auto extract_str = [&](const std::string &key) -> std::string {
++            auto pos = line.find("\"" + key + "\"");
++            if (pos == std::string::npos) return "";
++            pos = line.find(":", pos);
++            if (pos == std::string::npos) return "";
++            pos = line.find("\"", pos);
++            if (pos == std::string::npos) return "";
++            auto start = pos + 1;
++            auto end = line.find("\"", start);
++            if (end == std::string::npos) return "";
++            return line.substr(start, end - start);
++        };
++
++        auto extract_int = [&](const std::string &key) -> int {
++            auto pos = line.find("\"" + key + "\"");
++            if (pos == std::string::npos) return 0;
++            pos = line.find(":", pos);
++            if (pos == std::string::npos) return 0;
++            pos++; while (pos < line.size() && line[pos] == ' ') pos++;
++            auto end = pos;
++            while (end < line.size() && (isdigit(line[end]) || line[end] == '-')) end++;
++            return std::stoi(line.substr(pos, end - pos));
++        };
++
++        case_id = extract_str("case_id");
++        expr_type = extract_str("expr_type");
++        var = extract_str("var");
++        op = extract_str("op");
++        k = extract_int("k");
++
++        if (case_id.empty()) {
++            // Skip malformed lines
++            outfile << "{\"case_id\":\"unknown\",\"ok\":false,\"exit_code\":1,"
++                    << "\"status\":\"error\",\"exception_msg\":\"Failed to parse case_id\"}"
++                    << std::endl;
++            error_count++;
++            continue;
++        }
++
++        try {
++            // Build the expression
++            RCP<const Basic> var_sym;
++            if (var == "-x") {
++                var_sym = neg(symbol("x"));
++            } else {
++                var_sym = symbol(var);
++            }
++
++            RCP<const Basic> shift = mul(integer(k), div(pi_const, two));
++            RCP<const Basic> arg;
++            if (op == "plus") {
++                arg = add(shift, var_sym);
++            } else {
++                arg = sub(shift, var_sym);
++            }
++
++            RCP<const Basic> result;
++            if (expr_type == "sin") {
++                result = sin(arg);
++            } else {
++                result = cos(arg);
++            }
++
++            std::string result_str = result->__str__();
++
++            // Compute expected
++            std::string expected = expected_simplification(expr_type, var, k, op);
++
++            bool ok = (result_str == expected);
++
++            // Build JSON output
++            std::ostringstream json;
++            json << "{";
++            json << "\"case_id\":\"" << json_escape(case_id) << "\",";
++            json << "\"ok\":" << (ok ? "true" : "false") << ",";
++            json << "\"exit_code\":0,";
++            json << "\"status\":\"" << (ok ? "pass" : "fail") << "\",";
++            json << "\"serialized_outputs\":{";
++            json << "\"result\":\"" << json_escape(result_str) << "\",";
++            json << "\"expected\":\"" << json_escape(expected) << "\"";
++            json << "},";
++            json << "\"expr_type\":\"" << json_escape(expr_type) << "\",";
++            json << "\"var\":\"" << json_escape(var) << "\",";
++            json << "\"k\":" << k << ",";
++            json << "\"op\":\"" << json_escape(op) << "\"";
++            json << "}" << std::endl;
++
++            outfile << json.str();
++
++            if (ok) {
++                pass_count++;
++            } else {
++                fail_count++;
++            }
++
++        } catch (std::exception &e) {
++            std::ostringstream json;
++            json << "{";
++            json << "\"case_id\":\"" << json_escape(case_id) << "\",";
++            json << "\"ok\":false,";
++            json << "\"exit_code\":1,";
++            json << "\"status\":\"error\",";
++            json << "\"exception_msg\":\"" << json_escape(e.what()) << "\"";
++            json << "}" << std::endl;
++            outfile << json.str();
++            error_count++;
++        }
++    }
++
++    infile.close();
++    outfile.close();
++
++    std::cerr << "SUMMARY: " << case_count << " cases, "
++              << pass_count << " pass, "
++              << fail_count << " fail, "
++              << error_count << " error" << std::endl;
++
++    return (fail_count > 0 || error_count > 0) ? 1 : 0;
++}

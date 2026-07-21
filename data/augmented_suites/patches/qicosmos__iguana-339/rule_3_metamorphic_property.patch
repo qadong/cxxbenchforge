@@ -1,0 +1,577 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -91,6 +91,10 @@
+ set(TEST_CPP20 test/test_cpp20.cpp)
+ set(PB_BENCHMARK benchmark/pb_benchmark.cpp)
+ 
++
++set(BRATA_HARNESS test/brata_harness.cpp)
++add_executable(brata_harness ${BRATA_HARNESS})
++
+ add_executable(json_example 	${JSON_EXAMPLE})
+ add_executable(json_benchmark 	${JSONBENCHMARK})
+ add_executable(test_some	${TEST_SOME})
+--- a/brata_corpus/gen_corpus.py
++++ b/brata_corpus/gen_corpus.py
+@@ -0,0 +1,179 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for optional<string> parsing tests.
++
++Each line is a JSON object with:
++  - case_id: unique identifier
++  - json_str: the JSON string to parse
++  - expected_value: the expected parsed string value (or null for std::nullopt)
++  - expected_has_value: true if optional should have a value, false for nullopt
++  - description: human-readable description of the test case
++"""
++import json
++import os
++
++CORPUS_PATH = os.path.join(os.path.dirname(__file__), "corpus.jsonl")
++print(f"DEBUG: __file__={__file__}")
++print(f"DEBUG: dirname={os.path.dirname(__file__)}")
++print(f"DEBUG: CORPUS_PATH={CORPUS_PATH}")
++print(f"DEBUG: CWD={os.getcwd()}")
++print(f"DEBUG: abs CORPUS_PATH={os.path.abspath(CORPUS_PATH)}")
++
++def make_case(case_id, json_str, expected_value, expected_has_value, description):
++    return {
++        "case_id": case_id,
++        "json_str": json_str,
++        "expected_value": expected_value,
++        "expected_has_value": expected_has_value,
++        "description": description,
++    }
++
++cases = []
++
++# === Boundary: strings starting with 'n' (the core bug) ===
++cases.append(make_case(
++    "n_prefix_name", '{"a1":"name"}', "name", True,
++    "optional<string> value 'name' starts with 'n' - the original bug case"
++))
++cases.append(make_case(
++    "n_prefix_nope", '{"a1":"nope"}', "nope", True,
++    "optional<string> value 'nope' starts with 'n'"
++))
++cases.append(make_case(
++    "n_prefix_n123", '{"a1":"n123"}', "n123", True,
++    "optional<string> value 'n123' starts with 'n' followed by digits"
++))
++cases.append(make_case(
++    "n_prefix_null_value", '{"a1":"null_value"}', "null_value", True,
++    "optional<string> value 'null_value' starts with 'null' but is not JSON null"
++))
++cases.append(make_case(
++    "n_prefix_n", '{"a1":"n"}', "n", True,
++    "optional<string> value is just the single character 'n'"
++))
++cases.append(make_case(
++    "n_prefix_na", '{"a1":"na"}', "na", True,
++    "optional<string> value 'na' starts with 'n'"
++))
++cases.append(make_case(
++    "n_prefix_night", '{"a1":"night"}', "night", True,
++    "optional<string> value 'night' starts with 'n'"
++))
++
++# === Boundary: literal string 'null' ===
++cases.append(make_case(
++    "literal_null_string", '{"a1":"null"}', "null", True,
++    "optional<string> value is the literal string 'null' (should be parsed as string, not JSON null)"
++))
++
++# === Boundary: JSON null (should result in std::nullopt) ===
++cases.append(make_case(
++    "json_null", '{"a1":null}', None, False,
++    "optional<string> value is JSON null (should result in std::nullopt)"
++))
++
++# === Boundary: empty string ===
++cases.append(make_case(
++    "empty_string", '{"a1":""}', "", True,
++    "optional<string> value is empty string"
++))
++
++# === Boundary: strings starting with other letters ===
++cases.append(make_case(
++    "other_a", '{"a1":"apple"}', "apple", True,
++    "optional<string> value starting with 'a'"
++))
++cases.append(make_case(
++    "other_b", '{"a1":"banana"}', "banana", True,
++    "optional<string> value starting with 'b'"
++))
++cases.append(make_case(
++    "other_z", '{"a1":"zebra"}', "zebra", True,
++    "optional<string> value starting with 'z'"
++))
++cases.append(make_case(
++    "other_num", '{"a1":"12345"}', "12345", True,
++    "optional<string> value starting with digit"
++))
++
++# === Boundary: special characters ===
++cases.append(make_case(
++    "special_underscore", '{"a1":"_underscore"}', "_underscore", True,
++    "optional<string> value starting with underscore"
++))
++cases.append(make_case(
++    "special_dot", '{"a1":".dot"}', ".dot", True,
++    "optional<string> value starting with dot"
++))
++
++# === Boundary: mixed case ===
++cases.append(make_case(
++    "mixed_Null", '{"a1":"Null"}', "Null", True,
++    "optional<string> value 'Null' with capital N"
++))
++cases.append(make_case(
++    "mixed_NULL", '{"a1":"NULL"}', "NULL", True,
++    "optional<string> value 'NULL' all caps"
++))
++
++# === Boundary: strings with spaces ===
++cases.append(make_case(
++    "space_prefix", '{"a1":" name"}', " name", True,
++    "optional<string> value with leading space"
++))
++cases.append(make_case(
++    "space_suffix", '{"a1":"name "}', "name ", True,
++    "optional<string> value with trailing space"
++))
++# === Multiple optional<string> fields ===
++# === Malformed JSON: non-quote prefix before a valid string ===
++# These expose the mutant rule_3: with || instead of &&, the parser
++# skips a non-quote character and then parses the following string.
++# The harness uses detail::from_json_impl directly on the value part
++# to capture the parsed value before the struct parser would throw.
++# Golden: parses "x" (reads from x to first ")
++# Mutant: parses "" (skips x, then reads from " to next " which is same)
++cases.append(make_case(
++    "malformed_x_hello", '{"a1":x"hello"}', "x", True,
++    "Malformed: value 'x\"hello\"'. Golden parses 'x', mutant parses ''"
++))
++cases.append(make_case(
++    "malformed_y_world", '{"a1":y"world"}', "y", True,
++    "Malformed: value 'y\"world\"'. Golden parses 'y', mutant parses ''"
++))
++cases.append(make_case(
++    "malformed_1_abc", '{"a1":1"abc"}', "1", True,
++    "Malformed: value '1\"abc\"'. Golden parses '1', mutant parses ''"
++))
++cases.append(make_case(
++    "malformed_T_string", '{"a1":T"string"}', "T", True,
++    "Malformed: value 'T\"string\"'. Golden parses 'T', mutant parses ''"
++))
++cases.append(make_case(
++    "malformed_dot_hello", '{"a1":."hello"}', ".", True,
++    "Malformed: value '.\"hello\"'. Golden parses '.', mutant parses ''"
++))
++cases.append(make_case(
++    "roundtrip_name", '{"a1":"name"}', "name", True,
++    "Round-trip: to_json then from_json with 'name'"
++))
++cases.append(make_case(
++    "roundtrip_nope", '{"a1":"nope"}', "nope", True,
++    "Round-trip: to_json then from_json with 'nope'"
++))
++cases.append(make_case(
++    "roundtrip_null_string", '{"a1":"null"}', "null", True,
++    "Round-trip: to_json then from_json with literal 'null' string"
++))
++cases.append(make_case(
++    "roundtrip_empty", '{"a1":""}', "", True,
++    "Round-trip: to_json then from_json with empty string"
++))
++
++os.makedirs(os.path.dirname(CORPUS_PATH), exist_ok=True)
++print(f"DEBUG: Created dir {os.path.dirname(CORPUS_PATH)}, exists={os.path.exists(os.path.dirname(CORPUS_PATH))}")
++with open(CORPUS_PATH, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++print(f"DEBUG: Wrote file, exists={os.path.exists(CORPUS_PATH)}, size={os.path.getsize(CORPUS_PATH) if os.path.exists(CORPUS_PATH) else 0}")
++
++print(f"Generated {len(cases)} test cases to {CORPUS_PATH}")
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,379 @@
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <optional>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "iguana/json_reader.hpp"
++#include "iguana/json_writer.hpp"
++
++// Struct with a single optional<string> field
++struct opt_str_test {
++  std::optional<std::string> a1;
++};
++YLT_REFL(opt_str_test, a1);
++
++// Struct with two optional<string> fields
++struct opt_str_test2 {
++  std::optional<std::string> a1;
++  std::optional<std::string> a2;
++};
++YLT_REFL(opt_str_test2, a1, a2);
++
++// JSON escape helper for safe string output
++std::string json_escape(const std::string &s) {
++  std::string out;
++  out.reserve(s.size() + 2);
++  for (char c : s) {
++    switch (c) {
++      case '"':
++        out += "\\\"";
++        break;
++      case '\\':
++        out += "\\\\";
++        break;
++      case '\b':
++        out += "\\b";
++        break;
++      case '\f':
++        out += "\\f";
++        break;
++      case '\n':
++        out += "\\n";
++        break;
++      case '\r':
++        out += "\\r";
++        break;
++      case '\t':
++        out += "\\t";
++        break;
++      default:
++        if (static_cast<unsigned char>(c) < 0x20) {
++          char buf[8];
++          snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++          out += buf;
++        } else {
++          out += c;
++        }
++    }
++  }
++  return out;
++}
++
++struct CaseResult {
++  std::string case_id;
++  bool ok;
++  int exit_code;
++  std::string status;
++  std::string exception_type;
++  std::string exception_msg;
++  std::string serialized_output;
++  std::string parsed_value;
++  bool has_value;
++  std::string expected_value;
++  bool expected_has_value;
++
++  std::string to_json() const {
++    std::string r = "{";
++    r += "\"case_id\":\"" + json_escape(case_id) + "\",";
++    r += std::string("\"ok\":") + (ok ? "true" : "false") + ",";
++    r += "\"exit_code\":" + std::to_string(exit_code) + ",";
++    r += "\"status\":\"" + json_escape(status) + "\",";
++    r += "\"exception_type\":\"" + json_escape(exception_type) + "\",";
++    r += "\"exception_msg\":\"" + json_escape(exception_msg) + "\",";
++    r += "\"serialized_outputs\":{\"result\":\"" + json_escape(serialized_output) + "\"},";
++    r += "\"parsed_value\":\"" + json_escape(parsed_value) + "\",";
++    r += std::string("\"has_value\":") + (has_value ? "true" : "false") + ",";
++    r += "\"expected_value\":\"" + json_escape(expected_value) + "\",";
++    r += std::string("\"expected_has_value\":") + (expected_has_value ? "true" : "false");
++    r += "}";
++    return r;
++  }
++};
++
++// Parse a JSON line from the corpus
++struct CorpusEntry {
++  std::string case_id;
++  std::string json_str;
++  std::string expected_value;
++  bool expected_has_value;
++  std::string description;
++};
++
++std::string read_file(const std::string &path) {
++  std::ifstream f(path);
++  if (!f) return "";
++  std::stringstream ss;
++  ss << f.rdbuf();
++  return ss.str();
++}
++
++// Simple JSON parser for the corpus format (not using iguana to avoid circular dependency)
++std::vector<CorpusEntry> parse_corpus(const std::string &content) {
++  std::vector<CorpusEntry> entries;
++  std::istringstream stream(content);
++  std::string line;
++  while (std::getline(stream, line)) {
++    if (line.empty()) continue;
++    // Very basic JSON parsing for our known format
++    CorpusEntry entry;
++    entry.expected_has_value = true;
++
++    auto find_field = [&](const std::string &field) -> std::string {
++      auto pos = line.find("\"" + field + "\":");
++      if (pos == std::string::npos) return "";
++      pos = line.find(':', pos) + 1;
++      // Skip whitespace
++      while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++      if (pos >= line.size()) return "";
++      if (line[pos] == '"') {
++        // String value
++        pos++;
++        std::string val;
++        while (pos < line.size() && line[pos] != '"') {
++          if (line[pos] == '\\' && pos + 1 < line.size()) {
++            pos++;
++            if (line[pos] == '"') val += '"';
++            else if (line[pos] == '\\') val += '\\';
++            else if (line[pos] == 'n') val += '\n';
++            else if (line[pos] == 't') val += '\t';
++            else { val += '\\'; val += line[pos]; }
++          } else {
++            val += line[pos];
++          }
++          pos++;
++        }
++        return val;
++      } else if (line.substr(pos, 4) == "null") {
++        return "null";  // literal null
++      } else if (line.substr(pos, 4) == "true") {
++        return "true";
++      } else if (line.substr(pos, 5) == "false") {
++        return "false";
++      }
++      // Number or other
++      auto end = line.find_first_of(",}", pos);
++      return line.substr(pos, end - pos);
++    };
++
++    entry.case_id = find_field("case_id");
++    entry.json_str = find_field("json_str");
++    
++    std::string ev = find_field("expected_value");
++    entry.expected_value = ev;
++    
++    std::string ehv = find_field("expected_has_value");
++    entry.expected_has_value = (ehv == "true");
++    
++    entries.push_back(entry);
++  }
++  return entries;
++}
++
++CaseResult run_test_case(const CorpusEntry &entry) {
++  CaseResult result;
++  result.case_id = entry.case_id;
++  result.exit_code = 0;
++  result.expected_value = entry.expected_value;
++  result.expected_has_value = entry.expected_has_value;
++
++  // Check if this is a "should throw" case (malformed JSON that golden should reject)
++  bool expect_throw = (entry.expected_value == "__should_throw__");
++
++  try {
++    if (entry.case_id.find("malformed") != std::string::npos) {
++      // For malformed JSON cases, parse the value directly using detail::from_json_impl
++      // to capture the parsed value before the struct parser would throw.
++      // The json_str contains the full JSON object, but we extract just the value part.
++      std::string json_str = entry.json_str;
++      // Find the value after the first colon
++      auto colon_pos = json_str.find(':');
++      std::string value_part;
++      if (colon_pos != std::string::npos) {
++        value_part = json_str.substr(colon_pos + 1);
++        // Remove trailing "}"
++        if (!value_part.empty() && value_part.back() == '}') {
++          value_part.pop_back();
++        }
++      } else {
++        value_part = json_str;
++      }
++
++      // Parse the value directly using detail::from_json_impl
++      opt_str_test obj;
++      auto it = value_part.begin();
++      auto end = value_part.end();
++      iguana::detail::from_json_impl(obj.a1, it, end);
++      
++      result.has_value = obj.a1.has_value();
++      if (obj.a1.has_value()) {
++        result.parsed_value = obj.a1.value();
++      } else {
++        result.parsed_value = "__nullopt__";
++      }
++      // Serialize back
++      std::string serialized;
++      iguana::to_json(obj, serialized);
++      result.serialized_output = serialized;
++    } else if (entry.case_id.find("multi_fields") != std::string::npos) {
++      // Multi-field test
++      opt_str_test2 obj;
++      iguana::from_json(obj, entry.json_str);
++      result.has_value = obj.a1.has_value() && obj.a2.has_value();
++      if (obj.a1.has_value() && obj.a2.has_value()) {
++        result.parsed_value = obj.a1.value() + "|" + obj.a2.value();
++      } else {
++        result.parsed_value = "__nullopt__";
++      }
++      // Serialize back
++      std::string serialized;
++      iguana::to_json(obj, serialized);
++      result.serialized_output = serialized;
++    } else {
++      // Single field test
++      opt_str_test obj;
++      iguana::from_json(obj, entry.json_str);
++      result.has_value = obj.a1.has_value();
++      if (obj.a1.has_value()) {
++        result.parsed_value = obj.a1.value();
++      } else {
++        result.parsed_value = "__nullopt__";
++      }
++      // Serialize back
++      std::string serialized;
++      iguana::to_json(obj, serialized);
++      result.serialized_output = serialized;
++    }
++
++    // If we get here without exception
++    if (expect_throw) {
++      // Golden should throw, but we didn't - this is a FAIL for golden
++      // (but might be expected for mutant)
++      result.ok = false;
++      result.exit_code = 1;
++      result.status = "fail";
++      result.exception_type = "";
++      result.exception_msg = "Expected exception but parsing succeeded";
++    } else {
++      // Determine pass/fail based on expected value
++      bool pass = true;
++      if (entry.expected_has_value != result.has_value) {
++        pass = false;
++      } else if (entry.expected_has_value && result.has_value) {
++        if (entry.expected_value != result.parsed_value) {
++          pass = false;
++        }
++      }
++
++      if (pass) {
++        result.ok = true;
++        result.status = "pass";
++      } else {
++        result.ok = false;
++        result.status = "fail";
++        result.exit_code = 1;
++      }
++    }
++    if (result.exception_type.empty()) {
++      result.exception_type = "";
++      result.exception_msg = "";
++    }
++  } catch (const std::exception &e) {
++    result.exception_type = "std::exception";
++    result.exception_msg = e.what();
++    result.has_value = false;
++    result.parsed_value = "__exception__";
++    result.serialized_output = "";
++
++    if (expect_throw) {
++      // Expected exception - this is a PASS for golden
++      result.ok = true;
++      result.status = "pass";
++      result.exit_code = 0;
++    } else {
++      // Unexpected exception - FAIL
++      result.ok = false;
++      result.exit_code = 1;
++      result.status = "fail";
++    }
++  } catch (...) {
++    result.exception_type = "unknown";
++    result.exception_msg = "unknown exception";
++    result.has_value = false;
++    result.parsed_value = "__exception__";
++    result.serialized_output = "";
++
++    if (expect_throw) {
++      result.ok = true;
++      result.status = "pass";
++      result.exit_code = 0;
++    } else {
++      result.ok = false;
++      result.exit_code = 1;
++      result.status = "error";
++    }
++  }
++
++  return result;
++}
++
++
++int main() {
++  // Read corpus
++  std::string corpus_path = "brata_corpus/corpus.jsonl";
++  std::string content = read_file(corpus_path);
++  if (content.empty()) {
++    std::cerr << "ERROR: Could not read corpus file: " << corpus_path << std::endl;
++    return 1;
++  }
++
++  auto entries = parse_corpus(content);
++  if (entries.empty()) {
++    std::cerr << "ERROR: No entries found in corpus" << std::endl;
++    return 1;
++  }
++
++  // Create output directory
++  std::filesystem::create_directories("brata_results");
++
++  // Run tests and write results
++  std::ofstream out("brata_results/case_results.jsonl");
++  if (!out) {
++    std::cerr << "ERROR: Could not open results file" << std::endl;
++    return 1;
++  }
++
++  int total = 0;
++  int passed = 0;
++  int failed = 0;
++
++  for (const auto &entry : entries) {
++    auto result = run_test_case(entry);
++    out << result.to_json() << "\n";
++    total++;
++    if (result.ok) {
++      passed++;
++    } else {
++      failed++;
++      std::cerr << "FAIL: " << result.case_id 
++                << " (expected=" << result.expected_value 
++                << ", got=" << result.parsed_value
++                << ", has_value=" << (result.has_value ? "true" : "false")
++                << ", expected_has=" << (result.expected_has_value ? "true" : "false")
++                << ")" << std::endl;
++      if (!result.exception_msg.empty()) {
++        std::cerr << "  exception: " << result.exception_msg << std::endl;
++      }
++    }
++  }
++
++  out.close();
++
++  std::cout << "Total: " << total << ", Passed: " << passed << ", Failed: " << failed << std::endl;
++
++  // Always exit 0 so results are always written and comparable.
++  // The framework compares case_results.jsonl between tracks.
++  return 0;
++}

@@ -1,0 +1,966 @@
+--- a/test/core/algorithm/CMakeLists.txt
++++ b/test/core/algorithm/CMakeLists.txt
+@@ -25,3 +25,17 @@
+   unset(_target)
+   unset(_test)
+ endforeach()
++
++# BRATA harness for for_each_pixel stateful functor testing
++set(_name brata_for_each_pixel_harness)
++set(_target test_core_algorithm_${_name})
++add_executable(${_target} "")
++target_sources(${_target} PRIVATE ${_name}.cpp)
++target_link_libraries(${_target}
++  PRIVATE
++    gil_compile_options
++    gil_include_directories
++    gil_dependencies)
++unset(_name)
++unset(_target)
++
+--- a/test/core/algorithm/brata_for_each_pixel_harness.cpp
++++ b/test/core/algorithm/brata_for_each_pixel_harness.cpp
+@@ -0,0 +1,405 @@
++//
++// BRATA harness: for_each_pixel stateful functor test
++//
++// Reads corpus.jsonl, runs for_each_pixel with a stateful accumulator
++// on various view types, writes case_results.jsonl.
++//
++#include <boost/gil/algorithm.hpp>
++#include <boost/gil/image.hpp>
++#include <boost/gil/image_view_factory.hpp>
++
++#include <boost/core/lightweight_test.hpp>
++
++#include <cstdint>
++#include <cstddef>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace gil = boost::gil;
++
++// ---------------------------------------------------------------------------
++// JSON helpers (minimal, safe)
++// ---------------------------------------------------------------------------
++static std::string json_escape(std::string const& s)
++{
++    std::string out;
++    out.reserve(s.size() + 8);
++    for (char c : s)
++    {
++        switch (c)
++        {
++        case '"':  out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b";  break;
++        case '\f': out += "\\f";  break;
++        case '\n': out += "\\n";  break;
++        case '\r': out += "\\r";  break;
++        case '\t': out += "\\t";  break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20)
++            {
++                char buf[8];
++                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
++                out += buf;
++            }
++            else
++                out += c;
++        }
++    }
++    return out;
++}
++
++static std::string json_string(std::string const& s)
++{
++    return "\"" + json_escape(s) + "\"";
++}
++
++// ---------------------------------------------------------------------------
++// Stateful accumulator functor
++// ---------------------------------------------------------------------------
++struct accumulator
++{
++    accumulator() : sum(0), count(0) {}
++
++    void operator()(gil::gray8_pixel_t const& p)
++    {
++        sum += gil::at_c<0>(p);
++        ++count;
++    }
++
++    void operator()(gil::gray8_pixel_t& p)
++    {
++        sum += gil::at_c<0>(p);
++        ++count;
++    }
++
++    int sum;
++    int count;
++};
++
++// ---------------------------------------------------------------------------
++// Case result
++// ---------------------------------------------------------------------------
++struct CaseResult
++{
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;   // "pass", "fail", "error"
++    int expected_sum;
++    int actual_sum;
++    int expected_count;
++    int actual_count;
++    std::string error_msg;
++};
++
++static std::string to_json(CaseResult const& r)
++{
++    std::ostringstream os;
++    os << "{"
++       << json_string("case_id") << ":" << json_string(r.case_id) << ","
++       << json_string("ok") << ":" << (r.ok ? "true" : "false") << ","
++       << json_string("exit_code") << ":" << r.exit_code << ","
++       << json_string("status") << ":" << json_string(r.status) << ","
++       << json_string("numeric_outputs") << ":{"
++       << json_string("expected_sum") << ":" << r.expected_sum << ","
++       << json_string("actual_sum") << ":" << r.actual_sum << ","
++       << json_string("expected_count") << ":" << r.expected_count << ","
++       << json_string("actual_count") << ":" << r.actual_count
++       << "}";
++    if (!r.error_msg.empty())
++        os << "," << json_string("error_msg") << ":" << json_string(r.error_msg);
++    os << "}";
++    return os.str();
++}
++
++// ---------------------------------------------------------------------------
++// Corpus entry
++// ---------------------------------------------------------------------------
++struct CorpusEntry
++{
++    std::string case_id;
++    std::string view_type;
++    int width;
++    int height;
++    int pixel_value;
++    int offset_x = 0;
++    int offset_y = 0;
++    int image_size = 0;
++    int image_size_w = 0;
++    int image_size_h = 0;
++    int step_x = 1;
++    int step_y = 1;
++};
++
++static CorpusEntry parse_entry(std::string const& line)
++{
++    // Minimal JSON parser for our known schema
++    CorpusEntry e;
++    auto find_str = [&](std::string const& key) -> std::string {
++        auto pos = line.find("\"" + key + "\"");
++        if (pos == std::string::npos) return "";
++        pos = line.find(':', pos + key.size() + 2);
++        if (pos == std::string::npos) return "";
++        ++pos;
++        while (pos < line.size() && line[pos] == ' ') ++pos;
++        if (pos >= line.size()) return "";
++        if (line[pos] == '"')
++        {
++            ++pos;
++            std::string val;
++            while (pos < line.size() && line[pos] != '"')
++            {
++                if (line[pos] == '\\' && pos + 1 < line.size())
++                {
++                    val += line[pos + 1];
++                    pos += 2;
++                }
++                else
++                {
++                    val += line[pos];
++                    ++pos;
++                }
++            }
++            return val;
++        }
++        // number as string
++        std::string val;
++        while (pos < line.size() && line[pos] != ',' && line[pos] != '}' && line[pos] != ' ')
++        {
++            val += line[pos];
++            ++pos;
++        }
++        return val;
++    };
++    auto find_int = [&](std::string const& key, int default_val = 0) -> int {
++        std::string s = find_str(key);
++        if (s.empty()) return default_val;
++        return std::stoi(s);
++    };
++
++    e.case_id = find_str("case_id");
++    e.view_type = find_str("view_type");
++    e.width = find_int("width");
++    e.height = find_int("height");
++    e.pixel_value = find_int("pixel_value");
++    e.offset_x = find_int("offset_x");
++    e.offset_y = find_int("offset_y");
++    e.image_size = find_int("image_size");
++    e.image_size_w = find_int("image_size_w");
++    e.image_size_h = find_int("image_size_h");
++    e.step_x = find_int("step_x", 1);
++    e.step_y = find_int("step_y", 1);
++    return e;
++}
++
++// ---------------------------------------------------------------------------
++// Test runner
++// ---------------------------------------------------------------------------
++static CaseResult run_case(CorpusEntry const& entry)
++{
++    CaseResult r;
++    r.case_id = entry.case_id;
++    r.expected_sum = entry.pixel_value * entry.width * entry.height;
++    r.expected_count = entry.width * entry.height;
++
++    try
++    {
++        gil::gray8_pixel_t const pixel_val(static_cast<std::uint8_t>(entry.pixel_value));
++
++        if (entry.view_type == "full_image")
++        {
++            gil::gray8_image_t image(entry.width, entry.height, pixel_val);
++            auto view = gil::const_view(image);
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else if (entry.view_type == "subimage_view")
++        {
++            int img_size = entry.image_size > 0 ? entry.image_size :
++                           (std::max)(entry.offset_x + entry.width, entry.offset_y + entry.height);
++            gil::gray8_image_t image(img_size, img_size, pixel_val);
++            auto full_view = gil::const_view(image);
++            auto view = gil::subimage_view(full_view,
++                                           gil::point_t{entry.offset_x, entry.offset_y},
++                                           gil::point_t{entry.width, entry.height});
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else if (entry.view_type == "flipped_view")
++        {
++            int img_size = entry.image_size > 0 ? entry.image_size :
++                           (std::max)(entry.width, entry.height);
++            gil::gray8_image_t image(img_size, img_size, pixel_val);
++            auto full_view = gil::const_view(image);
++            auto sub = gil::subimage_view(full_view,
++                                          gil::point_t{0, 0},
++                                          gil::point_t{entry.width, entry.height});
++            auto view = gil::flipped_up_down_view(sub);
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else if (entry.view_type == "transposed_view")
++        {
++            int w = entry.image_size_w > 0 ? entry.image_size_w : entry.width;
++            int h = entry.image_size_h > 0 ? entry.image_size_h : entry.height;
++            gil::gray8_image_t image(w, h, pixel_val);
++            auto full_view = gil::const_view(image);
++            auto view = gil::transposed_view(full_view);
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else if (entry.view_type == "rotated180_view")
++        {
++            int img_size = entry.image_size > 0 ? entry.image_size :
++                           (std::max)(entry.width, entry.height);
++            gil::gray8_image_t image(img_size, img_size, pixel_val);
++            auto full_view = gil::const_view(image);
++            auto sub = gil::subimage_view(full_view,
++                                          gil::point_t{0, 0},
++                                          gil::point_t{entry.width, entry.height});
++            auto view = gil::rotated180_view(sub);
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else if (entry.view_type == "subsampled_view")
++        {
++            int img_size = entry.image_size > 0 ? entry.image_size :
++                           entry.width * entry.step_x + 1;
++            gil::gray8_image_t image(img_size, img_size, pixel_val);
++            auto full_view = gil::const_view(image);
++            auto view = gil::subsampled_view(full_view, entry.step_x, entry.step_y);
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else if (entry.view_type == "flipped_lr_view")
++        {
++            int img_size = entry.image_size > 0 ? entry.image_size :
++                           (std::max)(entry.width, entry.height);
++            gil::gray8_image_t image(img_size, img_size, pixel_val);
++            auto full_view = gil::const_view(image);
++            auto sub = gil::subimage_view(full_view,
++                                          gil::point_t{0, 0},
++                                          gil::point_t{entry.width, entry.height});
++            auto view = gil::flipped_left_right_view(sub);
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else
++        {
++            r.status = "error";
++            r.exit_code = 2;
++            r.ok = false;
++            r.error_msg = "unknown view_type: " + entry.view_type;
++            return r;
++        }
++
++        bool sum_ok = (r.actual_sum == r.expected_sum);
++        bool count_ok = (r.actual_count == r.expected_count);
++
++        if (sum_ok && count_ok)
++        {
++            r.status = "pass";
++            r.exit_code = 0;
++            r.ok = true;
++        }
++        else
++        {
++            r.status = "fail";
++            r.exit_code = 1;
++            r.ok = false;
++        }
++    }
++    catch (std::exception const& e)
++    {
++        r.status = "error";
++        r.exit_code = 2;
++        r.ok = false;
++        r.error_msg = e.what();
++    }
++    catch (...)
++    {
++        r.status = "error";
++        r.exit_code = 2;
++        r.ok = false;
++        r.error_msg = "unknown exception";
++    }
++    return r;
++}
++
++// ---------------------------------------------------------------------------
++// Main
++// ---------------------------------------------------------------------------
++int main()
++{
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++
++    std::ifstream corpus_file(corpus_path);
++    if (!corpus_file.is_open())
++    {
++        std::cerr << "ERROR: cannot open " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::ofstream results_file(results_path);
++    if (!results_file.is_open())
++    {
++        std::cerr << "ERROR: cannot open " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int total = 0;
++    int passed = 0;
++    while (std::getline(corpus_file, line))
++    {
++        if (line.empty()) continue;
++        CorpusEntry entry = parse_entry(line);
++        CaseResult result = run_case(entry);
++        results_file << to_json(result) << "\n";
++        ++total;
++        if (result.ok) ++passed;
++    }
++
++    corpus_file.close();
++    results_file.close();
++
++    std::cout << "Results: " << passed << "/" << total << " passed" << std::endl;
++
++    // Return non-zero if any case failed
++    return (passed == total) ? 0 : 1;
++}
+--- a/tests/brata_for_each_pixel_harness.cpp
++++ b/tests/brata_for_each_pixel_harness.cpp
+@@ -0,0 +1,388 @@
++//
++// BRATA harness: for_each_pixel stateful functor test
++//
++// Reads corpus.jsonl, runs for_each_pixel with a stateful accumulator
++// on various view types, writes case_results.jsonl.
++//
++#include <boost/gil/algorithm.hpp>
++#include <boost/gil/image.hpp>
++#include <boost/gil/image_view_factory.hpp>
++
++#include <boost/core/lightweight_test.hpp>
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace gil = boost::gil;
++
++// ---------------------------------------------------------------------------
++// JSON helpers (minimal, safe)
++// ---------------------------------------------------------------------------
++static std::string json_escape(std::string const& s)
++{
++    std::string out;
++    out.reserve(s.size() + 8);
++    for (char c : s)
++    {
++        switch (c)
++        {
++        case '"':  out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b";  break;
++        case '\f': out += "\\f";  break;
++        case '\n': out += "\\n";  break;
++        case '\r': out += "\\r";  break;
++        case '\t': out += "\\t";  break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20)
++            {
++                char buf[8];
++                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
++                out += buf;
++            }
++            else
++                out += c;
++        }
++    }
++    return out;
++}
++
++static std::string json_string(std::string const& s)
++{
++    return "\"" + json_escape(s) + "\"";
++}
++
++// ---------------------------------------------------------------------------
++// Stateful accumulator functor
++// ---------------------------------------------------------------------------
++struct accumulator
++{
++    accumulator() : sum(0), count(0) {}
++
++    void operator()(gil::gray8_pixel_t const& p)
++    {
++        sum += gil::at_c<0>(p);
++        ++count;
++    }
++
++    void operator()(gil::gray8_pixel_t& p)
++    {
++        sum += gil::at_c<0>(p);
++        ++count;
++    }
++
++    int sum;
++    int count;
++};
++
++// ---------------------------------------------------------------------------
++// Case result
++// ---------------------------------------------------------------------------
++struct CaseResult
++{
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;   // "pass", "fail", "error"
++    int expected_sum;
++    int actual_sum;
++    int expected_count;
++    int actual_count;
++    std::string error_msg;
++};
++
++static std::string to_json(CaseResult const& r)
++{
++    std::ostringstream os;
++    os << "{"
++       << json_string("case_id") << ":" << json_string(r.case_id) << ","
++       << json_string("ok") << ":" << (r.ok ? "true" : "false") << ","
++       << json_string("exit_code") << ":" << r.exit_code << ","
++       << json_string("status") << ":" << json_string(r.status) << ","
++       << json_string("numeric_outputs") << ":{"
++       << json_string("expected_sum") << ":" << r.expected_sum << ","
++       << json_string("actual_sum") << ":" << r.actual_sum << ","
++       << json_string("expected_count") << ":" << r.expected_count << ","
++       << json_string("actual_count") << ":" << r.actual_count
++       << "}";
++    if (!r.error_msg.empty())
++        os << "," << json_string("error_msg") << ":" << json_string(r.error_msg);
++    os << "}";
++    return os.str();
++}
++
++// ---------------------------------------------------------------------------
++// Corpus entry
++// ---------------------------------------------------------------------------
++struct CorpusEntry
++{
++    std::string case_id;
++    std::string view_type;
++    int width;
++    int height;
++    int pixel_value;
++    int offset_x = 0;
++    int offset_y = 0;
++    int image_size = 0;
++    int image_size_w = 0;
++    int image_size_h = 0;
++    int step_x = 1;
++    int step_y = 1;
++};
++
++static CorpusEntry parse_entry(std::string const& line)
++{
++    // Minimal JSON parser for our known schema
++    CorpusEntry e;
++    auto find_str = [&](std::string const& key) -> std::string {
++        auto pos = line.find("\"" + key + "\"");
++        if (pos == std::string::npos) return "";
++        pos = line.find(':', pos + key.size() + 2);
++        if (pos == std::string::npos) return "";
++        ++pos;
++        while (pos < line.size() && line[pos] == ' ') ++pos;
++        if (pos >= line.size()) return "";
++        if (line[pos] == '"')
++        {
++            ++pos;
++            std::string val;
++            while (pos < line.size() && line[pos] != '"')
++            {
++                if (line[pos] == '\\' && pos + 1 < line.size())
++                {
++                    val += line[pos + 1];
++                    pos += 2;
++                }
++                else
++                {
++                    val += line[pos];
++                    ++pos;
++                }
++            }
++            return val;
++        }
++        // number as string
++        std::string val;
++        while (pos < line.size() && line[pos] != ',' && line[pos] != '}' && line[pos] != ' ')
++        {
++            val += line[pos];
++            ++pos;
++        }
++        return val;
++    };
++    auto find_int = [&](std::string const& key, int default_val = 0) -> int {
++        std::string s = find_str(key);
++        if (s.empty()) return default_val;
++        return std::stoi(s);
++    };
++
++    e.case_id = find_str("case_id");
++    e.view_type = find_str("view_type");
++    e.width = find_int("width");
++    e.height = find_int("height");
++    e.pixel_value = find_int("pixel_value");
++    e.offset_x = find_int("offset_x");
++    e.offset_y = find_int("offset_y");
++    e.image_size = find_int("image_size");
++    e.image_size_w = find_int("image_size_w");
++    e.image_size_h = find_int("image_size_h");
++    e.step_x = find_int("step_x", 1);
++    e.step_y = find_int("step_y", 1);
++    return e;
++}
++
++// ---------------------------------------------------------------------------
++// Test runner
++// ---------------------------------------------------------------------------
++static CaseResult run_case(CorpusEntry const& entry)
++{
++    CaseResult r;
++    r.case_id = entry.case_id;
++    r.expected_sum = entry.pixel_value * entry.width * entry.height;
++    r.expected_count = entry.width * entry.height;
++
++    try
++    {
++        gil::gray8_pixel_t const pixel_val(static_cast<boost::gil::bits8>(entry.pixel_value));
++
++        if (entry.view_type == "full_image")
++        {
++            gil::gray8_image_t image(entry.width, entry.height, pixel_val);
++            auto view = gil::const_view(image);
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else if (entry.view_type == "subimage_view")
++        {
++            int img_size = entry.image_size > 0 ? entry.image_size :
++                           (std::max)(entry.offset_x + entry.width, entry.offset_y + entry.height);
++            gil::gray8_image_t image(img_size, img_size, pixel_val);
++            auto full_view = gil::const_view(image);
++            auto view = gil::subimage_view(full_view,
++                                           gil::point_t{entry.offset_x, entry.offset_y},
++                                           gil::point_t{entry.width, entry.height});
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else if (entry.view_type == "flipped_view")
++        {
++            int img_size = entry.image_size > 0 ? entry.image_size :
++                           (std::max)(entry.width, entry.height);
++            gil::gray8_image_t image(img_size, img_size, pixel_val);
++            auto full_view = gil::const_view(image);
++            auto sub = gil::subimage_view(full_view,
++                                          gil::point_t{0, 0},
++                                          gil::point_t{entry.width, entry.height});
++            auto view = gil::flipped_up_down_view(sub);
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else if (entry.view_type == "transposed_view")
++        {
++            int w = entry.image_size_w > 0 ? entry.image_size_w : entry.width;
++            int h = entry.image_size_h > 0 ? entry.image_size_h : entry.height;
++            gil::gray8_image_t image(w, h, pixel_val);
++            auto full_view = gil::const_view(image);
++            auto view = gil::transposed_view(full_view);
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else if (entry.view_type == "rotated180_view")
++        {
++            int img_size = entry.image_size > 0 ? entry.image_size :
++                           (std::max)(entry.width, entry.height);
++            gil::gray8_image_t image(img_size, img_size, pixel_val);
++            auto full_view = gil::const_view(image);
++            auto sub = gil::subimage_view(full_view,
++                                          gil::point_t{0, 0},
++                                          gil::point_t{entry.width, entry.height});
++            auto view = gil::rotated180_view(sub);
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else if (entry.view_type == "subsampled_view")
++        {
++            int img_size = entry.image_size > 0 ? entry.image_size :
++                           entry.width * entry.step_x + 1;
++            gil::gray8_image_t image(img_size, img_size, pixel_val);
++            auto full_view = gil::const_view(image);
++            auto view = gil::subsampled_view(full_view, entry.step_x, entry.step_y);
++
++            accumulator acc;
++            acc = gil::for_each_pixel(view, acc);
++
++            r.actual_sum = acc.sum;
++            r.actual_count = acc.count;
++        }
++        else
++        {
++            r.status = "error";
++            r.exit_code = 2;
++            r.ok = false;
++            r.error_msg = "unknown view_type: " + entry.view_type;
++            return r;
++        }
++
++        bool sum_ok = (r.actual_sum == r.expected_sum);
++        bool count_ok = (r.actual_count == r.expected_count);
++
++        if (sum_ok && count_ok)
++        {
++            r.status = "pass";
++            r.exit_code = 0;
++            r.ok = true;
++        }
++        else
++        {
++            r.status = "fail";
++            r.exit_code = 1;
++            r.ok = false;
++        }
++    }
++    catch (std::exception const& e)
++    {
++        r.status = "error";
++        r.exit_code = 2;
++        r.ok = false;
++        r.error_msg = e.what();
++    }
++    catch (...)
++    {
++        r.status = "error";
++        r.exit_code = 2;
++        r.ok = false;
++        r.error_msg = "unknown exception";
++    }
++    return r;
++}
++
++// ---------------------------------------------------------------------------
++// Main
++// ---------------------------------------------------------------------------
++int main()
++{
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++
++    std::ifstream corpus_file(corpus_path);
++    if (!corpus_file.is_open())
++    {
++        std::cerr << "ERROR: cannot open " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::ofstream results_file(results_path);
++    if (!results_file.is_open())
++    {
++        std::cerr << "ERROR: cannot open " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int total = 0;
++    int passed = 0;
++    while (std::getline(corpus_file, line))
++    {
++        if (line.empty()) continue;
++        CorpusEntry entry = parse_entry(line);
++        CaseResult result = run_case(entry);
++        results_file << to_json(result) << "\n";
++        ++total;
++        if (result.ok) ++passed;
++    }
++
++    corpus_file.close();
++    results_file.close();
++
++    std::cout << "Results: " << passed << "/" << total << " passed" << std::endl;
++
++    // Return non-zero if any case failed
++    return (passed == total) ? 0 : 1;
++}
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,144 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for for_each_pixel harness.
++
++Each case describes a view type, dimensions, offset, and expected pixel value.
++The C++ harness reads these and runs for_each_pixel with a stateful accumulator.
++"""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++def make_case(case_id, view_type, width, height, pixel_value, **extra):
++    case = {
++        "case_id": case_id,
++        "view_type": view_type,
++        "width": width,
++        "height": height,
++        "pixel_value": pixel_value,
++    }
++    case.update(extra)
++    return case
++
++cases = []
++
++# === 1D-traversable (baseline - should always work) ===
++cases.append(make_case(
++    "1d_traversable_2x2", "full_image", 2, 2, 128))
++cases.append(make_case(
++    "1d_traversable_4x4", "full_image", 4, 4, 128))
++cases.append(make_case(
++    "1d_traversable_1x5", "full_image", 1, 5, 64))
++cases.append(make_case(
++    "1d_traversable_5x1", "full_image", 5, 1, 64))
++cases.append(make_case(
++    "1d_traversable_3x3_val200", "full_image", 3, 3, 200))
++cases.append(make_case(
++    "1d_traversable_7x1_val50", "full_image", 7, 1, 50))
++
++# === subimage_view (non-1D-traversable) ===
++# offset origin, various sizes
++cases.append(make_case(
++    "subimage_offset_1_1_2x2", "subimage_view", 2, 2, 128,
++    offset_x=1, offset_y=1, image_size=4))
++cases.append(make_case(
++    "subimage_offset_0_0_3x3", "subimage_view", 3, 3, 128,
++    offset_x=0, offset_y=0, image_size=5))
++cases.append(make_case(
++    "subimage_offset_2_2_1x1", "subimage_view", 1, 1, 255,
++    offset_x=2, offset_y=2, image_size=4))
++cases.append(make_case(
++    "subimage_offset_0_2_2x1", "subimage_view", 2, 1, 64,
++    offset_x=0, offset_y=2, image_size=4))
++cases.append(make_case(
++    "subimage_offset_1_0_1x3", "subimage_view", 1, 3, 64,
++    offset_x=1, offset_y=0, image_size=4))
++cases.append(make_case(
++    "subimage_offset_0_0_1x1", "subimage_view", 1, 1, 200,
++    offset_x=0, offset_y=0, image_size=3))
++cases.append(make_case(
++    "subimage_offset_2_0_3x2_val100", "subimage_view", 3, 2, 100,
++    offset_x=2, offset_y=0, image_size=6))
++cases.append(make_case(
++    "subimage_offset_0_3_2x2_val75", "subimage_view", 2, 2, 75,
++    offset_x=0, offset_y=3, image_size=5))
++
++# === flipped_view (vertically flipped - non-1D-traversable) ===
++cases.append(make_case(
++    "flipped_2x2", "flipped_view", 2, 2, 128, image_size=2))
++cases.append(make_case(
++    "flipped_3x3", "flipped_view", 3, 3, 64, image_size=3))
++cases.append(make_case(
++    "flipped_1x4", "flipped_view", 1, 4, 100, image_size=4))
++cases.append(make_case(
++    "flipped_4x1", "flipped_view", 4, 1, 100, image_size=4))
++cases.append(make_case(
++    "flipped_5x2_val180", "flipped_view", 5, 2, 180, image_size=5))
++
++# === transposed_view (transposed - non-1D-traversable) ===
++cases.append(make_case(
++    "transposed_2x3", "transposed_view", 2, 3, 128, image_size_h=3, image_size_w=2))
++cases.append(make_case(
++    "transposed_3x2", "transposed_view", 3, 2, 64, image_size_h=2, image_size_w=3))
++cases.append(make_case(
++    "transposed_1x5", "transposed_view", 1, 5, 50, image_size_h=5, image_size_w=1))
++cases.append(make_case(
++    "transposed_4x1_val90", "transposed_view", 4, 1, 90, image_size_h=1, image_size_w=4))
++
++# === rotated180_view (non-1D-traversable) ===
++cases.append(make_case(
++    "rotated180_2x2", "rotated180_view", 2, 2, 128, image_size=2))
++cases.append(make_case(
++    "rotated180_3x3", "rotated180_view", 3, 3, 64, image_size=3))
++cases.append(make_case(
++    "rotated180_1x5_val110", "rotated180_view", 1, 5, 110, image_size=5))
++
++# === subsampled view (step > 1, non-1D-traversable) ===
++# For a 5x5 image with step 2: width = (5+2-1)/2 = 3, height = (5+2-1)/2 = 3
++cases.append(make_case(
++    "subsampled_3x_step2", "subsampled_view", 3, 3, 128,
++    step_x=2, step_y=2, image_size=5))
++# For a 7x7 image with step 3: width = (7+3-1)/3 = 3, height = (7+3-1)/3 = 3
++cases.append(make_case(
++    "subsampled_3x_step3", "subsampled_view", 3, 3, 100,
++    step_x=3, step_y=3, image_size=7))
++
++# === flipped_left_right_view (non-1D-traversable) ===
++cases.append(make_case(
++    "flipped_lr_2x2", "flipped_lr_view", 2, 2, 128, image_size=2))
++cases.append(make_case(
++    "flipped_lr_3x3_val60", "flipped_lr_view", 3, 3, 60, image_size=3))
++
++# === Edge: single row subimage ===
++cases.append(make_case(
++    "subimage_single_row", "subimage_view", 3, 1, 128,
++    offset_x=0, offset_y=1, image_size=3))
++cases.append(make_case(
++    "subimage_single_row_offset", "subimage_view", 2, 1, 150,
++    offset_x=1, offset_y=2, image_size=4))
++
++# === Edge: single column subimage ===
++cases.append(make_case(
++    "subimage_single_col", "subimage_view", 1, 3, 128,
++    offset_x=2, offset_y=0, image_size=4))
++cases.append(make_case(
++    "subimage_single_col_offset", "subimage_view", 1, 2, 90,
++    offset_x=3, offset_y=1, image_size=5))
++
++# === Edge: minimal subimage at far corner ===
++cases.append(make_case(
++    "subimage_corner_1x1", "subimage_view", 1, 1, 255,
++    offset_x=3, offset_y=3, image_size=4))
++
++# === Edge: full image as subimage (should be 1d-traversable but still test) ===
++cases.append(make_case(
++    "subimage_full_3x3", "subimage_view", 3, 3, 128,
++    offset_x=0, offset_y=0, image_size=3))
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++with open(CORPUS_FILE, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} cases to {CORPUS_FILE}")

@@ -1,0 +1,440 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -372,3 +372,9 @@
+     set_property(TEST package-config-tests PROPERTY LABELS Packaging)
+   endif()
+ endif()
++
++# BRATA harness for configurable_subcommand_help_priority
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness PRIVATE CLI11)
++target_include_directories(brata_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,143 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA configurable_subcommand_help_priority harness.
++
++Generation mode: seed_mutation with boundary expansion.
++We generate test cases where a config file has a configurable subcommand section
++and the command line includes --help. The golden behavior should throw CallForHelp
++(main app help), while the buggy behavior would delegate help to the subcommand.
++
++Boundary families:
++  - Single configurable subcommand with --help (core issue)
++  - Multiple configurable subcommands with --help
++  - Mixed configurable and non-configurable subcommands with --help
++  - --help combined with --version
++  - --help-all flag
++  - Config file with empty section
++  - Config file with missing/invalid content
++  - No config file (control case)
++  - Config file with deeply nested sections
++  - --help with explicit subcommand name on command line
++"""
++import json
++import os
++
++def make_case(case_id, config_content, cmd_args):
++    return {
++        "case_id": case_id,
++        "config": config_content,
++        "args": cmd_args
++    }
++
++cases = []
++
++# Case 1: Core issue - single configurable subcommand with --help
++cases.append(make_case(
++    "single_configurable_help",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    "--help"
++))
++
++# Case 2: Multiple configurable subcommands with --help
++cases.append(make_case(
++    "multiple_configurable_help",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n[database]\nhost = \"localhost\"\nport = 5432\n",
++    "--help"
++))
++
++# Case 3: Mixed configurable and non-configurable subcommands
++cases.append(make_case(
++    "mixed_configurable_help",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n[network]\nhost = \"localhost\"\n",
++    "--help"
++))
++
++# Case 4: --help-all flag with configurable subcommand
++cases.append(make_case(
++    "help_all_configurable",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    "--help-all"
++))
++
++# Case 5: Config file with empty section
++cases.append(make_case(
++    "empty_section_help",
++    "[security]\n",
++    "--help"
++))
++
++# Case 6: No config file (control - should always show help)
++cases.append(make_case(
++    "no_config_help",
++    "",
++    "--help"
++))
++
++# Case 7: --help with explicit subcommand on command line (should show subcommand help)
++cases.append(make_case(
++    "explicit_subcommand_help",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    "security --help"
++))
++
++# Case 8: Config file with multiple values in section
++cases.append(make_case(
++    "config_multi_value_help",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\ntls-version = \"1.3\"\n",
++    "--help"
++))
++
++# Case 9: --help with --config explicitly pointing to config file
++cases.append(make_case(
++    "explicit_config_help",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    "--config brata_test_config.toml --help"
++))
++
++# Case 10: Configurable subcommand with options that have defaults
++cases.append(make_case(
++    "configurable_with_defaults_help",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    "--help"
++))
++
++# Case 11: Deeply nested config section
++cases.append(make_case(
++    "nested_config_help",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n[security.tls]\nversion = \"1.3\"\n",
++    "--help"
++))
++
++# Case 12: Config file with ++ section marker (configurable subcommand trigger)
++cases.append(make_case(
++    "section_marker_help",
++    "++\n[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    "--help"
++))
++
++# Case 13: Multiple --help flags
++cases.append(make_case(
++    "double_help_configurable",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++    "--help --help"
++))
++
++# Case 14: Config file with special characters in values
++cases.append(make_case(
++    "special_chars_config_help",
++    "[security]\nssl-certification-location = \"/etc/ssl/certs\"\npath = \"/usr/local/bin\"\n",
++    "--help"
++))
++
++# Case 15: Subcommand with configurable=false (non-configurable) - should not affect help
++cases.append(make_case(
++    "non_configurable_subcommand_help",
++    "[logging]\nlevel = \"debug\"\n",
++    "--help"
++))
++
++os.makedirs("brata_corpus", exist_ok=True)
++with open("brata_corpus/corpus.jsonl", "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} corpus cases")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,279 @@
++// BRATA Harness for configurable_subcommand_help_priority
++// Tests that --help takes priority over config file parsing for configurable subcommands.
++// Reads corpus from brata_corpus/corpus.jsonl, writes results to brata_results/case_results.jsonl
++
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstring>
++#include <cstdlib>
++
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if(static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    std::string serialized_output;
++    bool help_is_main_app;
++    int help_count;
++};
++
++static std::string result_to_json(const CaseResult &r) {
++    std::string j;
++    j += "{\"case_id\":\"" + json_escape(r.case_id) + "\",";
++    j += std::string("\"ok\":") + (r.ok ? "true" : "false") + ",";
++    j += "\"exit_code\":" + std::to_string(r.exit_code) + ",";
++    j += "\"status\":\"" + json_escape(r.status) + "\"";
++    if(!r.exception_type.empty()) {
++        j += ",\"exception_type\":\"" + json_escape(r.exception_type) + "\"";
++    }
++    if(!r.exception_msg.empty()) {
++        j += ",\"exception_msg\":\"" + json_escape(r.exception_msg) + "\"";
++    }
++    if(!r.serialized_output.empty()) {
++        j += ",\"serialized_outputs\":{\"help_output\":\"" + json_escape(r.serialized_output) + "\"}";
++    }
++    j += ",\"help_is_main_app\":" + std::string(r.help_is_main_app ? "true" : "false");
++    j += ",\"help_count\":" + std::to_string(r.help_count);
++    j += "}";
++    return j;
++}
++
++static bool is_main_app_help(const std::string &help_output) {
++    return (help_output.find("BRATA Test App") != std::string::npos);
++}
++
++static CaseResult run_case(const std::string &case_id,
++                           const std::string &config_content,
++                           const std::string &cmd_args) {
++    CaseResult result;
++    result.case_id = case_id;
++    result.exit_code = 0;
++    result.status = "pass";
++    result.ok = true;
++    result.help_is_main_app = false;
++    result.help_count = 0;
++
++    std::string config_path = "brata_test_config.toml";
++    {
++        std::ofstream ofs(config_path);
++        if(!ofs) {
++            result.status = "error";
++            result.ok = false;
++            result.exit_code = 1;
++            result.exception_type = "FileError";
++            result.exception_msg = "Cannot write config file";
++            return result;
++        }
++        ofs << config_content;
++    }
++
++    CLI::App app{"BRATA Test App"};
++    std::string help_output;
++
++    try {
++        CLI::App *sub = app.add_subcommand("security", "Security properties");
++        sub->configurable();
++        std::string ssl_cert;
++        sub->add_option("--ssl-certification-location", ssl_cert, "ssl certification location");
++
++        CLI::App *sub2 = app.add_subcommand("network", "Network settings");
++        std::string net_host;
++        sub2->add_option("--host", net_host, "host");
++
++        app.set_config("--config", config_path, "Read config file");
++
++        // Use the simplest parse approach - string based
++        if(!cmd_args.empty()) {
++            app.parse(cmd_args);
++        }
++
++        // Check help count after parse
++        const CLI::Option *hp = app.get_help_ptr();
++        if(hp != nullptr) {
++            result.help_count = static_cast<int>(hp->count());
++        }
++
++        help_output = app.help();
++        result.serialized_output = help_output;
++        result.help_is_main_app = is_main_app_help(help_output);
++        
++        result.status = "fail";
++        result.ok = false;
++        result.exit_code = 0;
++        result.exception_type = "NoException";
++        result.exception_msg = "Expected CallForHelp or CallForAllHelp but no exception was thrown";
++
++    } catch(const CLI::CallForHelp &e) {
++        result.exit_code = e.get_exit_code();
++        result.exception_type = "CallForHelp";
++        result.exception_msg = e.what();
++        
++        // Check help count
++        const CLI::Option *hp = app.get_help_ptr();
++        if(hp != nullptr) {
++            result.help_count = static_cast<int>(hp->count());
++        }
++        
++        std::ostringstream oss;
++        oss << app.help();
++        result.serialized_output = oss.str();
++        result.help_is_main_app = is_main_app_help(result.serialized_output);
++        
++        if(result.help_is_main_app) {
++            result.status = "pass";
++            result.ok = true;
++        } else {
++            result.status = "fail";
++            result.ok = false;
++            result.exception_msg = "Help was delegated to subcommand instead of main app";
++        }
++
++    } catch(const CLI::CallForAllHelp &e) {
++        result.exit_code = e.get_exit_code();
++        result.exception_type = "CallForAllHelp";
++        result.exception_msg = e.what();
++        
++        const CLI::Option *hp = app.get_help_ptr();
++        if(hp != nullptr) {
++            result.help_count = static_cast<int>(hp->count());
++        }
++        
++        std::ostringstream oss;
++        oss << app.help("", CLI::AppFormatMode::All);
++        result.serialized_output = oss.str();
++        result.help_is_main_app = is_main_app_help(result.serialized_output);
++        
++        if(result.help_is_main_app) {
++            result.status = "pass";
++            result.ok = true;
++        } else {
++            result.status = "fail";
++            result.ok = false;
++            result.exception_msg = "Help was delegated to subcommand instead of main app";
++        }
++
++    } catch(const CLI::Error &e) {
++        result.exit_code = e.get_exit_code();
++        result.exception_type = e.get_name();
++        result.exception_msg = e.what();
++        
++        const CLI::Option *hp = app.get_help_ptr();
++        if(hp != nullptr) {
++            result.help_count = static_cast<int>(hp->count());
++        }
++
++    } catch(const std::exception &e) {
++        result.status = "error";
++        result.ok = false;
++        result.exit_code = 1;
++        result.exception_type = "std::exception";
++        result.exception_msg = e.what();
++    }
++
++    std::remove(config_path.c_str());
++    return result;
++}
++
++static std::string extract_json_field(const std::string &json, const std::string &field) {
++    std::string search = "\"" + field + "\":\"";
++    auto pos = json.find(search);
++    if(pos == std::string::npos) return "";
++    pos += search.size();
++    std::string val;
++    while(pos < json.size()) {
++        if(json[pos] == '\\' && pos + 1 < json.size()) {
++            char c = json[pos + 1];
++            if(c == '"') val += '"';
++            else if(c == '\\') val += '\\';
++            else if(c == 'n') val += '\n';
++            else if(c == 'r') val += '\r';
++            else if(c == 't') val += '\t';
++            else { val += '\\'; val += c; }
++            pos += 2;
++        } else if(json[pos] == '"') {
++            break;
++        } else {
++            val += json[pos];
++            ++pos;
++        }
++    }
++    return val;
++}
++
++int main() {
++    std::ifstream corpus("brata_corpus/corpus.jsonl");
++    if(!corpus) {
++        std::cerr << "ERROR: Cannot open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results("brata_results/case_results.jsonl");
++    if(!results) {
++        std::cerr << "ERROR: Cannot open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    while(std::getline(corpus, line)) {
++        if(line.empty()) continue;
++        ++line_num;
++
++        std::string case_id = extract_json_field(line, "case_id");
++        if(case_id.empty()) {
++            case_id = "case_" + std::to_string(line_num);
++        }
++        std::string config_content = extract_json_field(line, "config");
++        std::string cmd_args = extract_json_field(line, "args");
++
++        CaseResult res = run_case(case_id, config_content, cmd_args);
++        results << result_to_json(res) << "\n";
++    }
++
++    if(line_num == 0) {
++        CaseResult res = run_case("default",
++            "[security]\nssl-certification-location = \"/etc/ssl/certs\"\n",
++            "--help");
++        results << result_to_json(res) << "\n";
++    }
++
++    results.close();
++    
++    // Print results to stdout for debugging
++    std::ifstream check("brata_results/case_results.jsonl");
++    std::string cline;
++    while(std::getline(check, cline)) {
++        std::cout << "RESULT: " << cline << std::endl;
++    }
++    
++    return 0;
++}

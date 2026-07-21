@@ -1,0 +1,33 @@
+{
+  "source_manifests": [
+    "results/aug_suite_manifest_non_vacuous.jsonl",
+    "results/aug_suite_manifest_remaining75_retry2_killed.jsonl",
+    "results/aug_suite_manifest_new19_agent_union_killed.jsonl"
+  ],
+  "all_applicable_suites": 167,
+  "behavioral_only_suites": 161,
+  "skipped_suites": 4,
+  "skipped": [
+    {
+      "instance_id": "zeux__pugixml-561",
+      "suite_id": "rule_2_input_family_expansion",
+      "reason": "not_in_232_dataset"
+    },
+    {
+      "instance_id": "zeux__pugixml-561",
+      "suite_id": "rule_2_concrete_regression",
+      "reason": "not_in_232_dataset"
+    },
+    {
+      "instance_id": "zeux__pugixml-561",
+      "suite_id": "rule_6_input_family_expansion",
+      "reason": "not_in_232_dataset"
+    },
+    {
+      "instance_id": "zeux__pugixml-561",
+      "suite_id": "rule_6_negative_or_error_contract",
+      "reason": "not_in_232_dataset"
+    }
+  ],
+  "judge_source": "results/aug_test_coupling_judge/current_aug_suites_judged_v4.jsonl"
+}

@@ -1,0 +1,2111 @@
+--- a/symengine/tests/CMakeLists.txt
++++ b/symengine/tests/CMakeLists.txt
+@@ -13,3 +13,9 @@
+ add_subdirectory(expression)
+ add_subdirectory(logic)
+ add_subdirectory(finitediff)
++
++# BRATA shared-corpus replay harness
++add_executable(brata_harness
++    ${CMAKE_CURRENT_SOURCE_DIR}/brata_harness.cpp
++)
++target_link_libraries(brata_harness symengine)
+--- a/symengine/tests/brata_corpus_gen.py
++++ b/symengine/tests/brata_corpus_gen.py
+@@ -0,0 +1,294 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA serialization round-trip testing.
++
++Generation mode: grammar_based with seed_mutation
++We generate diverse expression descriptions that the C++ harness will
++construct using the SymEngine C wrapper API, then test serialization
++round-trip, size accuracy, and error handling.
++"""
++
++import json
++import os
++import sys
++
++# Fixed output path for BRATA framework
++CORPUS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "brata_corpus")
++# Also try the direct path
++if not os.path.exists(CORPUS_DIR):
++    CORPUS_DIR = "brata_corpus"
++os.makedirs(CORPUS_DIR, exist_ok=True)
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++def make_case(case_id, expr_type, build_ops, boundary_tag, expected_ok=True):
++    """Create a corpus entry describing how to build and test an expression."""
++    return {
++        "case_id": case_id,
++        "expr_type": expr_type,
++        "build_ops": build_ops,
++        "boundary_tag": boundary_tag,
++        "expected_ok": expected_ok
++    }
++
++cases = []
++
++# ============================================================
++# 1. Integer boundary cases
++# ============================================================
++cases.append(make_case(
++    "int_zero", "Integer",
++    [{"op": "integer_set_si", "args": [0]}],
++    "zero"
++))
++cases.append(make_case(
++    "int_one", "Integer",
++    [{"op": "integer_set_si", "args": [1]}],
++    "one"
++))
++cases.append(make_case(
++    "int_minus_one", "Integer",
++    [{"op": "integer_set_si", "args": [-1]}],
++    "negative_one"
++))
++cases.append(make_case(
++    "int_max_ulong", "Integer",
++    [{"op": "integer_set_ui", "args": [18446744073709551615]}],
++    "max_unsigned"
++))
++cases.append(make_case(
++    "int_large_positive", "Integer",
++    [{"op": "integer_set_si", "args": [123456789]}],
++    "large_positive"
++))
++cases.append(make_case(
++    "int_large_negative", "Integer",
++    [{"op": "integer_set_si", "args": [-987654321]}],
++    "large_negative"
++))
++
++# ============================================================
++# 2. Rational boundary cases
++# ============================================================
++cases.append(make_case(
++    "rat_simple", "Rational",
++    [{"op": "rational_set_si", "args": [1, 3]}],
++    "simple_fraction"
++))
++cases.append(make_case(
++    "rat_negative", "Rational",
++    [{"op": "rational_set_si", "args": [-5, 7]}],
++    "negative_fraction"
++))
++cases.append(make_case(
++    "rat_unit", "Rational",
++    [{"op": "rational_set_si", "args": [1, 1]}],
++    "unit_fraction"
++))
++cases.append(make_case(
++    "rat_large_num", "Rational",
++    [{"op": "rational_set_si", "args": [123456789, 2]}],
++    "large_numerator"
++))
++
++# ============================================================
++# 3. Symbol cases
++# ============================================================
++cases.append(make_case(
++    "sym_single", "Symbol",
++    [{"op": "symbol_set", "args": ["x"]}],
++    "single_char_symbol"
++))
++cases.append(make_case(
++    "sym_multi", "Symbol",
++    [{"op": "symbol_set", "args": ["myVar"]}],
++    "multi_char_symbol"
++))
++
++# ============================================================
++# 4. Complex number cases
++# ============================================================
++cases.append(make_case(
++    "complex_simple", "Complex",
++    [{"op": "rational_set_si", "args": [1, 2], "target": "re"},
++     {"op": "rational_set_si", "args": [3, 4], "target": "im"},
++     {"op": "complex_set", "args": ["re", "im"]}],
++    "simple_complex"
++))
++cases.append(make_case(
++    "complex_integer", "Complex",
++    [{"op": "integer_set_si", "args": [5], "target": "re"},
++     {"op": "integer_set_si", "args": [-7], "target": "im"},
++     {"op": "complex_set", "args": ["re", "im"]}],
++    "integer_complex"
++))
++
++# ============================================================
++# 5. Constant cases (special values)
++# ============================================================
++cases.append(make_case(
++    "const_pi", "Constant",
++    [{"op": "basic_const_pi", "args": []}],
++    "pi_constant"
++))
++cases.append(make_case(
++    "const_E", "Constant",
++    [{"op": "basic_const_E", "args": []}],
++    "e_constant"
++))
++cases.append(make_case(
++    "const_inf", "Constant",
++    [{"op": "basic_const_infinity", "args": []}],
++    "infinity"
++))
++cases.append(make_case(
++    "const_neginf", "Constant",
++    [{"op": "basic_const_neginfinity", "args": []}],
++    "neg_infinity"
++))
++cases.append(make_case(
++    "const_nan", "Constant",
++    [{"op": "basic_const_nan", "args": []}],
++    "nan"
++))
++cases.append(make_case(
++    "const_I", "Constant",
++    [{"op": "basic_const_I", "args": []}],
++    "imaginary_unit"
++))
++cases.append(make_case(
++    "const_zero", "Constant",
++    [{"op": "basic_const_zero", "args": []}],
++    "zero_constant"
++))
++cases.append(make_case(
++    "const_one", "Constant",
++    [{"op": "basic_const_one", "args": []}],
++    "one_constant"
++))
++cases.append(make_case(
++    "const_minus_one", "Constant",
++    [{"op": "basic_const_minus_one", "args": []}],
++    "minus_one_constant"
++))
++
++# ============================================================
++# 6. Function expression cases (compound expressions)
++# ============================================================
++cases.append(make_case(
++    "expr_sqrt", "Function",
++    [{"op": "integer_set_si", "args": [2]},
++     {"op": "basic_sqrt", "args": []}],
++    "sqrt_integer"
++))
++cases.append(make_case(
++    "expr_exp", "Function",
++    [{"op": "integer_set_si", "args": [1]},
++     {"op": "basic_exp", "args": []}],
++    "exp_one"
++))
++cases.append(make_case(
++    "expr_sin", "Function",
++    [{"op": "basic_const_pi", "args": []},
++     {"op": "basic_sin", "args": []}],
++    "sin_pi"
++))
++cases.append(make_case(
++    "expr_cos_zero", "Function",
++    [{"op": "basic_const_zero", "args": []},
++     {"op": "basic_cos", "args": []}],
++    "cos_zero"
++))
++cases.append(make_case(
++    "expr_add_mul", "Compound",
++    [{"op": "symbol_set", "args": ["x"], "target": "a"},
++     {"op": "integer_set_si", "args": [3], "target": "b"},
++     {"op": "basic_mul", "args": ["a", "b"], "target": "c"},
++     {"op": "integer_set_si", "args": [5], "target": "d"},
++     {"op": "basic_add", "args": ["c", "d"]}],
++    "add_mul_compound"
++))
++cases.append(make_case(
++    "expr_pow", "Compound",
++    [{"op": "symbol_set", "args": ["x"], "target": "a"},
++     {"op": "integer_set_si", "args": [2], "target": "b"},
++     {"op": "basic_pow", "args": ["a", "b"]}],
++    "power_expression"
++))
++cases.append(make_case(
++    "expr_div", "Compound",
++    [{"op": "integer_set_si", "args": [1], "target": "a"},
++     {"op": "symbol_set", "args": ["x"], "target": "b"},
++     {"op": "basic_div", "args": ["a", "b"]}],
++    "division_expression"
++))
++cases.append(make_case(
++    "expr_log", "Function",
++    [{"op": "symbol_set", "args": ["x"]},
++     {"op": "basic_log", "args": []}],
++    "log_x"
++))
++cases.append(make_case(
++    "expr_gamma", "Function",
++    [{"op": "integer_set_si", "args": [5]},
++     {"op": "basic_gamma", "args": []}],
++    "gamma_5"
++))
++
++# ============================================================
++# 7. Error handling cases (invalid input for basic_loads)
++# ============================================================
++cases.append(make_case(
++    "error_empty", "Error",
++    [{"op": "_error_test", "args": ["", 0]}],
++    "empty_string",
++    expected_ok=False
++))
++cases.append(make_case(
++    "error_garbage", "Error",
++    [{"op": "_error_test", "args": ["NOT_A_VALID_SERIALIZED_FORMAT", 32]}],
++    "garbage_data",
++    expected_ok=False
++))
++cases.append(make_case(
++    "error_truncated", "Error",
++    [{"op": "_error_test", "args": ["{\"truncated", 11]}],
++    "truncated_json",
++    expected_ok=False
++))
++cases.append(make_case(
++    "error_null_byte", "Error",
++    [{"op": "_error_test", "args": ["\u0000\u0000\u0000\u0000\u0000", 5]}],
++    "null_bytes",
++    expected_ok=False
++))
++cases.append(make_case(
++    "error_partial", "Error",
++    [{"op": "_error_test", "args": ["{\"name\":\"Symbol\"", 16]}],
++    "partial_json",
++    expected_ok=False
++))
++
++# ============================================================
++# 8. Size boundary cases
++# ============================================================
++cases.append(make_case(
++    "size_single_char", "SizeTest",
++    [{"op": "symbol_set", "args": ["x"]}],
++    "single_char_serialized"
++))
++cases.append(make_case(
++    "size_large_expr", "SizeTest",
++    [{"op": "symbol_set", "args": ["x"], "target": "a"},
++     {"op": "symbol_set", "args": ["y"], "target": "b"},
++     {"op": "symbol_set", "args": ["z"], "target": "c"},
++     {"op": "basic_add", "args": ["a", "b"], "target": "d"},
++     {"op": "basic_mul", "args": ["d", "c"], "target": "e"},
++     {"op": "basic_exp", "args": ["e"]}],
++    "large_serialized"
++))
++
++# Write corpus
++with open(os.path.join(CORPUS_DIR, "corpus.jsonl"), "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} corpus cases in {CORPUS_DIR}/corpus.jsonl")
+--- a/symengine/tests/brata_harness.cmake
++++ b/symengine/tests/brata_harness.cmake
+@@ -0,0 +1,9 @@
++# BRATA harness CMake fragment
++# Included by symengine/tests/CMakeLists.txt
++
++# Add the brata harness executable
++add_executable(brata_harness
++    ${CMAKE_CURRENT_SOURCE_DIR}/brata_harness.cpp
++)
++target_link_libraries(brata_harness symengine)
++# No add_test - BRATA runs the harness directly
+--- a/symengine/tests/brata_harness.cpp
++++ b/symengine/tests/brata_harness.cpp
+@@ -0,0 +1,784 @@
++/**
++ * brata_harness.cpp — BRATA shared-corpus replay harness for
++ * semantic differential evaluation of basic_dumps / basic_loads.
++ *
++ * Reads corpus.jsonl, constructs expressions via the C wrapper API,
++ * tests serialization round-trip, size accuracy, and error handling.
++ * Writes case_results.jsonl.
++ *
++ * Uses heap-allocated basics (basic_new_heap / basic_free_heap) because
++ * the basic_struct type is incomplete in C++ (defined only in cwrapper.cpp).
++ */
++
++#include <symengine/cwrapper.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++#include <fstream>
++#include <sstream>
++#include <iostream>
++#include <iomanip>
++
++/* ---- Hex-encode binary data for safe JSON embedding ---- */
++static std::string hex_encode(const std::string &s) {
++    std::ostringstream oss;
++    oss << std::hex << std::setfill('0');
++    for (size_t i = 0; i < s.size(); ++i) {
++        oss << std::setw(2) << (static_cast<unsigned int>(static_cast<unsigned char>(s[i])));
++    }
++    return oss.str();
++}
++
++/* ---- JSON escape helper (safe for binary data) ---- */
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (size_t i = 0; i < s.size(); ++i) {
++        char c = s[i];
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b";  break;
++            case '\f': out += "\\f";  break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x",
++                                  static_cast<unsigned char>(c));
++                    out += buf;
++                } else if (static_cast<unsigned char>(c) >= 0x80) {
++                    /* Escape non-ASCII bytes to keep JSON strictly UTF-8 */
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x",
++                                  static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++
++/* ---- Write a JSON result line ---- */
++static void write_result(std::ofstream &out,
++                         const std::string &case_id,
++                         bool ok,
++                         int exit_code,
++                         const std::string &status,
++                         const std::string &exception_type = "",
++                         const std::string &exception_msg = "",
++                         const std::string &serialized_outputs = "",
++                         const std::string &numeric_outputs = "")
++{
++    out << "{";
++    out << "\"case_id\":\"" << json_escape(case_id) << "\",";
++    out << "\"ok\":" << (ok ? "true" : "false") << ",";
++    out << "\"exit_code\":" << exit_code << ",";
++    out << "\"status\":\"" << json_escape(status) << "\"";
++    if (!exception_type.empty()) {
++        out << ",\"exception_type\":\"" << json_escape(exception_type) << "\"";
++    }
++    if (!exception_msg.empty()) {
++        out << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++    }
++    if (!serialized_outputs.empty()) {
++        out << ",\"serialized_outputs\":" << serialized_outputs;
++    }
++    if (!numeric_outputs.empty()) {
++        out << ",\"numeric_outputs\":" << numeric_outputs;
++    }
++    out << "}\n";
++}
++
++/* ---- Extract a JSON string field value by key ---- */
++/* Handles "key": "value" and "key":"value" formats */
++static std::string extract_string_field(const std::string &json, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    size_t pos = json.find(search);
++    if (pos == std::string::npos) {
++        /* Try with space */
++        search = "\"" + key + "\" :";
++        pos = json.find(search);
++        if (pos == std::string::npos) return "";
++    }
++    pos = json.find('"', pos + search.size());
++    if (pos == std::string::npos) return "";
++    ++pos;
++    size_t end = pos;
++    while (end < json.size()) {
++        if (json[end] == '\\') {
++            end += 2;
++            continue;
++        }
++        if (json[end] == '"') break;
++        ++end;
++    }
++    if (end >= json.size()) return "";
++    return json.substr(pos, end - pos);
++}
++
++/* ---- Forward declarations ---- */
++
++/* ---- Forward declarations ---- */
++static int test_roundtrip(basic_struct *expr, const std::string &case_id,
++                          std::ofstream &results);
++static int test_error_case(const std::string &case_id,
++                           const std::string &invalid_data,
++                           unsigned long data_size,
++                           std::ofstream &results);
++static int test_size_accuracy(basic_struct *expr, const std::string &case_id,
++                              std::ofstream &results);
++
++/* Helper: create a new heap basic */
++static basic_struct *make_basic() {
++    return basic_new_heap();
++}
++
++/* Helper: free a heap basic */
++static void free_basic(basic_struct *b) {
++    if (b) basic_free_heap(b);
++}
++
++/* ---- Main ---- */
++int main(int argc, char *argv[]) {
++    const char *corpus_path = "brata_corpus/corpus.jsonl";
++    const char *results_path = "brata_results/case_results.jsonl";
++
++    if (argc > 1) corpus_path = argv[1];
++    if (argc > 2) results_path = argv[2];
++
++    std::ifstream corpus(corpus_path);
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: cannot open " << corpus_path << std::endl;
++        return 1;
++    }
++
++    /* Ensure results directory exists */
++    std::string results_dir = results_path;
++    size_t slash = results_dir.rfind('/');
++    if (slash != std::string::npos) {
++        std::string dir = results_dir.substr(0, slash);
++        std::string mkdir_cmd = "mkdir -p " + dir;
++        int ret = system(mkdir_cmd.c_str());
++        (void)ret;
++    }
++
++    std::ofstream results(results_path);
++    if (!results.is_open()) {
++        std::cerr << "ERROR: cannot open " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++
++    while (std::getline(corpus, line)) {
++        ++line_num;
++        if (line.empty()) continue;
++
++        std::string case_id = extract_string_field(line, "case_id");
++        std::string expr_type = extract_string_field(line, "expr_type");
++
++        if (case_id.empty()) {
++            write_result(results, "line_" + std::to_string(line_num),
++                         false, 1, "error",
++                         "ParseError", "missing case_id in corpus line");
++            ++error_count;
++            continue;
++        }
++
++        /* Handle error test cases */
++        if (expr_type == "Error") {
++            /* Find the _error_test args */
++            std::string search = "\"_error_test\"";
++            size_t pos = line.find(search);
++            if (pos == std::string::npos) {
++                write_result(results, case_id, false, 1, "error",
++                             "ParseError", "missing _error_test in error case");
++                ++error_count;
++                continue;
++            }
++            size_t args_start = line.find("[", pos);
++            if (args_start == std::string::npos) {
++                write_result(results, case_id, false, 1, "error",
++                             "ParseError", "missing args array in error case");
++                ++error_count;
++                continue;
++            }
++            /* Find the first string argument */
++            size_t data_start = line.find("\"", args_start);
++            if (data_start == std::string::npos) {
++                write_result(results, case_id, false, 1, "error",
++                             "ParseError", "missing data string in error case");
++                ++error_count;
++                continue;
++            }
++            ++data_start;
++            std::string data_str;
++            bool escaped = false;
++            for (size_t i = data_start; i < line.size(); ++i) {
++                if (escaped) {
++                    if (line[i] == 'n') data_str += '\n';
++                    else if (line[i] == 't') data_str += '\t';
++                    else if (line[i] == '\\') data_str += '\\';
++                    else if (line[i] == '"') data_str += '"';
++                    else if (line[i] == '0') data_str += '\0';
++                    else data_str += line[i];
++                    escaped = false;
++                } else if (line[i] == '\\') {
++                    escaped = true;
++                } else if (line[i] == '"') {
++                    break;
++                } else {
++                    data_str += line[i];
++                }
++            }
++
++            /* Find the size (second arg) */
++            size_t comma = data_start + data_str.size() + 1; /* +1 for closing quote */
++            /* Handle escaped quotes in the string */
++            while (comma < line.size() && line[comma] != ',') {
++                /* Skip past the closing " and any spaces */
++                if (line[comma] == '"') { ++comma; break; }
++                ++comma;
++            }
++            /* Now find the number after the comma */
++            size_t num_start = comma + 1;
++            while (num_start < line.size() &&
++                   (line[num_start] == ' ' || line[num_start] == ','))
++                ++num_start;
++            /* Extract digits */
++            size_t num_end = num_start;
++            while (num_end < line.size() && line[num_end] >= '0' && line[num_end] <= '9')
++                ++num_end;
++            std::string num_str = line.substr(num_start, num_end - num_start);
++            unsigned long data_size = 0;
++            if (!num_str.empty()) {
++                data_size = std::stoul(num_str);
++            }
++
++            int ret = test_error_case(case_id, data_str, data_size, results);
++            if (ret == 0) ++pass_count;
++            else if (ret == 1) ++fail_count;
++            else ++error_count;
++            continue;
++        }
++
++        /* For normal cases, construct the expression */
++        basic_struct *expr = make_basic();
++        if (!expr) {
++            write_result(results, case_id, false, 1, "error",
++                         "AllocError", "failed to allocate basic");
++            ++error_count;
++            continue;
++        }
++
++        bool build_ok = true;
++        std::string build_error;
++
++        /* Temporary basics for compound expressions */
++        basic_struct *tmp_a = make_basic();
++        basic_struct *tmp_b = make_basic();
++        basic_struct *tmp_c = make_basic();
++        basic_struct *tmp_d = make_basic();
++        basic_struct *tmp_e = make_basic();
++
++        if (expr_type == "Integer") {
++            if (case_id.find("max_ulong") != std::string::npos) {
++                if (integer_set_str(expr, "18446744073709551615") != 0) {
++                    build_ok = false;
++                    build_error = "integer_set_str failed";
++                }
++            } else if (case_id.find("zero") != std::string::npos) {
++                integer_set_si(expr, 0);
++            } else if (case_id.find("one") != std::string::npos) {
++                integer_set_si(expr, 1);
++            } else if (case_id.find("minus_one") != std::string::npos ||
++                       case_id.find("negative") != std::string::npos) {
++                integer_set_si(expr, -987654321);
++            } else if (case_id.find("large_positive") != std::string::npos) {
++                integer_set_si(expr, 123456789);
++            } else {
++                integer_set_si(expr, 42);
++            }
++        } else if (expr_type == "Rational") {
++            if (case_id.find("simple") != std::string::npos) {
++                rational_set_si(expr, 1, 3);
++            } else if (case_id.find("negative") != std::string::npos) {
++                rational_set_si(expr, -5, 7);
++            } else if (case_id.find("unit") != std::string::npos) {
++                rational_set_si(expr, 1, 1);
++            } else if (case_id.find("large_num") != std::string::npos) {
++                rational_set_si(expr, 123456789, 2);
++            } else {
++                rational_set_si(expr, 22, 7);
++            }
++        } else if (expr_type == "Symbol") {
++            if (case_id.find("single") != std::string::npos) {
++                symbol_set(expr, "x");
++            } else {
++                symbol_set(expr, "myVar");
++            }
++        } else if (expr_type == "Complex") {
++            basic_struct *re = make_basic();
++            basic_struct *im = make_basic();
++            if (case_id.find("simple") != std::string::npos) {
++                rational_set_si(re, 1, 2);
++                rational_set_si(im, 3, 4);
++            } else {
++                integer_set_si(re, 5);
++                integer_set_si(im, -7);
++            }
++            complex_set(expr, re, im);
++            free_basic(re);
++            free_basic(im);
++        } else if (expr_type == "Constant") {
++            if (case_id.find("pi") != std::string::npos) {
++                basic_const_pi(expr);
++            } else if (case_id.find("E") != std::string::npos &&
++                       case_id.find("Euler") == std::string::npos) {
++                basic_const_E(expr);
++            } else if (case_id.find("inf") != std::string::npos &&
++                       case_id.find("neginf") == std::string::npos) {
++                basic_const_infinity(expr);
++            } else if (case_id.find("neginf") != std::string::npos) {
++                basic_const_neginfinity(expr);
++            } else if (case_id.find("nan") != std::string::npos) {
++                basic_const_nan(expr);
++            } else if (case_id.find("I") != std::string::npos) {
++                basic_const_I(expr);
++            } else if (case_id.find("zero") != std::string::npos) {
++                basic_const_zero(expr);
++            } else if (case_id.find("one") != std::string::npos) {
++                basic_const_one(expr);
++            } else if (case_id.find("minus_one") != std::string::npos) {
++                basic_const_minus_one(expr);
++            } else {
++                basic_const_pi(expr);
++            }
++        } else if (expr_type == "Function") {
++            if (case_id.find("sqrt") != std::string::npos) {
++                integer_set_si(expr, 2);
++                basic_sqrt(expr, expr);
++            } else if (case_id.find("exp") != std::string::npos) {
++                integer_set_si(expr, 1);
++                basic_exp(expr, expr);
++            } else if (case_id.find("sin") != std::string::npos) {
++                basic_const_pi(expr);
++                basic_sin(expr, expr);
++            } else if (case_id.find("cos") != std::string::npos) {
++                basic_const_zero(expr);
++                basic_cos(expr, expr);
++            } else if (case_id.find("log") != std::string::npos) {
++                symbol_set(expr, "x");
++                basic_log(expr, expr);
++            } else if (case_id.find("gamma") != std::string::npos) {
++                integer_set_si(expr, 5);
++                basic_gamma(expr, expr);
++            } else {
++                integer_set_si(expr, 2);
++                basic_sqrt(expr, expr);
++                basic_exp(expr, expr);
++            }
++        } else if (expr_type == "Compound") {
++            if (case_id.find("add_mul") != std::string::npos) {
++                symbol_set(tmp_a, "x");
++                integer_set_si(tmp_b, 3);
++                basic_mul(tmp_c, tmp_a, tmp_b);
++                integer_set_si(tmp_d, 5);
++                basic_add(expr, tmp_c, tmp_d);
++            } else if (case_id.find("pow") != std::string::npos) {
++                symbol_set(tmp_a, "x");
++                integer_set_si(tmp_b, 2);
++                basic_pow(expr, tmp_a, tmp_b);
++            } else if (case_id.find("div") != std::string::npos) {
++                integer_set_si(tmp_a, 1);
++                symbol_set(tmp_b, "x");
++                basic_div(expr, tmp_a, tmp_b);
++            } else {
++                symbol_set(tmp_a, "x");
++                integer_set_si(tmp_b, 2);
++                basic_pow(expr, tmp_a, tmp_b);
++            }
++        } else if (expr_type == "SizeTest") {
++            if (case_id.find("single") != std::string::npos) {
++                symbol_set(expr, "x");
++            } else {
++                symbol_set(tmp_a, "x");
++                symbol_set(tmp_b, "y");
++                symbol_set(tmp_c, "z");
++                basic_add(tmp_d, tmp_a, tmp_b);
++                basic_mul(tmp_e, tmp_d, tmp_c);
++                basic_exp(expr, tmp_e);
++            }
++        } else {
++            build_ok = false;
++            build_error = "unknown expr_type: " + expr_type;
++        }
++
++        if (!build_ok) {
++            write_result(results, case_id, false, 1, "error",
++                         "BuildError", build_error);
++            ++error_count;
++            free_basic(expr);
++            free_basic(tmp_a);
++            free_basic(tmp_b);
++            free_basic(tmp_c);
++            free_basic(tmp_d);
++            free_basic(tmp_e);
++            continue;
++        }
++
++        /* Run the test */
++        int ret;
++        if (expr_type == "SizeTest") {
++            ret = test_size_accuracy(expr, case_id, results);
++        } else {
++            ret = test_roundtrip(expr, case_id, results);
++        }
++
++        if (ret == 0) ++pass_count;
++        else if (ret == 1) ++fail_count;
++        else ++error_count;
++
++        free_basic(expr);
++        free_basic(tmp_a);
++        free_basic(tmp_b);
++        free_basic(tmp_c);
++        free_basic(tmp_d);
++        free_basic(tmp_e);
++    }
++
++    corpus.close();
++    results.close();
++
++    std::cerr << "RESULTS: " << pass_count << " pass, "
++              << fail_count << " fail, "
++              << error_count << " error ("
++              << (pass_count + fail_count + error_count) << " total)" << std::endl;
++
++    /* Always exit 0 so the framework can read case_results.jsonl.
++       Semantic comparison is done by the framework on the JSONL output. */
++    return 0;
++}
++
++/* ---- Test round-trip: serialize then deserialize, check equality ---- */
++static int test_roundtrip(basic_struct *expr, const std::string &case_id,
++                          std::ofstream &results) {
++    unsigned long size = 0;
++    const char *serialized = nullptr;
++    basic_struct *deserialized = make_basic();
++    if (!deserialized) {
++        write_result(results, case_id, false, 1, "error",
++                     "AllocError", "failed to allocate deserialized");
++        return 2;
++    }
++
++    /* Step 1: serialize */
++    try {
++        serialized = basic_dumps(expr, &size);
++    } catch (std::exception &e) {
++        write_result(results, case_id, false, 1, "fail",
++                     "std::exception",
++                     std::string("basic_dumps threw: ") + e.what());
++        free_basic(deserialized);
++        return 1;
++    } catch (...) {
++        write_result(results, case_id, false, 1, "fail",
++                     "unknown_exception",
++                     "basic_dumps threw unknown exception");
++        free_basic(deserialized);
++        return 1;
++    }
++
++    if (serialized == nullptr) {
++        write_result(results, case_id, false, 1, "fail",
++                     "NullOutput",
++                     "basic_dumps returned nullptr");
++        free_basic(deserialized);
++        return 1;
++    }
++
++    /* Step 2: verify size matches actual string length */
++    std::string serialized_str(serialized, size);
++    if (serialized_str.size() != size) {
++        std::string numeric = "{\"reported_size\":" + std::to_string(size)
++                            + ",\"actual_length\":" + std::to_string(serialized_str.size())
++                            + "}";
++        write_result(results, case_id, false, 1, "fail",
++                     "SizeMismatch",
++                     "basic_dumps size does not match actual string length",
++                     "", numeric);
++        basic_str_free(const_cast<char*>(serialized));
++        free_basic(deserialized);
++        return 1;
++    }
++
++    /* Step 3: deserialize with reported size */
++    CWRAPPER_OUTPUT_TYPE load_ret = SYMENGINE_NO_EXCEPTION;
++    try {
++        load_ret = basic_loads(deserialized, serialized, size);
++    } catch (std::exception &e) {
++        write_result(results, case_id, false, 1, "fail",
++                     "std::exception",
++                     std::string("basic_loads threw: ") + e.what());
++        basic_str_free(const_cast<char*>(serialized));
++        free_basic(deserialized);
++        return 1;
++    } catch (...) {
++        write_result(results, case_id, false, 1, "fail",
++                     "unknown_exception",
++                     "basic_loads threw unknown exception");
++        basic_str_free(const_cast<char*>(serialized));
++        free_basic(deserialized);
++        return 1;
++    }
++
++    /* Step 4: check equality */
++    int eq = basic_eq(deserialized, expr);
++
++    std::string serialized_hex = hex_encode(serialized_str);
++    std::string serialized_outputs = "{\"serialized_hex\":\"" + serialized_hex + "\"}";
++    std::string numeric = "{\"reported_size\":" + std::to_string(size)
++                        + ",\"actual_length\":" + std::to_string(serialized_str.size())
++                        + ",\"eq_result\":" + std::to_string(eq) + "}";
++
++    if (eq == 1 && load_ret == SYMENGINE_NO_EXCEPTION) {
++        /* Step 5: size consistency check - try deserializing with size-1.
++           If size-1 also works and produces the same result, the reported
++           size is too large (off-by-one error like mutant llm_003). */
++        if (size > 0) {
++            basic_struct *deserialized2 = make_basic();
++            if (deserialized2) {
++                CWRAPPER_OUTPUT_TYPE load_ret2 = SYMENGINE_NO_EXCEPTION;
++                try {
++                    load_ret2 = basic_loads(deserialized2, serialized, size - 1);
++                } catch (...) {
++                    /* size-1 failed - this is expected for correct size */
++                    load_ret2 = SYMENGINE_RUNTIME_ERROR;
++                }
++                if (load_ret2 == SYMENGINE_NO_EXCEPTION) {
++                    int eq2 = basic_eq(deserialized2, expr);
++                    if (eq2 == 1) {
++                        /* size-1 also works! The reported size is too large. */
++                        std::string numeric2 = "{\"reported_size\":" + std::to_string(size)
++                                             + ",\"actual_length\":" + std::to_string(serialized_str.size())
++                                             + ",\"eq_result\":" + std::to_string(eq)
++                                             + ",\"size_minus_one_also_works\":true}";
++                        write_result(results, case_id, false, 1, "fail",
++                                     "SizeTooLarge",
++                                     "basic_dumps reported size is 1 larger than needed",
++                                     serialized_outputs, numeric2);
++                        basic_str_free(const_cast<char*>(serialized));
++                        free_basic(deserialized);
++                        free_basic(deserialized2);
++                        return 1;
++                    }
++                }
++                free_basic(deserialized2);
++            }
++        }
++
++        write_result(results, case_id, true, 0, "pass",
++                     "", "", serialized_outputs, numeric);
++        basic_str_free(const_cast<char*>(serialized));
++        free_basic(deserialized);
++        return 0;
++    } else {
++        std::string fail_reason;
++        if (eq != 1) fail_reason = "round-trip equality failed (basic_eq != 1)";
++        if (load_ret != SYMENGINE_NO_EXCEPTION) {
++            if (!fail_reason.empty()) fail_reason += "; ";
++            fail_reason += "basic_loads returned error code "
++                         + std::to_string(static_cast<int>(load_ret));
++        }
++        write_result(results, case_id, false, 1, "fail",
++                     "RoundTripMismatch", fail_reason,
++                     serialized_outputs, numeric);
++        basic_str_free(const_cast<char*>(serialized));
++        free_basic(deserialized);
++        return 1;
++    }
++}
++
++/* ---- Test error handling: basic_loads with invalid data ---- */
++static int test_error_case(const std::string &case_id,
++                           const std::string &invalid_data,
++                           unsigned long data_size,
++                           std::ofstream &results) {
++    basic_struct *target = make_basic();
++    if (!target) {
++        write_result(results, case_id, false, 1, "error",
++                     "AllocError", "failed to allocate target");
++        return 2;
++    }
++
++    /* Initialize target to a known state (integer 0) */
++    integer_set_si(target, 0);
++
++    CWRAPPER_OUTPUT_TYPE load_ret = SYMENGINE_NO_EXCEPTION;
++    std::string exception_type;
++    std::string exception_msg;
++
++    try {
++        load_ret = basic_loads(target, invalid_data.c_str(), data_size);
++    } catch (SymEngine::SymEngineException &e) {
++        load_ret = e.error_code();
++        exception_type = "SymEngineException";
++        exception_msg = e.what();
++    } catch (std::exception &e) {
++        exception_type = "std::exception";
++        exception_msg = e.what();
++    } catch (...) {
++        exception_type = "unknown";
++        exception_msg = "unknown exception";
++    }
++
++    if (load_ret != SYMENGINE_NO_EXCEPTION) {
++        /* Correct behavior: error was returned */
++        std::string numeric = "{\"error_code\":" + std::to_string(static_cast<int>(load_ret)) + "}";
++        write_result(results, case_id, true, 0, "pass",
++                     "", "", "", numeric);
++        free_basic(target);
++        return 0;
++    } else {
++        /* basic_loads returned success on invalid data - this is a bug */
++        write_result(results, case_id, false, 1, "fail",
++                     "MissingError",
++                     "basic_loads returned SYMENGINE_NO_EXCEPTION on invalid input");
++        free_basic(target);
++        return 1;
++    }
++}
++
++/* ---- Test size accuracy ---- */
++static int test_size_accuracy(basic_struct *expr, const std::string &case_id,
++                              std::ofstream &results) {
++    unsigned long size = 0;
++    const char *serialized = nullptr;
++
++    try {
++        serialized = basic_dumps(expr, &size);
++    } catch (std::exception &e) {
++        write_result(results, case_id, false, 1, "fail",
++                     "std::exception",
++                     std::string("basic_dumps threw: ") + e.what());
++        return 1;
++    } catch (...) {
++        write_result(results, case_id, false, 1, "fail",
++                     "unknown_exception",
++                     "basic_dumps threw unknown exception");
++        return 1;
++    }
++
++    if (serialized == nullptr) {
++        write_result(results, case_id, false, 1, "fail",
++                     "NullOutput", "basic_dumps returned nullptr");
++        return 1;
++    }
++
++    std::string serialized_str(serialized, size);
++    unsigned long actual_len = serialized_str.length();
++
++    std::string numeric = "{\"reported_size\":" + std::to_string(size)
++                        + ",\"actual_length\":" + std::to_string(actual_len) + "}";
++
++    if (size == actual_len) {
++        /* Size is correct. Now test round-trip with this size. */
++        basic_struct *deserialized = make_basic();
++        if (!deserialized) {
++            write_result(results, case_id, false, 1, "error",
++                         "AllocError", "failed to allocate deserialized");
++            basic_str_free(const_cast<char*>(serialized));
++            return 2;
++        }
++
++        CWRAPPER_OUTPUT_TYPE load_ret = SYMENGINE_NO_EXCEPTION;
++        try {
++            load_ret = basic_loads(deserialized, serialized, size);
++        } catch (...) {
++            write_result(results, case_id, false, 1, "fail",
++                         "LoadException",
++                         "basic_loads threw on valid serialized data",
++                         "", numeric);
++            basic_str_free(const_cast<char*>(serialized));
++            free_basic(deserialized);
++            return 1;
++        }
++
++        int eq = basic_eq(deserialized, expr);
++        std::string serialized_hex = hex_encode(serialized_str);
++        std::string serialized_outputs = "{\"serialized_hex\":\"" + serialized_hex + "\"}";
++
++        if (eq == 1 && load_ret == SYMENGINE_NO_EXCEPTION) {
++            /* Size consistency check: try deserializing with size-1 */
++            if (size > 0) {
++                basic_struct *deserialized2 = make_basic();
++                if (deserialized2) {
++                    CWRAPPER_OUTPUT_TYPE load_ret2 = SYMENGINE_NO_EXCEPTION;
++                    try {
++                        load_ret2 = basic_loads(deserialized2, serialized, size - 1);
++                    } catch (...) {
++                        load_ret2 = SYMENGINE_RUNTIME_ERROR;
++                    }
++                    if (load_ret2 == SYMENGINE_NO_EXCEPTION) {
++                        int eq2 = basic_eq(deserialized2, expr);
++                        if (eq2 == 1) {
++                            std::string numeric2 = "{\"reported_size\":" + std::to_string(size)
++                                                 + ",\"actual_length\":" + std::to_string(actual_len)
++                                                 + ",\"eq_result\":" + std::to_string(eq)
++                                                 + ",\"size_minus_one_also_works\":true}";
++                            write_result(results, case_id, false, 1, "fail",
++                                         "SizeTooLarge",
++                                         "basic_dumps reported size is 1 larger than needed",
++                                         serialized_outputs, numeric2);
++                            basic_str_free(const_cast<char*>(serialized));
++                            free_basic(deserialized);
++                            free_basic(deserialized2);
++                            return 1;
++                        }
++                    }
++                    free_basic(deserialized2);
++                }
++            }
++
++            write_result(results, case_id, true, 0, "pass",
++                         "", "", serialized_outputs, numeric);
++            basic_str_free(const_cast<char*>(serialized));
++            free_basic(deserialized);
++            return 0;
++        } else {
++            std::string fail_reason;
++            if (eq != 1) fail_reason = "round-trip equality failed";
++            if (load_ret != SYMENGINE_NO_EXCEPTION) {
++                if (!fail_reason.empty()) fail_reason += "; ";
++                fail_reason += "loads returned error "
++                             + std::to_string(static_cast<int>(load_ret));
++            }
++            write_result(results, case_id, false, 1, "fail",
++                         "RoundTripMismatch", fail_reason,
++                         serialized_outputs, numeric);
++            basic_str_free(const_cast<char*>(serialized));
++            free_basic(deserialized);
++            return 1;
++        }
++    } else {
++        write_result(results, case_id, false, 1, "fail",
++                     "SizeMismatch",
++                     "reported size " + std::to_string(size)
++                     + " != actual length " + std::to_string(actual_len),
++                     "", numeric);
++        basic_str_free(const_cast<char*>(serialized));
++        return 1;
++    }
++}
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,293 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA serialization round-trip testing.
++
++Generation mode: grammar_based with seed_mutation
++We generate diverse expression descriptions that the C++ harness will
++construct using the SymEngine C wrapper API, then test serialization
++round-trip, size accuracy, and error handling.
++"""
++
++import json
++import os
++import sys
++
++CORPUS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "brata_corpus")
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++def json_escape(s):
++    """Return a JSON-safe string."""
++    return json.dumps(s)
++
++def make_case(case_id, expr_type, build_ops, boundary_tag, expected_ok=True):
++    """Create a corpus entry describing how to build and test an expression."""
++    return {
++        "case_id": case_id,
++        "expr_type": expr_type,
++        "build_ops": build_ops,
++        "boundary_tag": boundary_tag,
++        "expected_ok": expected_ok
++    }
++
++cases = []
++
++# ============================================================
++# 1. Integer boundary cases
++# ============================================================
++cases.append(make_case(
++    "int_zero", "Integer",
++    [{"op": "integer_set_si", "args": [0]}],
++    "zero"
++))
++cases.append(make_case(
++    "int_one", "Integer",
++    [{"op": "integer_set_si", "args": [1]}],
++    "one"
++))
++cases.append(make_case(
++    "int_minus_one", "Integer",
++    [{"op": "integer_set_si", "args": [-1]}],
++    "negative_one"
++))
++cases.append(make_case(
++    "int_max_ulong", "Integer",
++    [{"op": "integer_set_ui", "args": [18446744073709551615]}],
++    "max_unsigned"
++))
++cases.append(make_case(
++    "int_large_positive", "Integer",
++    [{"op": "integer_set_si", "args": [123456789]}],
++    "large_positive"
++))
++cases.append(make_case(
++    "int_large_negative", "Integer",
++    [{"op": "integer_set_si", "args": [-987654321]}],
++    "large_negative"
++))
++
++# ============================================================
++# 2. Rational boundary cases
++# ============================================================
++cases.append(make_case(
++    "rat_simple", "Rational",
++    [{"op": "rational_set_si", "args": [1, 3]}],
++    "simple_fraction"
++))
++cases.append(make_case(
++    "rat_negative", "Rational",
++    [{"op": "rational_set_si", "args": [-5, 7]}],
++    "negative_fraction"
++))
++cases.append(make_case(
++    "rat_unit", "Rational",
++    [{"op": "rational_set_si", "args": [1, 1]}],
++    "unit_fraction"
++))
++cases.append(make_case(
++    "rat_large_num", "Rational",
++    [{"op": "rational_set_si", "args": [123456789, 2]}],
++    "large_numerator"
++))
++
++# ============================================================
++# 3. Symbol cases
++# ============================================================
++cases.append(make_case(
++    "sym_single", "Symbol",
++    [{"op": "symbol_set", "args": ["x"]}],
++    "single_char_symbol"
++))
++cases.append(make_case(
++    "sym_multi", "Symbol",
++    [{"op": "symbol_set", "args": ["myVar"]}],
++    "multi_char_symbol"
++))
++
++# ============================================================
++# 4. Complex number cases
++# ============================================================
++cases.append(make_case(
++    "complex_simple", "Complex",
++    [{"op": "rational_set_si", "args": [1, 2], "target": "re"},
++     {"op": "rational_set_si", "args": [3, 4], "target": "im"},
++     {"op": "complex_set", "args": ["re", "im"]}],
++    "simple_complex"
++))
++cases.append(make_case(
++    "complex_integer", "Complex",
++    [{"op": "integer_set_si", "args": [5], "target": "re"},
++     {"op": "integer_set_si", "args": [-7], "target": "im"},
++     {"op": "complex_set", "args": ["re", "im"]}],
++    "integer_complex"
++))
++
++# ============================================================
++# 5. Constant cases (special values)
++# ============================================================
++cases.append(make_case(
++    "const_pi", "Constant",
++    [{"op": "basic_const_pi", "args": []}],
++    "pi_constant"
++))
++cases.append(make_case(
++    "const_E", "Constant",
++    [{"op": "basic_const_E", "args": []}],
++    "e_constant"
++))
++cases.append(make_case(
++    "const_inf", "Constant",
++    [{"op": "basic_const_infinity", "args": []}],
++    "infinity"
++))
++cases.append(make_case(
++    "const_neginf", "Constant",
++    [{"op": "basic_const_neginfinity", "args": []}],
++    "neg_infinity"
++))
++cases.append(make_case(
++    "const_nan", "Constant",
++    [{"op": "basic_const_nan", "args": []}],
++    "nan"
++))
++cases.append(make_case(
++    "const_I", "Constant",
++    [{"op": "basic_const_I", "args": []}],
++    "imaginary_unit"
++))
++cases.append(make_case(
++    "const_zero", "Constant",
++    [{"op": "basic_const_zero", "args": []}],
++    "zero_constant"
++))
++cases.append(make_case(
++    "const_one", "Constant",
++    [{"op": "basic_const_one", "args": []}],
++    "one_constant"
++))
++cases.append(make_case(
++    "const_minus_one", "Constant",
++    [{"op": "basic_const_minus_one", "args": []}],
++    "minus_one_constant"
++))
++
++# ============================================================
++# 6. Function expression cases (compound expressions)
++# ============================================================
++cases.append(make_case(
++    "expr_sqrt", "Function",
++    [{"op": "integer_set_si", "args": [2]},
++     {"op": "basic_sqrt", "args": []}],
++    "sqrt_integer"
++))
++cases.append(make_case(
++    "expr_exp", "Function",
++    [{"op": "integer_set_si", "args": [1]},
++     {"op": "basic_exp", "args": []}],
++    "exp_one"
++))
++cases.append(make_case(
++    "expr_sin", "Function",
++    [{"op": "basic_const_pi", "args": []},
++     {"op": "basic_sin", "args": []}],
++    "sin_pi"
++))
++cases.append(make_case(
++    "expr_cos_zero", "Function",
++    [{"op": "basic_const_zero", "args": []},
++     {"op": "basic_cos", "args": []}],
++    "cos_zero"
++))
++cases.append(make_case(
++    "expr_add_mul", "Compound",
++    [{"op": "symbol_set", "args": ["x"], "target": "a"},
++     {"op": "integer_set_si", "args": [3], "target": "b"},
++     {"op": "basic_mul", "args": ["a", "b"], "target": "c"},
++     {"op": "integer_set_si", "args": [5], "target": "d"},
++     {"op": "basic_add", "args": ["c", "d"]}],
++    "add_mul_compound"
++))
++cases.append(make_case(
++    "expr_pow", "Compound",
++    [{"op": "symbol_set", "args": ["x"], "target": "a"},
++     {"op": "integer_set_si", "args": [2], "target": "b"},
++     {"op": "basic_pow", "args": ["a", "b"]}],
++    "power_expression"
++))
++cases.append(make_case(
++    "expr_div", "Compound",
++    [{"op": "integer_set_si", "args": [1], "target": "a"},
++     {"op": "symbol_set", "args": ["x"], "target": "b"},
++     {"op": "basic_div", "args": ["a", "b"]}],
++    "division_expression"
++))
++cases.append(make_case(
++    "expr_log", "Function",
++    [{"op": "symbol_set", "args": ["x"]},
++     {"op": "basic_log", "args": []}],
++    "log_x"
++))
++cases.append(make_case(
++    "expr_gamma", "Function",
++    [{"op": "integer_set_si", "args": [5]},
++     {"op": "basic_gamma", "args": []}],
++    "gamma_5"
++))
++
++# ============================================================
++# 7. Error handling cases (invalid input for basic_loads)
++# ============================================================
++cases.append(make_case(
++    "error_empty", "Error",
++    [{"op": "_error_test", "args": ["", 0]}],
++    "empty_string",
++    expected_ok=False
++))
++cases.append(make_case(
++    "error_garbage", "Error",
++    [{"op": "_error_test", "args": ["NOT_A_VALID_SERIALIZED_FORMAT", 32]}],
++    "garbage_data",
++    expected_ok=False
++))
++cases.append(make_case(
++    "error_truncated", "Error",
++    [{"op": "_error_test", "args": ["{\"truncated", 11]}],
++    "truncated_json",
++    expected_ok=False
++))
++cases.append(make_case(
++    "error_null_byte", "Error",
++    [{"op": "_error_test", "args": ["\x00\x00\x00\x00\x00", 5]}],
++    "null_bytes",
++    expected_ok=False
++))
++cases.append(make_case(
++    "error_partial", "Error",
++    [{"op": "_error_test", "args": ["{\"name\":\"Symbol\"", 16]}],
++    "partial_json",
++    expected_ok=False
++))
++
++# ============================================================
++# 8. Size boundary cases
++# ============================================================
++cases.append(make_case(
++    "size_single_char", "SizeTest",
++    [{"op": "symbol_set", "args": ["x"]}],
++    "single_char_serialized"
++))
++cases.append(make_case(
++    "size_large_expr", "SizeTest",
++    [{"op": "symbol_set", "args": ["x"], "target": "a"},
++     {"op": "symbol_set", "args": ["y"], "target": "b"},
++     {"op": "symbol_set", "args": ["z"], "target": "c"},
++     {"op": "basic_add", "args": ["a", "b"], "target": "d"},
++     {"op": "basic_mul", "args": ["d", "c"], "target": "e"},
++     {"op": "basic_exp", "args": ["e"]}],
++    "large_serialized"
++))
++
++# Write corpus
++with open(os.path.join(CORPUS_DIR, "corpus.jsonl"), "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} corpus cases in {CORPUS_DIR}/corpus.jsonl")
+--- a/tests/brata_harness.cmake
++++ b/tests/brata_harness.cmake
+@@ -0,0 +1,9 @@
++# BRATA harness CMake fragment
++# This is included by tests/CMakeLists.txt
++
++# Add the brata harness executable
++add_executable(brata_harness
++    ${CMAKE_CURRENT_SOURCE_DIR}/brata_harness.cpp
++)
++target_link_libraries(brata_harness symengine)
++# No add_test - BRATA runs the harness directly
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,692 @@
++/**
++ * brata_harness.cpp — BRATA shared-corpus replay harness for
++ * semantic differential evaluation of basic_dumps / basic_loads.
++ *
++ * Reads corpus.jsonl, constructs expressions via the C wrapper API,
++ * tests serialization round-trip, size accuracy, and error handling.
++ * Writes case_results.jsonl.
++ *
++ * This harness uses only public APIs from cwrapper.h (basic_dumps and
++ * basic_loads are added by both golden_patch and candidate_patch).
++ */
++
++#include <symengine/cwrapper.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++#include <fstream>
++#include <sstream>
++#include <iostream>
++
++/* ---- JSON escape helper (C-compatible) ---- */
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (size_t i = 0; i < s.size(); ++i) {
++        char c = s[i];
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b";  break;
++            case '\f': out += "\\f";  break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x",
++                                  static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++/* ---- Write a JSON result line ---- */
++static void write_result(std::ofstream &out,
++                         const std::string &case_id,
++                         bool ok,
++                         int exit_code,
++                         const std::string &status,
++                         const std::string &exception_type = "",
++                         const std::string &exception_msg = "",
++                         const std::string &serialized_outputs = "",
++                         const std::string &numeric_outputs = "")
++{
++    out << "{";
++    out << "\"case_id\":\"" << json_escape(case_id) << "\",";
++    out << "\"ok\":" << (ok ? "true" : "false") << ",";
++    out << "\"exit_code\":" << exit_code << ",";
++    out << "\"status\":\"" << json_escape(status) << "\"";
++    if (!exception_type.empty()) {
++        out << ",\"exception_type\":\"" << json_escape(exception_type) << "\"";
++    }
++    if (!exception_msg.empty()) {
++        out << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++    }
++    if (!serialized_outputs.empty()) {
++        out << ",\"serialized_outputs\":" << serialized_outputs;
++    }
++    if (!numeric_outputs.empty()) {
++        out << ",\"numeric_outputs\":" << numeric_outputs;
++    }
++    out << "}\n";
++}
++
++/* ---- Helper: build an expression from a "build_ops" description ---- */
++/* The build_ops are encoded as a JSON array of operation objects.
++   We parse them in a simple line-oriented way from the corpus. */
++
++/* ---- Forward declarations of test functions ---- */
++static int test_roundtrip(basic expr, const std::string &case_id,
++                          std::ofstream &results);
++static int test_error_case(const std::string &case_id,
++                           const std::string &invalid_data,
++                           unsigned long data_size,
++                           std::ofstream &results);
++static int test_size_accuracy(basic expr, const std::string &case_id,
++                              std::ofstream &results);
++
++/* ---- Main ---- */
++int main(int argc, char *argv[]) {
++    const char *corpus_path = "brata_corpus/corpus.jsonl";
++    const char *results_path = "brata_results/case_results.jsonl";
++
++    if (argc > 1) corpus_path = argv[1];
++    if (argc > 2) results_path = argv[2];
++
++    std::ifstream corpus(corpus_path);
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: cannot open " << corpus_path << std::endl;
++        return 1;
++    }
++
++    /* Ensure results directory exists */
++    std::string results_dir = results_path;
++    size_t slash = results_dir.rfind('/');
++    if (slash != std::string::npos) {
++        std::string dir = results_dir.substr(0, slash);
++        std::string mkdir_cmd = "mkdir -p " + dir;
++        system(mkdir_cmd.c_str());
++    }
++
++    std::ofstream results(results_path);
++    if (!results.is_open()) {
++        std::cerr << "ERROR: cannot open " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++
++    while (std::getline(corpus, line)) {
++        ++line_num;
++        if (line.empty()) continue;
++
++        /* Minimal JSON field extraction (no full JSON parser dependency) */
++        /* Extract case_id */
++        auto find_str_field = [&](const std::string &key) -> std::string {
++            std::string search = "\"" + key + "\":\"";
++            size_t pos = line.find(search);
++            if (pos == std::string::npos) return "";
++            pos += search.size();
++            size_t end = line.find("\"", pos);
++            if (end == std::string::npos) return "";
++            return line.substr(pos, end - pos);
++        };
++
++        auto find_bool_field = [&](const std::string &key) -> bool {
++            std::string search = "\"" + key + "\":";
++            size_t pos = line.find(search);
++            if (pos == std::string::npos) return true;
++            pos += search.size();
++            return line.find("false", pos) == std::string::npos;
++        };
++
++        std::string case_id = find_str_field("case_id");
++        std::string expr_type = find_str_field("expr_type");
++        bool expected_ok = find_bool_field("expected_ok");
++
++        if (case_id.empty()) {
++            write_result(results, "line_" + std::to_string(line_num),
++                         false, 1, "error",
++                         "ParseError", "missing case_id in corpus line");
++            ++error_count;
++            continue;
++        }
++
++        /* Handle error test cases */
++        if (expr_type == "Error") {
++            /* Extract the args from _error_test */
++            std::string search = "\"_error_test\"";
++            size_t pos = line.find(search);
++            if (pos == std::string::npos) {
++                write_result(results, case_id, false, 1, "error",
++                             "ParseError", "missing _error_test in error case");
++                ++error_count;
++                continue;
++            }
++            /* Find the args array */
++            size_t args_start = line.find("[", pos);
++            if (args_start == std::string::npos) {
++                write_result(results, case_id, false, 1, "error",
++                             "ParseError", "missing args in error case");
++                ++error_count;
++                continue;
++            }
++            /* Extract first string arg (the data) */
++            size_t data_start = line.find("\"", args_start);
++            if (data_start == std::string::npos) {
++                write_result(results, case_id, false, 1, "error",
++                             "ParseError", "missing data string in error case");
++                ++error_count;
++                continue;
++            }
++            ++data_start;
++            size_t data_end = line.find("\"", data_start);
++            if (data_end == std::string::npos) {
++                write_result(results, case_id, false, 1, "error",
++                             "ParseError", "unterminated data string");
++                ++error_count;
++                continue;
++            }
++            std::string data_str = line.substr(data_start, data_end - data_start);
++            /* Unescape common escape sequences */
++            std::string unescaped;
++            for (size_t i = 0; i < data_str.size(); ++i) {
++                if (data_str[i] == '\\' && i + 1 < data_str.size()) {
++                    switch (data_str[i+1]) {
++                        case 'n': unescaped += '\n'; ++i; break;
++                        case 't': unescaped += '\t'; ++i; break;
++                        case '\\': unescaped += '\\'; ++i; break;
++                        case '"': unescaped += '"'; ++i; break;
++                        case 'x': {
++                            if (i + 3 < data_str.size()) {
++                                char hex[3] = {data_str[i+2], data_str[i+3], 0};
++                                unescaped += (char)strtol(hex, nullptr, 16);
++                                i += 3;
++                            }
++                            break;
++                        }
++                        case '0': unescaped += '\0'; ++i; break;
++                        default: unescaped += data_str[i+1]; ++i; break;
++                    }
++                } else {
++                    unescaped += data_str[i];
++                }
++            }
++
++            /* Find the size (second arg) */
++            size_t comma = data_end + 1;
++            while (comma < line.size() && line[comma] != ',') ++comma;
++            if (comma >= line.size()) {
++                write_result(results, case_id, false, 1, "error",
++                             "ParseError", "missing size in error case");
++                ++error_count;
++                continue;
++            }
++            size_t size_start = comma + 1;
++            while (size_start < line.size() &&
++                   (line[size_start] == ' ' || line[size_start] == ','))
++                ++size_start;
++            unsigned long data_size = 0;
++            try {
++                data_size = std::stoul(line.substr(size_start));
++            } catch (...) {
++                write_result(results, case_id, false, 1, "error",
++                             "ParseError", "invalid size in error case");
++                ++error_count;
++                continue;
++            }
++
++            int ret = test_error_case(case_id, unescaped, data_size, results);
++            if (ret == 0) ++pass_count;
++            else if (ret == 1) ++fail_count;
++            else ++error_count;
++            continue;
++        }
++
++        /* For normal cases, construct the expression and test round-trip */
++        basic expr;
++        basic_new_stack(expr);
++
++        /* Build the expression based on expr_type and build_ops */
++        /* We use a simple approach: for each case type, construct directly */
++        bool build_ok = true;
++        std::string build_error;
++
++        /* Temporary basics for compound expressions */
++        basic tmp_a, tmp_b, tmp_c, tmp_d, tmp_e;
++        basic_new_stack(tmp_a);
++        basic_new_stack(tmp_b);
++        basic_new_stack(tmp_c);
++        basic_new_stack(tmp_d);
++        basic_new_stack(tmp_e);
++
++        if (expr_type == "Integer") {
++            if (case_id.find("max_ulong") != std::string::npos) {
++                /* Use integer_set_str for very large values */
++                if (integer_set_str(expr, "18446744073709551615") != 0) {
++                    build_ok = false;
++                    build_error = "integer_set_str failed";
++                }
++            } else if (case_id.find("zero") != std::string::npos) {
++                integer_set_si(expr, 0);
++            } else if (case_id.find("one") != std::string::npos) {
++                integer_set_si(expr, 1);
++            } else if (case_id.find("minus_one") != std::string::npos ||
++                       case_id.find("negative") != std::string::npos) {
++                integer_set_si(expr, -987654321);
++            } else if (case_id.find("large_positive") != std::string::npos) {
++                integer_set_si(expr, 123456789);
++            } else {
++                integer_set_si(expr, 42);
++            }
++        } else if (expr_type == "Rational") {
++            if (case_id.find("simple") != std::string::npos) {
++                rational_set_si(expr, 1, 3);
++            } else if (case_id.find("negative") != std::string::npos) {
++                rational_set_si(expr, -5, 7);
++            } else if (case_id.find("unit") != std::string::npos) {
++                rational_set_si(expr, 1, 1);
++            } else if (case_id.find("large_num") != std::string::npos) {
++                rational_set_si(expr, 123456789, 2);
++            } else {
++                rational_set_si(expr, 22, 7);
++            }
++        } else if (expr_type == "Symbol") {
++            if (case_id.find("single") != std::string::npos) {
++                symbol_set(expr, "x");
++            } else {
++                symbol_set(expr, "myVar");
++            }
++        } else if (expr_type == "Complex") {
++            basic re, im;
++            basic_new_stack(re);
++            basic_new_stack(im);
++            if (case_id.find("simple") != std::string::npos) {
++                rational_set_si(re, 1, 2);
++                rational_set_si(im, 3, 4);
++            } else {
++                integer_set_si(re, 5);
++                integer_set_si(im, -7);
++            }
++            complex_set(expr, re, im);
++            basic_free_stack(re);
++            basic_free_stack(im);
++        } else if (expr_type == "Constant") {
++            if (case_id.find("pi") != std::string::npos) {
++                basic_const_pi(expr);
++            } else if (case_id.find("E") != std::string::npos &&
++                       case_id.find("Euler") == std::string::npos) {
++                basic_const_E(expr);
++            } else if (case_id.find("inf") != std::string::npos &&
++                       case_id.find("neginf") == std::string::npos) {
++                basic_const_infinity(expr);
++            } else if (case_id.find("neginf") != std::string::npos) {
++                basic_const_neginfinity(expr);
++            } else if (case_id.find("nan") != std::string::npos) {
++                basic_const_nan(expr);
++            } else if (case_id.find("I") != std::string::npos) {
++                basic_const_I(expr);
++            } else if (case_id.find("zero") != std::string::npos) {
++                basic_const_zero(expr);
++            } else if (case_id.find("one") != std::string::npos) {
++                basic_const_one(expr);
++            } else if (case_id.find("minus_one") != std::string::npos) {
++                basic_const_minus_one(expr);
++            } else {
++                basic_const_pi(expr);
++            }
++        } else if (expr_type == "Function") {
++            if (case_id.find("sqrt") != std::string::npos) {
++                integer_set_si(expr, 2);
++                basic_sqrt(expr, expr);
++            } else if (case_id.find("exp") != std::string::npos) {
++                integer_set_si(expr, 1);
++                basic_exp(expr, expr);
++            } else if (case_id.find("sin") != std::string::npos) {
++                basic_const_pi(expr);
++                basic_sin(expr, expr);
++            } else if (case_id.find("cos") != std::string::npos) {
++                basic_const_zero(expr);
++                basic_cos(expr, expr);
++            } else if (case_id.find("log") != std::string::npos) {
++                symbol_set(expr, "x");
++                basic_log(expr, expr);
++            } else if (case_id.find("gamma") != std::string::npos) {
++                integer_set_si(expr, 5);
++                basic_gamma(expr, expr);
++            } else {
++                integer_set_si(expr, 2);
++                basic_sqrt(expr, expr);
++                basic_exp(expr, expr);
++            }
++        } else if (expr_type == "Compound") {
++            if (case_id.find("add_mul") != std::string::npos) {
++                symbol_set(tmp_a, "x");
++                integer_set_si(tmp_b, 3);
++                basic_mul(tmp_c, tmp_a, tmp_b);
++                integer_set_si(tmp_d, 5);
++                basic_add(expr, tmp_c, tmp_d);
++            } else if (case_id.find("pow") != std::string::npos) {
++                symbol_set(tmp_a, "x");
++                integer_set_si(tmp_b, 2);
++                basic_pow(expr, tmp_a, tmp_b);
++            } else if (case_id.find("div") != std::string::npos) {
++                integer_set_si(tmp_a, 1);
++                symbol_set(tmp_b, "x");
++                basic_div(expr, tmp_a, tmp_b);
++            } else {
++                symbol_set(tmp_a, "x");
++                integer_set_si(tmp_b, 2);
++                basic_pow(expr, tmp_a, tmp_b);
++            }
++        } else if (expr_type == "SizeTest") {
++            if (case_id.find("single") != std::string::npos) {
++                symbol_set(expr, "x");
++            } else {
++                symbol_set(tmp_a, "x");
++                symbol_set(tmp_b, "y");
++                symbol_set(tmp_c, "z");
++                basic_add(tmp_d, tmp_a, tmp_b);
++                basic_mul(tmp_e, tmp_d, tmp_c);
++                basic_exp(expr, tmp_e);
++            }
++        } else {
++            build_ok = false;
++            build_error = "unknown expr_type: " + expr_type;
++        }
++
++        if (!build_ok) {
++            write_result(results, case_id, false, 1, "error",
++                         "BuildError", build_error);
++            ++error_count;
++            basic_free_stack(expr);
++            basic_free_stack(tmp_a);
++            basic_free_stack(tmp_b);
++            basic_free_stack(tmp_c);
++            basic_free_stack(tmp_d);
++            basic_free_stack(tmp_e);
++            continue;
++        }
++
++        /* Run the test */
++        int ret;
++        if (expr_type == "SizeTest") {
++            ret = test_size_accuracy(expr, case_id, results);
++        } else {
++            ret = test_roundtrip(expr, case_id, results);
++        }
++
++        if (ret == 0) ++pass_count;
++        else if (ret == 1) ++fail_count;
++        else ++error_count;
++
++        basic_free_stack(expr);
++        basic_free_stack(tmp_a);
++        basic_free_stack(tmp_b);
++        basic_free_stack(tmp_c);
++        basic_free_stack(tmp_d);
++        basic_free_stack(tmp_e);
++    }
++
++    corpus.close();
++    results.close();
++
++    std::cerr << "RESULTS: " << pass_count << " pass, "
++              << fail_count << " fail, "
++              << error_count << " error ("
++              << (pass_count + fail_count + error_count) << " total)" << std::endl;
++
++    /* Return non-zero if any failures or errors */
++    return (fail_count + error_count) > 0 ? 1 : 0;
++}
++
++/* ---- Test round-trip: serialize then deserialize, check equality ---- */
++static int test_roundtrip(basic expr, const std::string &case_id,
++                          std::ofstream &results) {
++    unsigned long size = 0;
++    const char *serialized = nullptr;
++    basic deserialized;
++    basic_new_stack(deserialized);
++
++    /* Step 1: serialize */
++    try {
++        serialized = basic_dumps(expr, &size);
++    } catch (std::exception &e) {
++        write_result(results, case_id, false, 1, "fail",
++                     "std::exception",
++                     std::string("basic_dumps threw: ") + e.what());
++        basic_free_stack(deserialized);
++        return 1;
++    } catch (...) {
++        write_result(results, case_id, false, 1, "fail",
++                     "unknown_exception",
++                     "basic_dumps threw unknown exception");
++        basic_free_stack(deserialized);
++        return 1;
++    }
++
++    if (serialized == nullptr) {
++        write_result(results, case_id, false, 1, "fail",
++                     "NullOutput",
++                     "basic_dumps returned nullptr");
++        basic_free_stack(deserialized);
++        return 1;
++    }
++
++    /* Step 2: verify size is reasonable */
++    std::string serialized_str(serialized, size);
++    if (serialized_str.size() != size) {
++        /* Size mismatch: the string length doesn't match reported size */
++        std::string numeric = "{\"reported_size\":" + std::to_string(size)
++                            + ",\"actual_length\":" + std::to_string(serialized_str.size())
++                            + "}";
++        write_result(results, case_id, false, 1, "fail",
++                     "SizeMismatch",
++                     "basic_dumps size does not match actual string length",
++                     "", numeric);
++        basic_str_free(const_cast<char*>(serialized));
++        basic_free_stack(deserialized);
++        return 1;
++    }
++
++    /* Step 3: deserialize */
++    CWRAPPER_OUTPUT_TYPE load_ret = SYMENGINE_NO_EXCEPTION;
++    try {
++        load_ret = basic_loads(deserialized, serialized, size);
++    } catch (std::exception &e) {
++        write_result(results, case_id, false, 1, "fail",
++                     "std::exception",
++                     std::string("basic_loads threw: ") + e.what());
++        basic_str_free(const_cast<char*>(serialized));
++        basic_free_stack(deserialized);
++        return 1;
++    } catch (...) {
++        write_result(results, case_id, false, 1, "fail",
++                     "unknown_exception",
++                     "basic_loads threw unknown exception");
++        basic_str_free(const_cast<char*>(serialized));
++        basic_free_stack(deserialized);
++        return 1;
++    }
++
++    /* Step 4: check equality */
++    int eq = basic_eq(deserialized, expr);
++
++    /* Build serialized_outputs for the result */
++    std::string escaped_serialized = json_escape(serialized_str);
++    std::string serialized_outputs = "{\"serialized\":\"" + escaped_serialized + "\"}";
++    std::string numeric = "{\"reported_size\":" + std::to_string(size)
++                        + ",\"actual_length\":" + std::to_string(serialized_str.size())
++                        + ",\"eq_result\":" + std::to_string(eq) + "}";
++
++    if (eq == 1 && load_ret == SYMENGINE_NO_EXCEPTION) {
++        write_result(results, case_id, true, 0, "pass",
++                     "", "", serialized_outputs, numeric);
++        basic_str_free(const_cast<char*>(serialized));
++        basic_free_stack(deserialized);
++        return 0;
++    } else {
++        std::string fail_reason;
++        if (eq != 1) fail_reason = "round-trip equality failed (basic_eq != 1)";
++        if (load_ret != SYMENGINE_NO_EXCEPTION) {
++            if (!fail_reason.empty()) fail_reason += "; ";
++            fail_reason += "basic_loads returned error code "
++                         + std::to_string(static_cast<int>(load_ret));
++        }
++        write_result(results, case_id, false, 1, "fail",
++                     "RoundTripMismatch", fail_reason,
++                     serialized_outputs, numeric);
++        basic_str_free(const_cast<char*>(serialized));
++        basic_free_stack(deserialized);
++        return 1;
++    }
++}
++
++/* ---- Test error handling: basic_loads with invalid data ---- */
++static int test_error_case(const std::string &case_id,
++                           const std::string &invalid_data,
++                           unsigned long data_size,
++                           std::ofstream &results) {
++    basic target;
++    basic_new_stack(target);
++
++    /* Initialize target to a known state (integer 0) */
++    integer_set_si(target, 0);
++
++    CWRAPPER_OUTPUT_TYPE load_ret = SYMENGINE_NO_EXCEPTION;
++    std::string exception_type;
++    std::string exception_msg;
++
++    try {
++        load_ret = basic_loads(target, invalid_data.c_str(), data_size);
++    } catch (SymEngine::SymEngineException &e) {
++        /* Exception was caught by CWRAPPER_END, so this shouldn't happen
++           if CWRAPPER_BEGIN/END is used. But if the mutant removes them,
++           the exception propagates. */
++        load_ret = e.error_code();
++        exception_type = "SymEngineException";
++        exception_msg = e.what();
++    } catch (std::exception &e) {
++        exception_type = "std::exception";
++        exception_msg = e.what();
++    } catch (...) {
++        exception_type = "unknown";
++        exception_msg = "unknown exception";
++    }
++
++    /* Check: basic_loads should return non-zero for invalid input */
++    if (load_ret != SYMENGINE_NO_EXCEPTION) {
++        /* Correct behavior: error was returned */
++        std::string numeric = "{\"error_code\":" + std::to_string(static_cast<int>(load_ret)) + "}";
++        write_result(results, case_id, true, 0, "pass",
++                     "", "", "", numeric);
++        basic_free_stack(target);
++        return 0;
++    } else {
++        /* basic_loads returned success on invalid data - this is a bug */
++        write_result(results, case_id, false, 1, "fail",
++                     "MissingError",
++                     "basic_loads returned SYMENGINE_NO_EXCEPTION on invalid input");
++        basic_free_stack(target);
++        return 1;
++    }
++}
++
++/* ---- Test size accuracy ---- */
++static int test_size_accuracy(basic expr, const std::string &case_id,
++                              std::ofstream &results) {
++    unsigned long size = 0;
++    const char *serialized = nullptr;
++
++    try {
++        serialized = basic_dumps(expr, &size);
++    } catch (std::exception &e) {
++        write_result(results, case_id, false, 1, "fail",
++                     "std::exception",
++                     std::string("basic_dumps threw: ") + e.what());
++        return 1;
++    } catch (...) {
++        write_result(results, case_id, false, 1, "fail",
++                     "unknown_exception",
++                     "basic_dumps threw unknown exception");
++        return 1;
++    }
++
++    if (serialized == nullptr) {
++        write_result(results, case_id, false, 1, "fail",
++                     "NullOutput", "basic_dumps returned nullptr");
++        return 1;
++    }
++
++    /* Check that size matches actual string length */
++    std::string serialized_str(serialized, size);
++    unsigned long actual_len = serialized_str.length();
++
++    std::string numeric = "{\"reported_size\":" + std::to_string(size)
++                        + ",\"actual_length\":" + std::to_string(actual_len) + "}";
++
++    if (size == actual_len) {
++        /* Size is correct. Now test round-trip with this size. */
++        basic deserialized;
++        basic_new_stack(deserialized);
++
++        CWRAPPER_OUTPUT_TYPE load_ret = SYMENGINE_NO_EXCEPTION;
++        try {
++            load_ret = basic_loads(deserialized, serialized, size);
++        } catch (...) {
++            write_result(results, case_id, false, 1, "fail",
++                         "LoadException",
++                         "basic_loads threw on valid serialized data",
++                         "", numeric);
++            basic_str_free(const_cast<char*>(serialized));
++            basic_free_stack(deserialized);
++            return 1;
++        }
++
++        int eq = basic_eq(deserialized, expr);
++        std::string escaped_serialized = json_escape(serialized_str);
++        std::string serialized_outputs = "{\"serialized\":\"" + escaped_serialized + "\"}";
++
++        if (eq == 1 && load_ret == SYMENGINE_NO_EXCEPTION) {
++            write_result(results, case_id, true, 0, "pass",
++                         "", "", serialized_outputs, numeric);
++            basic_str_free(const_cast<char*>(serialized));
++            basic_free_stack(deserialized);
++            return 0;
++        } else {
++            std::string fail_reason;
++            if (eq != 1) fail_reason = "round-trip equality failed";
++            if (load_ret != SYMENGINE_NO_EXCEPTION) {
++                if (!fail_reason.empty()) fail_reason += "; ";
++                fail_reason += "loads returned error "
++                             + std::to_string(static_cast<int>(load_ret));
++            }
++            write_result(results, case_id, false, 1, "fail",
++                         "RoundTripMismatch", fail_reason,
++                         serialized_outputs, numeric);
++            basic_str_free(const_cast<char*>(serialized));
++            basic_free_stack(deserialized);
++            return 1;
++        }
++    } else {
++        write_result(results, case_id, false, 1, "fail",
++                     "SizeMismatch",
++                     "reported size " + std::to_string(size)
++                     + " != actual length " + std::to_string(actual_len),
++                     "", numeric);
++        basic_str_free(const_cast<char*>(serialized));
++        return 1;
++    }
++}

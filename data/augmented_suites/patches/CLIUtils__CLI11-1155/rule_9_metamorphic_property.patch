@@ -1,0 +1,376 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,76 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator for config round-trip array tests."""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++TEST_CASES = [
++    {
++        "case_id": "array_float2_roundtrip",
++        "description": "std::array<float,2> default round-trip (original issue case)",
++        "type": "std::array<float,2>",
++        "default": "[-1.0F, 1.0F]",
++        "boundary_family": "nominal_array",
++        "failure_mode": "array_default_serialization"
++    },
++    {
++        "case_id": "vector_int3_roundtrip",
++        "description": "std::vector<int> with 3 elements default round-trip",
++        "type": "std::vector<int>",
++        "default": "[10, 20, 30]",
++        "boundary_family": "vector_multi_element",
++        "failure_mode": "array_default_serialization"
++    },
++    {
++        "case_id": "array_int3_roundtrip",
++        "description": "std::array<int,3> default round-trip",
++        "type": "std::array<int,3>",
++        "default": "[5, 10, 15]",
++        "boundary_family": "array_multi_element",
++        "failure_mode": "array_default_serialization"
++    },
++    {
++        "case_id": "config_format_no_quotes",
++        "description": "Config output for array default should not have extra quotes",
++        "type": "std::array<float,2>",
++        "default": "[-1.0F, 1.0F]",
++        "boundary_family": "format_check",
++        "failure_mode": "array_default_serialization"
++    },
++    {
++        "case_id": "bracket_splitting_type_size",
++        "description": "Bracket splitting with type_size>1, expected_max==1",
++        "type": "std::array<int,2>",
++        "input": "[100,200]",
++        "boundary_family": "type_size_gt_1_expected_eq_1",
++        "failure_mode": "bracket_splitting_condition"
++    },
++    {
++        "case_id": "bracket_no_split_string",
++        "description": "Bracket NOT split for type_size==1, expected_max==1 (distinguishes golden from mutant rule_9)",
++        "type": "std::string",
++        "input": "[hello]",
++        "boundary_family": "type_size_eq_1_expected_eq_1",
++        "failure_mode": "bracket_splitting_condition"
++    },
++    {
++        "case_id": "bracket_split_expected2",
++        "description": "Bracket split for type_size==1, expected_max==2 (both golden and mutant split)",
++        "type": "std::vector<std::string>",
++        "input": "[hello,world]",
++        "boundary_family": "type_size_eq_1_expected_gt_1",
++        "failure_mode": "bracket_splitting_condition"
++    },
++]
++
++def main():
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++    with open(CORPUS_FILE, 'w') as f:
++        for tc in TEST_CASES:
++            f.write(tc["case_id"] + "\n")
++    print(f"Generated {len(TEST_CASES)} test cases in {CORPUS_FILE}")
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,294 @@
++// BRATA harness: config round-trip for array options
++#include "CLI/CLI.hpp"
++#include <array>
++#include <vector>
++#include <string>
++#include <sstream>
++#include <fstream>
++#include <iostream>
++#include <cstdlib>
++#include <cmath>
++#include <cstdio>
++
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if(static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++static void write_result(std::ostream &os,
++                         const std::string &case_id,
++                         bool ok,
++                         int exit_code,
++                         const std::string &status,
++                         const std::string &result_val = "",
++                         const std::string &exception_type = "",
++                         const std::string &exception_msg = "") {
++    os << "{\"case_id\":\"" << json_escape(case_id)
++       << "\",\"ok\":" << (ok ? "true" : "false")
++       << ",\"exit_code\":" << exit_code
++       << ",\"status\":\"" << json_escape(status) << "\"";
++    if(!result_val.empty()) {
++        os << ",\"result\":\"" << json_escape(result_val) << "\"";
++    }
++    if(!exception_type.empty()) {
++        os << ",\"exception_type\":\"" << json_escape(exception_type) << "\"";
++    }
++    if(!exception_msg.empty()) {
++        os << ",\"exception_msg\":\"" << json_escape(exception_msg) << "\"";
++    }
++    os << "}\n";
++}
++
++static void test_array_float2_roundtrip(const std::string &case_id,
++                                        std::ostream &results,
++                                        bool &all_ok) {
++    try {
++        CLI::App app("test");
++        std::array<float, 2> arr_val{-1.0F, 1.0F};
++        app.add_option("--arr", arr_val)->capture_default_str();
++        app.parse(std::vector<std::string>{});
++        std::string config_out = app.config_to_str(true, true);
++        app.clear();
++        arr_val[0] = -99.0F;
++        arr_val[1] = -99.0F;
++        std::stringstream config_stream(config_out);
++        app.parse_from_stream(config_stream);
++        if(arr_val[0] == -1.0F && arr_val[1] == 1.0F) {
++            write_result(results, case_id, true, 0, "pass", config_out);
++        } else {
++            std::string msg = "Expected [-1, 1] got [" +
++                              std::to_string(arr_val[0]) + ", " +
++                              std::to_string(arr_val[1]) + "]";
++            write_result(results, case_id, false, 1, "fail", config_out, "", msg);
++            all_ok = false;
++        }
++    } catch(const std::exception &e) {
++        write_result(results, case_id, false, 1, "error", "", "std::exception", e.what());
++        all_ok = false;
++    }
++}
++
++static void test_vector_int_roundtrip(const std::string &case_id,
++                                      std::ostream &results,
++                                      bool &all_ok) {
++    try {
++        CLI::App app("test");
++        std::vector<int> vec_val{10, 20, 30};
++        app.add_option("--vec", vec_val)->capture_default_str();
++        app.parse(std::vector<std::string>{});
++        std::string config_out = app.config_to_str(true, true);
++        app.clear();
++        vec_val.clear();
++        vec_val.push_back(0);
++        std::stringstream config_stream(config_out);
++        app.parse_from_stream(config_stream);
++        if(vec_val.size() == 3 && vec_val[0] == 10 && vec_val[1] == 20 && vec_val[2] == 30) {
++            write_result(results, case_id, true, 0, "pass", config_out);
++        } else {
++            std::string msg = "Expected [10,20,30] got size=" + std::to_string(vec_val.size());
++            write_result(results, case_id, false, 1, "fail", config_out, "", msg);
++            all_ok = false;
++        }
++    } catch(const std::exception &e) {
++        write_result(results, case_id, false, 1, "error", "", "std::exception", e.what());
++        all_ok = false;
++    }
++}
++
++static void test_array_int3_roundtrip(const std::string &case_id,
++                                      std::ostream &results,
++                                      bool &all_ok) {
++    try {
++        CLI::App app("test");
++        std::array<int, 3> arr_val{5, 10, 15};
++        app.add_option("--arr3", arr_val)->capture_default_str();
++        app.parse(std::vector<std::string>{});
++        std::string config_out = app.config_to_str(true, true);
++        app.clear();
++        arr_val = {0, 0, 0};
++        std::stringstream config_stream(config_out);
++        app.parse_from_stream(config_stream);
++        if(arr_val[0] == 5 && arr_val[1] == 10 && arr_val[2] == 15) {
++            write_result(results, case_id, true, 0, "pass", config_out);
++        } else {
++            std::string msg = "Expected [5,10,15] got [" +
++                              std::to_string(arr_val[0]) + "," +
++                              std::to_string(arr_val[1]) + "," +
++                              std::to_string(arr_val[2]) + "]";
++            write_result(results, case_id, false, 1, "fail", config_out, "", msg);
++            all_ok = false;
++        }
++    } catch(const std::exception &e) {
++        write_result(results, case_id, false, 1, "error", "", "std::exception", e.what());
++        all_ok = false;
++    }
++}
++
++static void test_config_format_no_quotes(const std::string &case_id,
++                                         std::ostream &results,
++                                         bool &all_ok) {
++    try {
++        CLI::App app("test");
++        std::array<float, 2> arr_val{-1.0F, 1.0F};
++        app.add_option("--arr", arr_val)->capture_default_str();
++        app.parse(std::vector<std::string>{});
++        std::string config_out = app.config_to_str(true, true);
++        bool has_bracket_form = (config_out.find("[-1") != std::string::npos);
++        bool has_quoted_bracket = (config_out.find("\"[-1") != std::string::npos);
++        if(has_bracket_form && !has_quoted_bracket) {
++            write_result(results, case_id, true, 0, "pass", config_out);
++        } else if(has_quoted_bracket) {
++            std::string msg = "Config output has extra quotes around array: " + config_out;
++            write_result(results, case_id, false, 1, "fail", config_out, "", msg);
++            all_ok = false;
++        } else {
++            std::string msg = "Config output missing expected array format: " + config_out;
++            write_result(results, case_id, false, 1, "fail", config_out, "", msg);
++            all_ok = false;
++        }
++    } catch(const std::exception &e) {
++        write_result(results, case_id, false, 1, "error", "", "std::exception", e.what());
++        all_ok = false;
++    }
++}
++
++static void test_bracket_splitting_type_size(const std::string &case_id,
++                                             std::ostream &results,
++                                             bool &all_ok) {
++    try {
++        CLI::App app("test");
++        std::array<int, 2> arr_val{0, 0};
++        app.add_option("--arr", arr_val);
++        app.parse(std::vector<std::string>{"--arr=[100,200]"});
++        if(arr_val[0] == 100 && arr_val[1] == 200) {
++            write_result(results, case_id, true, 0, "pass",
++                         "arr=[" + std::to_string(arr_val[0]) + "," + std::to_string(arr_val[1]) + "]");
++        } else {
++            std::string msg = "Expected [100,200] got [" +
++                              std::to_string(arr_val[0]) + "," +
++                              std::to_string(arr_val[1]) + "]";
++            write_result(results, case_id, false, 1, "fail", "", "", msg);
++            all_ok = false;
++        }
++    } catch(const std::exception &e) {
++        write_result(results, case_id, false, 1, "error", "", "std::exception", e.what());
++        all_ok = false;
++    }
++}
++
++// KEY CASE: expected_max == 1, type_size == 1
++// Golden: (allow_extra_args || 1>1 || 1>1) = false -> no split -> val = "[hello]"
++// Mutant: (allow_extra_args || 1>0 || 1>1) = true -> splits -> val = "hello"
++static void test_bracket_no_split_string(const std::string &case_id,
++                                          std::ostream &results,
++                                          bool &all_ok) {
++    try {
++        CLI::App app("test");
++        std::string val;
++        app.add_option("--str", val);
++        app.parse(std::vector<std::string>{"--str=[hello]"});
++        // Golden: val = "[hello]" (brackets preserved)
++        // Mutant rule_9: val = "hello" (brackets stripped)
++        write_result(results, case_id, true, 0, "pass", val);
++    } catch(const std::exception &e) {
++        write_result(results, case_id, false, 1, "error", "", "std::exception", e.what());
++        all_ok = false;
++    }
++}
++
++// Additional case: expected_max == 2, type_size == 1, allow_extra_args == false
++// This tests the boundary where expected_max > 1 is true for golden
++// Both golden and mutant should split here
++static void test_bracket_split_expected2(const std::string &case_id,
++                                          std::ostream &results,
++                                          bool &all_ok) {
++    try {
++        CLI::App app("test");
++        std::vector<std::string> vals;
++        app.add_option("--str", vals)->expected(2);
++        app.parse(std::vector<std::string>{"--str=[hello,world]"});
++        std::string joined;
++        for(size_t i = 0; i < vals.size(); ++i) {
++            if(i > 0) joined += ",";
++            joined += vals[i];
++        }
++        write_result(results, case_id, true, 0, "pass", joined);
++    } catch(const std::exception &e) {
++        write_result(results, case_id, false, 1, "error", "", "std::exception", e.what());
++        all_ok = false;
++    }
++}
++
++int main(int argc, char *argv[]) {
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    if(argc > 1) {
++        corpus_path = argv[1];
++    }
++    std::ifstream corpus_file(corpus_path);
++    if(!corpus_file.good()) {
++        std::cerr << "Cannot open corpus: " << corpus_path << std::endl;
++        return 1;
++    }
++    std::ofstream results_file("brata_results/case_results.jsonl");
++    if(!results_file.good()) {
++        std::cerr << "Cannot open results file" << std::endl;
++        return 1;
++    }
++    bool all_ok = true;
++    std::string line;
++    int case_count = 0;
++    while(std::getline(corpus_file, line)) {
++        if(line.empty()) continue;
++        auto start = line.find_first_not_of(" \t\r\n");
++        auto end = line.find_last_not_of(" \t\r\n");
++        if(start == std::string::npos) continue;
++        std::string case_id = line.substr(start, end - start + 1);
++        if(case_id == "array_float2_roundtrip") {
++            test_array_float2_roundtrip(case_id, results_file, all_ok);
++        } else if(case_id == "vector_int3_roundtrip") {
++            test_vector_int_roundtrip(case_id, results_file, all_ok);
++        } else if(case_id == "array_int3_roundtrip") {
++            test_array_int3_roundtrip(case_id, results_file, all_ok);
++        } else if(case_id == "config_format_no_quotes") {
++            test_config_format_no_quotes(case_id, results_file, all_ok);
++        } else if(case_id == "bracket_splitting_type_size") {
++            test_bracket_splitting_type_size(case_id, results_file, all_ok);
++        } else if(case_id == "bracket_no_split_string") {
++            test_bracket_no_split_string(case_id, results_file, all_ok);
++        } else if(case_id == "bracket_split_expected2") {
++            test_bracket_split_expected2(case_id, results_file, all_ok);
++        } else {
++            write_result(results_file, case_id, true, 0, "pass", "skipped_unknown_case");
++        }
++        case_count++;
++    }
++    if(case_count == 0) {
++        std::cerr << "No cases found in corpus" << std::endl;
++        return 1;
++    }
++    results_file.close();
++    std::ifstream results_in("brata_results/case_results.jsonl");
++    std::string rline;
++    while(std::getline(results_in, rline)) {
++        std::cout << rline << std::endl;
++    }
++    return all_ok ? 0 : 1;
++}

@@ -1,0 +1,598 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -137,3 +137,41 @@
+ endif ()
+ 
+ add_test(NAME test_http_parse COMMAND test_http_parse)
++
++# brata_harness - WebSocket ping/pong payload echo test harness
++add_executable(brata_harness
++        brata_harness.cpp
++        )
++target_compile_definitions(brata_harness PRIVATE ASYNC_SIMPLE_HAS_NOT_AIO)
++target_include_directories(brata_harness PRIVATE
++        ${cinatra_SOURCE_DIR}/include
++        ${cinatra_SOURCE_DIR}/include/cinatra
++)
++if (ZLIB_FOUND)
++    target_link_libraries(brata_harness ${ZLIB_LIBRARIES})
++endif()
++if (UNIX)
++    set_target_properties(brata_harness PROPERTIES
++        COMPILE_FLAGS "-g -pthread"
++    )
++endif()
++
++
++# brata_gen_corpus - WebSocket ping/pong corpus generator
++add_executable(brata_gen_corpus
++        brata_gen_corpus.cpp
++        )
++target_compile_definitions(brata_gen_corpus PRIVATE ASYNC_SIMPLE_HAS_NOT_AIO)
++target_include_directories(brata_gen_corpus PRIVATE
++        ${cinatra_SOURCE_DIR}/include
++        ${cinatra_SOURCE_DIR}/include/cinatra
++)
++if (ZLIB_FOUND)
++    target_link_libraries(brata_gen_corpus ${ZLIB_LIBRARIES})
++endif()
++if (UNIX)
++    set_target_properties(brata_gen_corpus PROPERTIES
++        COMPILE_FLAGS "-g -pthread"
++    )
++endif()
++
+--- a/tests/brata_gen_corpus.cpp
++++ b/tests/brata_gen_corpus.cpp
+@@ -0,0 +1,100 @@
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <vector>
++
++#include "cinatra/coro_http_client.hpp"
++#include "cinatra/coro_http_server.hpp"
++#include "cinatra/websocket.hpp"
++#include "cinatra/ws_define.h"
++
++using namespace cinatra;
++
++struct CorpusCase {
++  std::string case_id;
++  std::string frame_type;
++  std::string payload;
++  std::string description;
++};
++
++std::string json_escape(const std::string &s) {
++  std::string out;
++  out.reserve(s.size() + 2);
++  for (char c : s) {
++    switch (c) {
++      case '"': out += "\\\""; break;
++      case '\\': out += "\\\\"; break;
++      case '\b': out += "\\b"; break;
++      case '\f': out += "\\f"; break;
++      case '\n': out += "\\n"; break;
++      case '\r': out += "\\r"; break;
++      case '\t': out += "\\t"; break;
++      default:
++        if (static_cast<unsigned char>(c) < 0x20) {
++          char buf[8];
++          snprintf(buf, sizeof(buf), "\\u%04x", (unsigned char)c);
++          out += buf;
++        } else {
++          out += c;
++        }
++    }
++  }
++  return out;
++}
++
++std::string make_case_json(const CorpusCase &cc) {
++  std::string json = "{";
++  json += "\"case_id\":\"" + json_escape(cc.case_id) + "\",";
++  json += "\"frame_type\":\"" + json_escape(cc.frame_type) + "\",";
++  json += "\"payload\":\"" + json_escape(cc.payload) + "\",";
++  json += "\"description\":\"" + json_escape(cc.description) + "\"";
++  json += "}";
++  return json;
++}
++
++int main() {
++  std::vector<CorpusCase> cases;
++
++  // PING frame tests
++  cases.push_back({"ping_empty", "ping", "", "PING with empty payload"});
++  cases.push_back({"ping_single_a", "ping", "a", "PING with single char"});
++  cases.push_back({"ping_hello", "ping", "Hello", "PING with short text"});
++  cases.push_back({"ping_numbers", "ping", "12345", "PING with numbers"});
++  cases.push_back({"ping_special", "ping", "!@#$%", "PING with special chars"});
++  cases.push_back({"ping_spaces", "ping", "a b c", "PING with spaces"});
++  cases.push_back({"ping_120_bytes", "ping", std::string(120, 'X'), "PING 120 bytes"});
++  cases.push_back({"ping_125_bytes", "ping", std::string(125, 'Y'), "PING 125 bytes"});
++  cases.push_back({"ping_with_null", "ping", std::string("ab\0cd", 5), "PING with null byte"});
++
++  // PONG frame tests
++  cases.push_back({"pong_empty", "pong", "", "PONG with empty payload"});
++  cases.push_back({"pong_single_z", "pong", "z", "PONG with single char"});
++  cases.push_back({"pong_world", "pong", "World", "PONG with short text"});
++  cases.push_back({"pong_numbers", "pong", "67890", "PONG with numbers"});
++  cases.push_back({"pong_special", "pong", "^&*()", "PONG with special chars"});
++  cases.push_back({"pong_100_bytes", "pong", std::string(100, 'Z'), "PONG 100 bytes"});
++  cases.push_back({"pong_125_bytes", "pong", std::string(125, 'W'), "PONG 125 bytes"});
++  cases.push_back({"pong_repeated", "pong", []() {
++    std::string s;
++    for (int i = 0; i < 50; i++) s += "AB";
++    return s;
++  }(), "PONG repeated pattern"});
++
++  std::error_code ec;
++  std::filesystem::create_directories("brata_corpus", ec);
++
++  std::ofstream file("brata_corpus/corpus.jsonl");
++  if (!file) {
++    std::cerr << "ERROR: cannot create corpus file" << std::endl;
++    return 1;
++  }
++
++  for (const auto &cc : cases) {
++    file << make_case_json(cc) << "\n";
++  }
++  file.close();
++
++  std::cout << "Generated " << cases.size() << " test cases to brata_corpus/corpus.jsonl" << std::endl;
++  return 0;
++}
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,123 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for WebSocket ping/pong payload echo testing."""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++
++def make_case(case_id, frame_type, payload, description=""):
++    return {
++        "case_id": case_id,
++        "frame_type": frame_type,
++        "payload": payload,
++        "description": description,
++    }
++
++
++def generate():
++    cases = []
++
++    # === PING frame tests ===
++    # Empty payload (edge case - zero-length payload)
++    cases.append(make_case(
++        "ping_empty", "ping", "",
++        "PING with empty payload - server must echo empty payload in PONG"))
++
++    # Single character payload
++    cases.append(make_case(
++        "ping_single_a", "ping", "a",
++        "PING with single character payload"))
++
++    # Short text payload
++    cases.append(make_case(
++        "ping_hello", "ping", "Hello",
++        "PING with short text payload"))
++
++    # Numeric payload
++    cases.append(make_case(
++        "ping_numbers", "ping", "12345",
++        "PING with numeric payload"))
++
++    # Special characters
++    cases.append(make_case(
++        "ping_special", "ping", "!@#$%",
++        "PING with special characters payload"))
++
++    # Spaces
++    cases.append(make_case(
++        "ping_spaces", "ping", "a b c",
++        "PING with spaces in payload"))
++
++    # Longer payload (boundary - near frame size limit)
++    cases.append(make_case(
++        "ping_120_bytes", "ping", "X" * 120,
++        "PING with 120-byte payload (near single-byte length limit of 125)"))
++
++    # Payload at exact boundary (125 bytes)
++    cases.append(make_case(
++        "ping_125_bytes", "ping", "Y" * 125,
++        "PING with 125-byte payload (exact single-byte length limit)"))
++
++    # Binary-like payload with null byte
++    cases.append(make_case(
++        "ping_with_null", "ping", "ab\x00cd",
++        "PING with embedded null byte in payload"))
++
++    # === PONG frame tests ===
++    # Empty payload
++    cases.append(make_case(
++        "pong_empty", "pong", "",
++        "PONG with empty payload - server must echo empty payload in PING"))
++
++    # Single character
++    cases.append(make_case(
++        "pong_single_z", "pong", "z",
++        "PONG with single character payload"))
++
++    # Short text
++    cases.append(make_case(
++        "pong_world", "pong", "World",
++        "PONG with short text payload"))
++
++    # Numeric
++    cases.append(make_case(
++        "pong_numbers", "pong", "67890",
++        "PONG with numeric payload"))
++
++    # Special characters
++    cases.append(make_case(
++        "pong_special", "pong", "^&*()",
++        "PONG with special characters payload"))
++
++    # Unicode-like (ASCII representation)
++    cases.append(make_case(
++        "pong_unicode_like", "pong", "\\u0041\\u0042",
++        "PONG with escape sequence payload"))
++
++    # Longer payload
++    cases.append(make_case(
++        "pong_100_bytes", "pong", "Z" * 100,
++        "PONG with 100-byte payload"))
++
++    # Boundary - 125 bytes
++    cases.append(make_case(
++        "pong_125_bytes", "pong", "W" * 125,
++        "PONG with 125-byte payload (exact single-byte length limit)"))
++
++    # Repeated pattern
++    cases.append(make_case(
++        "pong_repeated", "pong", "AB" * 50,
++        "PONG with repeated 2-byte pattern, 100 bytes total"))
++
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++    with open(CORPUS_FILE, "w") as f:
++        for c in cases:
++            f.write(json.dumps(c, ensure_ascii=False) + "\n")
++
++    print(f"Generated {len(cases)} test cases to {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    generate()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,322 @@
++#include <algorithm>
++#include <chrono>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <span>
++#include <sstream>
++#include <string>
++#include <string_view>
++#include <thread>
++#include <vector>
++
++#include "cinatra/coro_http_client.hpp"
++#include "cinatra/coro_http_server.hpp"
++#include "cinatra/websocket.hpp"
++#include "cinatra/ws_define.h"
++
++using namespace std::chrono_literals;
++using namespace cinatra;
++
++// Simple JSON escape for C++ strings
++std::string json_escape(const std::string &s) {
++  std::string out;
++  out.reserve(s.size() + 2);
++  for (char c : s) {
++    switch (c) {
++      case '"':
++        out += "\\\"";
++        break;
++      case '\\':
++        out += "\\\\";
++        break;
++      case '\b':
++        out += "\\b";
++        break;
++      case '\f':
++        out += "\\f";
++        break;
++      case '\n':
++        out += "\\n";
++        break;
++      case '\r':
++        out += "\\r";
++        break;
++      case '\t':
++        out += "\\t";
++        break;
++      default:
++        if (static_cast<unsigned char>(c) < 0x20) {
++          char buf[8];
++          snprintf(buf, sizeof(buf), "\\u%04x", (unsigned char)c);
++          out += buf;
++        } else {
++          out += c;
++        }
++    }
++  }
++  return out;
++}
++
++struct CorpusCase {
++  std::string case_id;
++  std::string frame_type;  // "ping" or "pong"
++  std::string payload;
++};
++
++struct CaseResult {
++  std::string case_id;
++  bool ok;
++  int exit_code;
++  std::string status;
++  std::string sent_payload;
++  std::string received_payload;
++  bool payload_match;
++  std::string error_message;
++};
++
++std::string result_to_json(const CaseResult &r) {
++  std::ostringstream oss;
++  oss << "{";
++  oss << "\"case_id\":\"" << json_escape(r.case_id) << "\",";
++  oss << "\"ok\":" << (r.ok ? "true" : "false") << ",";
++  oss << "\"exit_code\":" << r.exit_code << ",";
++  oss << "\"status\":\"" << json_escape(r.status) << "\",";
++  oss << "\"sent_payload\":\"" << json_escape(r.sent_payload) << "\",";
++  oss << "\"received_payload\":\"" << json_escape(r.received_payload) << "\",";
++  oss << "\"payload_match\":" << (r.payload_match ? "true" : "false") << ",";
++  oss << "\"error_message\":\"" << json_escape(r.error_message) << "\",";
++  oss << "\"serialized_outputs\":{";
++  oss << "\"result\":\"" << json_escape(r.received_payload) << "\"";
++  oss << "}";
++  oss << "}";
++  return oss.str();
++}
++
++std::vector<CorpusCase> read_corpus(const std::string &path) {
++  std::vector<CorpusCase> cases;
++  std::ifstream file(path);
++  if (!file) {
++    std::cerr << "ERROR: cannot open corpus file: " << path << std::endl;
++    return cases;
++  }
++  std::string line;
++  while (std::getline(file, line)) {
++    if (line.empty()) continue;
++    // Simple JSON parsing - find fields
++    auto find_field = [&](const std::string &key) -> std::string {
++      auto pos = line.find("\"" + key + "\":\"");
++      if (pos == std::string::npos) return "";
++      pos += key.size() + 4;  // skip "key":"
++      std::string val;
++      while (pos < line.size()) {
++        if (line[pos] == '"') {
++          if (pos > 0 && line[pos - 1] == '\\') {
++            val.pop_back();
++            val += '"';
++            ++pos;
++            continue;
++          }
++          break;
++        }
++        if (line[pos] == '\\' && pos + 1 < line.size()) {
++          ++pos;
++          if (line[pos] == 'n')
++            val += '\n';
++          else if (line[pos] == 't')
++            val += '\t';
++          else if (line[pos] == 'r')
++            val += '\r';
++          else if (line[pos] == '\\')
++            val += '\\';
++          else if (line[pos] == '"')
++            val += '"';
++          else
++            val += line[pos];
++          ++pos;
++          continue;
++        }
++        val += line[pos];
++        ++pos;
++      }
++      return val;
++    };
++    CorpusCase cc;
++    cc.case_id = find_field("case_id");
++    cc.frame_type = find_field("frame_type");
++    cc.payload = find_field("payload");
++    if (!cc.case_id.empty()) {
++      cases.push_back(std::move(cc));
++    }
++  }
++  return cases;
++}
++
++async_simple::coro::Lazy<CaseResult> run_test_case(const CorpusCase &corpus_case,
++                                                    int server_port) {
++  CaseResult result;
++  result.case_id = corpus_case.case_id;
++  result.sent_payload = corpus_case.payload;
++  result.exit_code = 0;
++
++  try {
++    coro_http_client client{};
++    auto ret = co_await client.connect("ws://127.0.0.1:" +
++                                       std::to_string(server_port) + "/ws_echo");
++    if (ret.status != 101) {
++      result.ok = false;
++      result.status = "error";
++      result.error_message = "WebSocket handshake failed, status=" +
++                             std::to_string(ret.status);
++      co_return result;
++    }
++
++    opcode send_op =
++        (corpus_case.frame_type == "pong") ? opcode::pong : opcode::ping;
++
++    // Send the frame
++    auto write_result =
++        co_await client.write_websocket(corpus_case.payload, send_op);
++    if (write_result.net_err) {
++      result.ok = false;
++      result.status = "error";
++      result.error_message =
++          "write failed: " + write_result.net_err.message();
++      co_return result;
++    }
++
++    // Read the response
++    auto read_result = co_await client.read_websocket();
++    if (read_result.net_err &&
++        read_result.net_err != asio::error::eof) {
++      result.ok = false;
++      result.status = "error";
++      result.error_message =
++          "read failed: " + read_result.net_err.message();
++      co_return result;
++    }
++
++    result.received_payload = std::string(read_result.resp_body);
++
++    // Check payload match
++    result.payload_match = (result.received_payload == corpus_case.payload);
++
++    if (result.payload_match) {
++      result.ok = true;
++      result.status = "pass";
++    } else {
++      result.ok = false;
++      result.status = "fail";
++      result.error_message =
++          "payload mismatch: sent '" + corpus_case.payload +
++          "', received '" + result.received_payload + "'";
++    }
++
++    // Send close frame
++    co_await client.write_websocket_close("normal close");
++    co_await client.read_websocket();
++
++  } catch (const std::exception &e) {
++    result.ok = false;
++    result.status = "error";
++    result.error_message = std::string("exception: ") + e.what();
++  }
++
++  co_return result;
++}
++
++int main(int argc, char *argv[]) {
++  // Parse command line
++  std::string corpus_path = "brata_corpus/corpus.jsonl";
++  std::string results_path = "brata_results/case_results.jsonl";
++  int server_port = 18005;
++
++  for (int i = 1; i < argc; ++i) {
++    std::string arg = argv[i];
++    if (arg == "--corpus" && i + 1 < argc)
++      corpus_path = argv[++i];
++    else if (arg == "--results" && i + 1 < argc)
++      results_path = argv[++i];
++    else if (arg == "--port" && i + 1 < argc)
++      server_port = std::stoi(argv[++i]);
++  }
++
++  // Read corpus
++  auto cases = read_corpus(corpus_path);
++  if (cases.empty()) {
++    std::cerr << "ERROR: no test cases found in corpus" << std::endl;
++    return 1;
++  }
++
++  // Start the WebSocket echo server
++  coro_http_server server(1, server_port);
++  server.set_http_handler<GET>(
++      "/ws_echo",
++      [](coro_http_request &req,
++         coro_http_response &resp) -> async_simple::coro::Lazy<void> {
++        websocket_result ws_result{};
++        while (true) {
++          ws_result = co_await req.get_conn()->read_websocket();
++          if (ws_result.ec) break;
++
++          if (ws_result.type == ws_frame_type::WS_CLOSE_FRAME) {
++            break;
++          }
++
++          if (ws_result.type == ws_frame_type::WS_TEXT_FRAME ||
++              ws_result.type == ws_frame_type::WS_BINARY_FRAME) {
++            auto ec = co_await req.get_conn()->write_websocket(
++                ws_result.data);
++            if (ec) break;
++          }
++          // PING and PONG frames are handled automatically by the framework
++        }
++      });
++
++  server.async_start();
++  std::this_thread::sleep_for(200ms);
++
++  // Run all test cases
++  std::vector<CaseResult> results;
++  for (const auto &corpus_case : cases) {
++    auto case_result =
++        async_simple::coro::syncAwait(run_test_case(corpus_case, server_port));
++    results.push_back(std::move(case_result));
++    std::this_thread::sleep_for(50ms);
++  }
++
++  // Stop the server
++  server.stop();
++
++  // Write results
++  std::error_code ec;
++  std::filesystem::create_directories("brata_results", ec);
++
++  std::ofstream out_file(results_path);
++  if (!out_file) {
++    std::cerr << "ERROR: cannot write results to " << results_path
++              << std::endl;
++    return 1;
++  }
++
++  for (const auto &r : results) {
++    out_file << result_to_json(r) << "\n";
++  }
++  out_file.close();
++
++  // Count failures
++  int failures = 0;
++  for (const auto &r : results) {
++    if (!r.ok) {
++      ++failures;
++      std::cerr << "FAIL: " << r.case_id << " - " << r.error_message
++                << std::endl;
++    }
++  }
++
++  std::cout << "Results: " << results.size() << " cases, " << failures
++            << " failures" << std::endl;
++
++  return failures > 0 ? 1 : 0;
++}

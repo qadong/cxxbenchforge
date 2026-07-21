@@ -1,0 +1,510 @@
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,207 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for WKT EMPTY token whitespace testing.
++
++Generation mode: seed_mutation with boundary expansion.
++We start from the known-issue seed and systematically mutate:
++  - whitespace variations (0, 1, 2+ spaces, tabs)
++  - EMPTY position (first, middle, last)
++  - geometry types (MULTIPOINT, GEOMETRYCOLLECTION, MULTIPOLYGON, MULTILINESTRING)
++  - nested geometries
++  - edge cases (trailing whitespace, multiple whitespace chars)
++"""
++
++import json
++import os
++
++CORPUS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "brata_corpus")
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++# Use compact JSON separators (no spaces) for easier C++ parsing
++JSON_SEP = (',', ':')
++
++def make_case(case_id, wkt, description):
++    return {
++        "case_id": case_id,
++        "wkt": wkt,
++        "description": description
++    }
++
++cases = []
++
++# ============================================================
++# Boundary Family 1: Original issue seed + whitespace variations
++# ============================================================
++
++# The original issue: MULTIPOINT( EMPTY, (10 10), (20 20))
++# Whitespace before EMPTY
++ws_variants = [
++    ("", "no_space"),
++    (" ", "one_space"),
++    ("  ", "two_spaces"),
++    ("   ", "three_spaces"),
++    ("\t", "tab"),
++    (" \t ", "mixed_space_tab"),
++]
++
++for ws, ws_name in ws_variants:
++    cases.append(make_case(
++        f"mp_emty_{ws_name}",
++        f"MULTIPOINT({ws}EMPTY, (10 10), (20 20))",
++        f"MULTIPOINT with {ws_name} before EMPTY"
++    ))
++
++# ============================================================
++# Boundary Family 2: EMPTY in different positions
++# ============================================================
++
++# EMPTY first (already covered above), middle, last
++cases.append(make_case(
++    "mp_emty_middle",
++    "MULTIPOINT((10 10),  EMPTY, (20 20))",
++    "MULTIPOINT with EMPTY in middle position, double space before"
++))
++
++cases.append(make_case(
++    "mp_emty_last",
++    "MULTIPOINT((10 10), (20 20),  EMPTY)",
++    "MULTIPOINT with EMPTY in last position, double space before"
++))
++
++cases.append(make_case(
++    "mp_emty_first_no_space",
++    "MULTIPOINT(EMPTY, (10 10), (20 20))",
++    "MULTIPOINT with EMPTY first, no space (should work in both)"
++))
++
++# ============================================================
++# Boundary Family 3: Other collection types with EMPTY + whitespace
++# ============================================================
++
++# GEOMETRYCOLLECTION
++cases.append(make_case(
++    "gc_emty_space",
++    "GEOMETRYCOLLECTION( EMPTY, POINT(1 2))",
++    "GEOMETRYCOLLECTION with space before EMPTY"
++))
++
++cases.append(make_case(
++    "gc_emty_tab",
++    "GEOMETRYCOLLECTION(\tEMPTY, POINT(1 2))",
++    "GEOMETRYCOLLECTION with tab before EMPTY"
++))
++
++cases.append(make_case(
++    "gc_emty_middle",
++    "GEOMETRYCOLLECTION(POINT(1 2),  EMPTY, LINESTRING(0 0, 1 1))",
++    "GEOMETRYCOLLECTION with EMPTY in middle"
++))
++
++# MULTIPOLYGON
++cases.append(make_case(
++    "mpoly_emty_space",
++    "MULTIPOLYGON( EMPTY, ((0 0, 1 0, 1 1, 0 0)))",
++    "MULTIPOLYGON with space before EMPTY"
++))
++
++# MULTILINESTRING
++cases.append(make_case(
++    "mline_emty_space",
++    "MULTILINESTRING( EMPTY, (0 0, 1 1))",
++    "MULTILINESTRING with space before EMPTY"
++))
++
++# ============================================================
++# Boundary Family 4: Multiple EMPTY tokens with whitespace
++# ============================================================
++
++cases.append(make_case(
++    "mp_multi_emty",
++    "MULTIPOINT( EMPTY,  EMPTY, (10 10))",
++    "MULTIPOINT with two EMPTY tokens with spaces"
++))
++
++cases.append(make_case(
++    "gc_multi_emty",
++    "GEOMETRYCOLLECTION( EMPTY,  EMPTY, POINT(1 2))",
++    "GEOMETRYCOLLECTION with two EMPTY tokens with spaces"
++))
++
++# ============================================================
++# Boundary Family 5: Nested geometries with EMPTY
++# ============================================================
++
++cases.append(make_case(
++    "gc_nested_emty",
++    "GEOMETRYCOLLECTION(MULTIPOINT( EMPTY, (1 2)), POINT(3 4))",
++    "Nested MULTIPOINT with space before EMPTY inside GEOMETRYCOLLECTION"
++))
++
++# ============================================================
++# Boundary Family 6: Whitespace after EMPTY (trailing)
++# ============================================================
++
++cases.append(make_case(
++    "mp_emty_trailing_space",
++    "MULTIPOINT(EMPTY , (10 10), (20 20))",
++    "MULTIPOINT with trailing space after EMPTY"
++))
++
++# ============================================================
++# Boundary Family 7: Decimal coordinates with EMPTY
++# ============================================================
++
++cases.append(make_case(
++    "mp_emty_decimal",
++    "MULTIPOINT( EMPTY, (10.5 10.5), (20.25 20.25))",
++    "MULTIPOINT with decimal coordinates and space before EMPTY"
++))
++
++# ============================================================
++# Boundary Family 8: Edge cases - minimal and maximal
++# ============================================================
++
++# Single EMPTY in collection
++cases.append(make_case(
++    "mp_single_emty_space",
++    "MULTIPOINT( EMPTY )",
++    "MULTIPOINT with single EMPTY with space"
++))
++
++# EMPTY with no comma
++cases.append(make_case(
++    "gc_emty_no_comma",
++    "GEOMETRYCOLLECTION( EMPTY POINT(1 2))",
++    "GEOMETRYCOLLECTION with EMPTY and no comma (may fail - edge case)"
++))
++
++# ============================================================
++# Boundary Family 9: Whitespace before EMPTY in non-collection
++# ============================================================
++
++cases.append(make_case(
++    "point_emty_space",
++    "POINT( EMPTY )",
++    "POINT EMPTY with space before"
++))
++
++cases.append(make_case(
++    "linestring_emty_space",
++    "LINESTRING( EMPTY )",
++    "LINESTRING EMPTY with space before"
++))
++
++cases.append(make_case(
++    "polygon_emty_space",
++    "POLYGON( EMPTY )",
++    "POLYGON EMPTY with space before"
++))
++
++# ============================================================
++# Write corpus.jsonl
++# ============================================================
++corpus_path = os.path.join(CORPUS_DIR, "corpus.jsonl")
++with open(corpus_path, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case, ensure_ascii=False, separators=JSON_SEP) + "\n")
++
++print(f"Generated {len(cases)} corpus cases to {corpus_path}")
+--- a/tests/brata_replay.cpp
++++ b/tests/brata_replay.cpp
+@@ -0,0 +1,297 @@
++/**
++ * brata_replay.cpp - BRATA replay harness for WKT EMPTY token whitespace testing.
++ *
++ * Reads corpus.jsonl, parses each WKT string using geos::io::WKTReader,
++ * and writes case_results.jsonl with structural validation.
++ *
++ * Oracle: serialize_eq + structural checks
++ *   - For each case, we check:
++ *     1. Parse succeeds (no exception)
++ *     2. getNumGeometries() matches expected count
++ *     3. For EMPTY geometries, isEmpty() returns true
++ *     4. Round-trip WKT is consistent
++ *
++ * This is patch-agnostic: uses only public API (WKTReader, Geometry).
++ */
++
++#include <geos/io/WKTReader.h>
++#include <geos/io/WKTWriter.h>
++#include <geos/geom/Geometry.h>
++#include <geos/geom/GeometryFactory.h>
++#include <geos/geom/PrecisionModel.h>
++#include <geos/io/ParseException.h>
++
++#include <iostream>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <memory>
++#include <cstdlib>
++#include <cmath>
++
++// ------------------------------------------------------------------
++// Minimal JSON writer (no external dependency)
++// ------------------------------------------------------------------
++static std::string json_escape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;       // "pass", "fail", "error"
++    std::string exception_type;
++    std::string exception_msg;
++    std::string serialized_outputs; // JSON sub-object
++};
++
++static std::string result_to_json(const CaseResult& r) {
++    std::ostringstream os;
++    os << "{";
++    os << "\"case_id\":\"" << json_escape(r.case_id) << "\",";
++    os << "\"ok\":" << (r.ok ? "true" : "false") << ",";
++    os << "\"exit_code\":" << r.exit_code << ",";
++    os << "\"status\":\"" << json_escape(r.status) << "\"";
++    if (!r.exception_type.empty()) {
++        os << ",\"exception_type\":\"" << json_escape(r.exception_type) << "\"";
++    }
++    if (!r.exception_msg.empty()) {
++        os << ",\"exception_msg\":\"" << json_escape(r.exception_msg) << "\"";
++    }
++    if (!r.serialized_outputs.empty()) {
++        os << ",\"serialized_outputs\":" << r.serialized_outputs;
++    }
++    os << "}";
++    return os.str();
++}
++
++// ------------------------------------------------------------------
++// Simple JSONL reader - handles both compact and spaced JSON
++// ------------------------------------------------------------------
++
++// Find a key's value in a JSON line. Returns the substring between quotes.
++// Handles "key":"value" and "key": "value" formats.
++static std::string extract_json_string(const std::string& line, const std::string& key) {
++    std::string search1 = "\"" + key + "\":\"";
++    std::string search2 = "\"" + key + "\": \"";
++
++    auto pos = line.find(search1);
++    if (pos == std::string::npos) {
++        pos = line.find(search2);
++        if (pos == std::string::npos) return "";
++        pos += search2.size();
++    } else {
++        pos += search1.size();
++    }
++
++    std::string result;
++    bool escaped = false;
++    for (; pos < line.size(); ++pos) {
++        char c = line[pos];
++        if (escaped) {
++            switch (c) {
++                case 't': result += '\t'; break;
++                case 'n': result += '\n'; break;
++                case 'r': result += '\r'; break;
++                case '\\': result += '\\'; break;
++                case '"': result += '"'; break;
++                default: result += c; break;
++            }
++            escaped = false;
++        } else if (c == '\\') {
++            escaped = true;
++        } else if (c == '"') {
++            break;
++        } else {
++            result += c;
++        }
++    }
++    return result;
++}
++
++struct CorpusEntry {
++    std::string case_id;
++    std::string wkt;
++    std::string description;
++};
++
++static std::vector<CorpusEntry> read_corpus(const std::string& path) {
++    std::vector<CorpusEntry> entries;
++    std::ifstream ifs(path);
++    if (!ifs.is_open()) {
++        std::cerr << "ERROR: cannot open " << path << std::endl;
++        return entries;
++    }
++    std::string line;
++    int line_no = 0;
++    while (std::getline(ifs, line)) {
++        line_no++;
++        if (line.empty()) continue;
++
++        CorpusEntry entry;
++        entry.case_id = extract_json_string(line, "case_id");
++        entry.wkt = extract_json_string(line, "wkt");
++        entry.description = extract_json_string(line, "description");
++
++        if (entry.case_id.empty() && entry.wkt.empty()) {
++            std::cerr << "WARNING: line " << line_no << " could not be parsed: " << line.substr(0, 80) << std::endl;
++            continue;
++        }
++        if (entry.case_id.empty()) {
++            std::cerr << "WARNING: line " << line_no << " missing case_id" << std::endl;
++            continue;
++        }
++        if (entry.wkt.empty()) {
++            std::cerr << "WARNING: line " << line_no << " (" << entry.case_id << ") missing wkt" << std::endl;
++            continue;
++        }
++        entries.push_back(std::move(entry));
++    }
++    std::cerr << "Read " << entries.size() << " entries from " << path << " (" << line_no << " lines)" << std::endl;
++    return entries;
++}
++
++// ------------------------------------------------------------------
++// Main
++// ------------------------------------------------------------------
++int main(int argc, char* argv[]) {
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    if (argc > 1) {
++        corpus_path = argv[1];
++    }
++
++    auto entries = read_corpus(corpus_path);
++    if (entries.empty()) {
++        std::cerr << "ERROR: no corpus entries read from " << corpus_path << std::endl;
++        return 1;
++    }
++
++    // Setup GEOS objects
++    geos::geom::PrecisionModel pm(geos::geom::PrecisionModel::FLOATING);
++    auto gf = geos::geom::GeometryFactory::create(&pm);
++    geos::io::WKTReader reader(gf.get());
++    geos::io::WKTWriter writer;
++
++    std::vector<CaseResult> results;
++
++    for (const auto& entry : entries) {
++        CaseResult cr;
++        cr.case_id = entry.case_id;
++        cr.exit_code = 0;
++        cr.ok = true;
++        cr.status = "pass";
++
++        try {
++            auto geom = reader.read(entry.wkt);
++
++            std::size_t num_geoms = geom->getNumGeometries();
++            bool is_empty = geom->isEmpty();
++
++            std::vector<bool> sub_empties;
++            std::vector<std::string> sub_wkts;
++            for (std::size_t i = 0; i < num_geoms; ++i) {
++                const auto* sub = geom->getGeometryN(i);
++                sub_empties.push_back(sub->isEmpty());
++                sub_wkts.push_back(writer.write(sub));
++            }
++
++            std::string roundtrip_wkt = writer.write(geom.get());
++
++            std::ostringstream so;
++            so << "{";
++            so << "\"num_geometries\":" << num_geoms << ",";
++            so << "\"isEmpty\":" << (is_empty ? "true" : "false") << ",";
++            so << "\"roundtrip_wkt\":\"" << json_escape(roundtrip_wkt) << "\",";
++            so << "\"sub_empties\":[";
++            for (size_t i = 0; i < sub_empties.size(); ++i) {
++                if (i > 0) so << ",";
++                so << (sub_empties[i] ? "true" : "false");
++            }
++            so << "],";
++            so << "\"sub_wkts\":[";
++            for (size_t i = 0; i < sub_wkts.size(); ++i) {
++                if (i > 0) so << ",";
++                so << "\"" << json_escape(sub_wkts[i]) << "\"";
++            }
++            so << "]";
++            so << "}";
++            cr.serialized_outputs = so.str();
++
++        } catch (const geos::io::ParseException& e) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "fail";
++            cr.exception_type = "ParseException";
++            cr.exception_msg = e.what();
++        } catch (const geos::util::GEOSException& e) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "fail";
++            cr.exception_type = "GEOSException";
++            cr.exception_msg = e.what();
++        } catch (const std::exception& e) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "error";
++            cr.exception_type = "std::exception";
++            cr.exception_msg = e.what();
++        } catch (...) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "error";
++            cr.exception_type = "unknown";
++            cr.exception_msg = "unknown exception";
++        }
++
++        results.push_back(std::move(cr));
++    }
++
++    std::string results_path = "brata_results/case_results.jsonl";
++    if (argc > 2) {
++        results_path = argv[2];
++    }
++
++    std::string dir = results_path;
++    auto slash = dir.rfind('/');
++    if (slash != std::string::npos) {
++        dir = dir.substr(0, slash);
++        std::string mkdir_cmd = "mkdir -p " + dir;
++        system(mkdir_cmd.c_str());
++    }
++
++    std::ofstream ofs(results_path);
++    if (!ofs.is_open()) {
++        std::cerr << "ERROR: cannot write " << results_path << std::endl;
++        return 1;
++    }
++
++    for (const auto& r : results) {
++        ofs << result_to_json(r) << "\n";
++    }
++
++    std::cerr << "Wrote " << results.size() << " results to " << results_path << std::endl;
++    return 0;
++}

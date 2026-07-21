@@ -1,0 +1,530 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,162 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing footer/help-flag behavior with option groups."""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++cases = []
++
++# Case 0: No option groups, footer present (baseline)
++cases.append({
++    "case_id": "case_no_groups",
++    "footer": "Report bugs to bugs@example.com",
++    "num_groups": 0,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 1: Single option group (the minimal reproduction)
++cases.append({
++    "case_id": "case_one_group",
++    "footer": "Report bugs to bugs@example.com",
++    "num_groups": 1,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 2: Two option groups (the original issue reproduction)
++cases.append({
++    "case_id": "case_two_groups",
++    "footer": "Report bugs to bugs@example.com",
++    "num_groups": 2,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 3: Three option groups
++cases.append({
++    "case_id": "case_three_groups",
++    "footer": "This is the footer",
++    "num_groups": 3,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 4: Five option groups
++cases.append({
++    "case_id": "case_five_groups",
++    "footer": "Footer text here",
++    "num_groups": 5,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 5: Empty footer
++cases.append({
++    "case_id": "case_empty_footer",
++    "footer": "",
++    "num_groups": 2,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 6: Custom help flag
++cases.append({
++    "case_id": "case_custom_help",
++    "footer": "Report bugs to bugs@example.com",
++    "num_groups": 2,
++    "custom_help_flag": "-?,--halp",
++    "description": "My Program"
++})
++
++# Case 7: Very long footer
++cases.append({
++    "case_id": "case_long_footer",
++    "footer": "A" * 500,
++    "num_groups": 2,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 8: No footer, multiple groups
++cases.append({
++    "case_id": "case_no_footer_multi_groups",
++    "footer": "",
++    "num_groups": 3,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 9: Footer with unique marker
++cases.append({
++    "case_id": "case_unique_marker",
++    "footer": "UNIQUE_FOOTER_MARKER_12345",
++    "num_groups": 2,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 10: Footer = "x" with 0 groups (baseline - should be 1 occurrence)
++cases.append({
++    "case_id": "case_footer_x_no_groups",
++    "footer": "x",
++    "num_groups": 0,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 11: Footer = "x" with 1 group
++cases.append({
++    "case_id": "case_footer_x_one_group",
++    "footer": "x",
++    "num_groups": 1,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 12: Footer = "x" with 2 groups - directly exposes the mutant
++cases.append({
++    "case_id": "case_footer_x_two_groups",
++    "footer": "x",
++    "num_groups": 2,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 13: Footer = "x" with 3 groups - even more exposure
++cases.append({
++    "case_id": "case_footer_x_three_groups",
++    "footer": "x",
++    "num_groups": 3,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 14: Footer = "x" with 5 groups
++cases.append({
++    "case_id": "case_footer_x_five_groups",
++    "footer": "x",
++    "num_groups": 5,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++# Case 15: Footer = "z" with 2 groups (another single char that won't appear naturally)
++cases.append({
++    "case_id": "case_footer_z_two_groups",
++    "footer": "z",
++    "num_groups": 2,
++    "custom_help_flag": "",
++    "description": "My Program"
++})
++
++with open(CORPUS_FILE, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} cases to {CORPUS_FILE}")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,362 @@
++// BRATA Harness for CLI11 help footer/help-flag option-group behavior
++// Reads corpus.jsonl, generates help output, and writes case_results.jsonl
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstring>
++#include <cstdlib>
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++struct CaseInput {
++    std::string case_id;
++    std::string footer;
++    int num_groups;
++    std::string custom_help_flag;
++    std::string description;
++};
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    int footer_line_count;
++    int help_flag_line_count;
++    std::string footer_text;
++    std::string help_flag_text;
++    std::string help_output_snippet;
++    int help_output_length;
++    bool footer_at_end;
++    std::string serialized_output;
++};
++
++std::string result_to_json(const CaseResult &r) {
++    std::string json = "{";
++    json += "\"case_id\":\"" + json_escape(r.case_id) + "\",";
++    json += std::string("\"ok\":") + (r.ok ? "true" : "false") + ",";
++    json += "\"exit_code\":" + std::to_string(r.exit_code) + ",";
++    json += "\"status\":\"" + json_escape(r.status) + "\",";
++    json += "\"exception_type\":\"" + json_escape(r.exception_type) + "\",";
++    json += "\"exception_msg\":\"" + json_escape(r.exception_msg) + "\",";
++    json += "\"footer_line_count\":" + std::to_string(r.footer_line_count) + ",";
++    json += "\"help_flag_line_count\":" + std::to_string(r.help_flag_line_count) + ",";
++    json += "\"footer_text\":\"" + json_escape(r.footer_text) + "\",";
++    json += "\"help_flag_text\":\"" + json_escape(r.help_flag_text) + "\",";
++    json += "\"help_output_snippet\":\"" + json_escape(r.help_output_snippet) + "\",";
++    json += "\"help_output_length\":" + std::to_string(r.help_output_length) + ",";
++    json += std::string("\"footer_at_end\":") + (r.footer_at_end ? "true" : "false") + ",";
++    json += "\"serialized_output\":\"" + json_escape(r.serialized_output) + "\"";
++    json += "}";
++    return json;
++}
++
++// Count how many lines in the help output END with the given text (trimmed)
++int count_lines_ending_with(const std::string &help, const std::string &text) {
++    if (text.empty()) return 0;
++    int count = 0;
++    std::istringstream stream(help);
++    std::string line;
++    while (std::getline(stream, line)) {
++        // Trim trailing whitespace
++        size_t end = line.find_last_not_of(" \t\r\n");
++        if (end != std::string::npos) {
++            std::string trimmed = line.substr(0, end + 1);
++            if (trimmed == text) {
++                count++;
++            }
++        }
++    }
++    return count;
++}
++
++// Check if the footer text is the last non-empty content in the help output
++bool is_footer_at_end(const std::string &help, const std::string &footer_text) {
++    if (footer_text.empty()) return true;
++    // Find the last occurrence of the footer text
++    size_t last_pos = help.rfind(footer_text);
++    if (last_pos == std::string::npos) return false;
++    // Check that only whitespace follows
++    for (size_t i = last_pos + footer_text.size(); i < help.size(); i++) {
++        if (help[i] != ' ' && help[i] != '\t' && help[i] != '\n' && help[i] != '\r') {
++            return false;
++        }
++    }
++    return true;
++}
++
++// Count lines containing a specific substring
++int count_lines_containing(const std::string &help, const std::string &substr) {
++    if (substr.empty()) return 0;
++    int count = 0;
++    std::istringstream stream(help);
++    std::string line;
++    while (std::getline(stream, line)) {
++        if (line.find(substr) != std::string::npos) {
++            count++;
++        }
++    }
++    return count;
++}
++
++// Find position of key in JSON, handling optional whitespace after colon
++size_t find_json_key(const std::string &json, const std::string &key) {
++    std::string search1 = "\"" + key + "\":";
++    std::string search2 = "\"" + key + "\" :";
++    auto pos = json.find(search1);
++    if (pos != std::string::npos) {
++        return pos + search1.size();
++    }
++    pos = json.find(search2);
++    if (pos != std::string::npos) {
++        return pos + search2.size();
++    }
++    return std::string::npos;
++}
++
++// Extract a JSON string value by key
++std::string extract_json_string(const std::string &json, const std::string &key) {
++    auto pos = find_json_key(json, key);
++    if (pos == std::string::npos) return "";
++    // Skip whitespace
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    // Expect opening quote
++    if (pos >= json.size() || json[pos] != '"') return "";
++    pos++; // skip opening quote
++    std::string result;
++    while (pos < json.size()) {
++        if (json[pos] == '\\' && pos + 1 < json.size()) {
++            char next = json[pos + 1];
++            if (next == '"') { result += '"'; pos += 2; }
++            else if (next == '\\') { result += '\\'; pos += 2; }
++            else if (next == 'n') { result += '\n'; pos += 2; }
++            else if (next == 'r') { result += '\r'; pos += 2; }
++            else if (next == 't') { result += '\t'; pos += 2; }
++            else { result += '\\'; pos++; }
++        } else if (json[pos] == '"') {
++            break;
++        } else {
++            result += json[pos];
++            pos++;
++        }
++    }
++    return result;
++}
++
++// Extract a JSON integer value by key
++int extract_json_int(const std::string &json, const std::string &key) {
++    auto pos = find_json_key(json, key);
++    if (pos == std::string::npos) return 0;
++    // Skip whitespace
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    // Read digits (possibly negative)
++    std::string num;
++    if (pos < json.size() && json[pos] == '-') { num += '-'; pos++; }
++    while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
++        num += json[pos];
++        pos++;
++    }
++    if (num.empty()) return 0;
++    return std::stoi(num);
++}
++
++std::vector<CaseInput> read_corpus(const std::string &path) {
++    std::vector<CaseInput> cases;
++    std::ifstream file(path);
++    if (!file.is_open()) {
++        std::cerr << "ERROR: Could not open " << path << std::endl;
++        return cases;
++    }
++
++    std::string line;
++    while (std::getline(file, line)) {
++        if (line.empty()) continue;
++
++        CaseInput input;
++        input.case_id = extract_json_string(line, "case_id");
++        input.footer = extract_json_string(line, "footer");
++        input.num_groups = extract_json_int(line, "num_groups");
++        input.custom_help_flag = extract_json_string(line, "custom_help_flag");
++        input.description = extract_json_string(line, "description");
++
++        cases.push_back(input);
++    }
++
++    return cases;
++}
++
++int main() {
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++
++    // Ensure results directory exists
++    system("mkdir -p brata_results");
++
++    auto cases = read_corpus(corpus_path);
++    if (cases.empty()) {
++        std::cerr << "ERROR: No cases loaded from corpus" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results_file(results_path);
++    if (!results_file.is_open()) {
++        std::cerr << "ERROR: Could not open " << results_path << " for writing" << std::endl;
++        return 1;
++    }
++
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++
++    for (const auto &input : cases) {
++        CaseResult result;
++        result.case_id = input.case_id;
++        result.exit_code = 0;
++        result.ok = true;
++        result.status = "pass";
++
++        try {
++            CLI::App app{input.description};
++
++            // Set custom help flag if specified
++            if (!input.custom_help_flag.empty()) {
++                app.set_help_flag(input.custom_help_flag, "Show help");
++            }
++
++            // Set footer
++            app.footer(input.footer);
++
++            // Add option groups
++            for (int i = 0; i < input.num_groups; i++) {
++                std::string group_name = "group-";
++                group_name += static_cast<char>('a' + i);
++                app.add_option_group(group_name, "");
++            }
++
++            // Generate help output
++            std::string help = app.help();
++
++            // Analyze help output
++            result.help_output_length = static_cast<int>(help.size());
++            result.footer_text = input.footer;
++            result.serialized_output = help;
++
++            if (input.footer.empty()) {
++                result.footer_line_count = 0;
++                result.footer_at_end = true;
++            } else {
++                // Count lines that END with the footer text (trimmed)
++                result.footer_line_count = count_lines_ending_with(help, input.footer);
++                result.footer_at_end = is_footer_at_end(help, input.footer);
++            }
++
++            // Check help flag occurrences
++            std::string help_flag_search;
++            if (!input.custom_help_flag.empty()) {
++                std::string short_flag = input.custom_help_flag.substr(0, input.custom_help_flag.find(','));
++                help_flag_search = short_flag;
++            } else {
++                help_flag_search = "-h,     --help";
++            }
++            result.help_flag_line_count = count_lines_containing(help, help_flag_search);
++            result.help_flag_text = help_flag_search;
++
++            // Store a snippet of the help output (first 200 chars)
++            result.help_output_snippet = help.substr(0, 200);
++
++            // Determine pass/fail based on invariants
++            // Invariant 1: Footer should appear on exactly one line (if non-empty)
++            if (!input.footer.empty() && result.footer_line_count != 1) {
++                result.ok = false;
++                result.status = "fail";
++                result.exception_type = "FooterDuplication";
++                result.exception_msg = "Footer appears on " + std::to_string(result.footer_line_count) + " lines, expected 1";
++            }
++
++            // Invariant 2: Footer should be at the end of the help output
++            if (!input.footer.empty() && !result.footer_at_end) {
++                result.ok = false;
++                result.status = "fail";
++                result.exception_type = "FooterNotAtEnd";
++                result.exception_msg = "Footer is not at the end of the help output";
++            }
++
++            // Invariant 3: Help flag should appear on exactly one line
++            if (result.help_flag_line_count != 1) {
++                result.ok = false;
++                result.status = "fail";
++                result.exception_type = "HelpFlagDuplication";
++                result.exception_msg = "Help flag appears on " + std::to_string(result.help_flag_line_count) + " lines, expected 1";
++            }
++
++        } catch (const CLI::Error &e) {
++            result.ok = false;
++            result.exit_code = 1;
++            result.status = "error";
++            result.exception_type = "CLI::Error";
++            result.exception_msg = e.what();
++        } catch (const std::exception &e) {
++            result.ok = false;
++            result.exit_code = 1;
++            result.status = "error";
++            result.exception_type = "std::exception";
++            result.exception_msg = e.what();
++        } catch (...) {
++            result.ok = false;
++            result.exit_code = 1;
++            result.status = "error";
++            result.exception_type = "unknown";
++            result.exception_msg = "Unknown exception";
++        }
++
++        results_file << result_to_json(result) << "\n";
++
++        if (result.status == "pass") pass_count++;
++        else if (result.status == "fail") {
++            fail_count++;
++            std::cerr << "FAIL: " << input.case_id
++                      << " footer_lines=" << result.footer_line_count
++                      << " footer_at_end=" << (result.footer_at_end ? "true" : "false")
++                      << " help_flag_lines=" << result.help_flag_line_count
++                      << " footer=[" << input.footer << "]"
++                      << std::endl;
++        }
++        else error_count++;
++    }
++
++    results_file.close();
++
++    std::cout << "Results: " << pass_count << " pass, " << fail_count << " fail, " << error_count << " error"
++              << std::endl;
++
++    // Always exit 0 so the framework reads the results file.
++    // Failures are recorded in case_results.jsonl, not in the exit code.
++    return 0;
++}

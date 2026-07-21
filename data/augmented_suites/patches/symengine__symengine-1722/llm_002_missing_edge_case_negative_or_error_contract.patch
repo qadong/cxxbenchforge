@@ -1,0 +1,686 @@
+--- a/symengine/tests/eval/CMakeLists.txt
++++ b/symengine/tests/eval/CMakeLists.txt
+@@ -29,3 +29,7 @@
+ add_executable(test_lambda_double test_lambda_double.cpp)
+ target_link_libraries(test_lambda_double symengine catch)
+ add_test(test_lambda_double ${PROJECT_BINARY_DIR}/test_lambda_double)
++
++add_executable(brata_replay_harness brata_replay_harness.cpp)
++target_link_libraries(brata_replay_harness symengine catch)
++
+--- a/symengine/tests/eval/brata_corpus_gen.py
++++ b/symengine/tests/eval/brata_corpus_gen.py
+@@ -0,0 +1,168 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for LambdaRealDoubleVisitor CSE move-safety testing.
++
++Each case specifies:
++  - symbols: list of symbol names
++  - outputs: list of expression strings (SymEngine-compatible)
++  - inputs: list of input values
++  - expected_outputs: list of expected output values
++  - move_scenario: type of move operation to test
++
++The replay harness will:
++  1. Create a LambdaRealDoubleVisitor, init with CSE
++  2. Call it to get baseline results
++  3. Perform the move scenario (move-assign to another visitor, destroy source)
++  4. Call the moved-to visitor and compare results
++"""
++
++import json
++import math
++import os
++
++# Expression templates that produce CSE-able patterns
++# The key pattern: repeated subexpressions like (y*z) appearing in multiple outputs
++
++def make_cse_cases():
++    cases = []
++
++    # Case 1: Basic CSE with two outputs (the original issue pattern)
++    # r = x + y*z + (y*z)^2
++    # s = 2*x + y*z + (y*z)^2
++    # Expected: r(1.5,2,3) = 1.5 + 6 + 36 = 43.5
++    #           s(1.5,2,3) = 3 + 6 + 36 = 45.0
++    cases.append({
++        "case_id": "cse_basic_two_outputs",
++        "symbols": ["x", "y", "z"],
++        "outputs": ["x + y*z + (y*z)^2", "2*x + y*z + (y*z)^2"],
++        "inputs": [1.5, 2.0, 3.0],
++        "expected_outputs": [43.5, 45.0],
++        "move_scenario": "move_assign_destroy_source"
++    })
++
++    # Case 2: Same but with different input values
++    cases.append({
++        "case_id": "cse_basic_two_outputs_neg",
++        "symbols": ["x", "y", "z"],
++        "outputs": ["x + y*z + (y*z)^2", "2*x + y*z + (y*z)^2"],
++        "inputs": [-1.0, 0.5, 4.0],
++        "expected_outputs": [-1.0 + 2.0 + 4.0, -2.0 + 2.0 + 4.0],  # = 5.0, 4.0
++        "move_scenario": "move_assign_destroy_source"
++    })
++
++    # Case 3: Three outputs with shared subexpression
++    # r1 = x + y*z
++    # r2 = x^2 + y*z
++    # r3 = x^3 + y*z
++    # Expected: r1(2,3,4) = 2 + 12 = 14
++    #           r2(2,3,4) = 4 + 12 = 16
++    #           r3(2,3,4) = 8 + 12 = 20
++    cases.append({
++        "case_id": "cse_three_outputs",
++        "symbols": ["x", "y", "z"],
++        "outputs": ["x + y*z", "x^2 + y*z", "x^3 + y*z"],
++        "inputs": [2.0, 3.0, 4.0],
++        "expected_outputs": [14.0, 16.0, 20.0],
++        "move_scenario": "move_assign_destroy_source"
++    })
++
++    # Case 4: Move construct (v2 = std::move(v)) instead of move assign
++    cases.append({
++        "case_id": "cse_move_construct",
++        "symbols": ["x", "y", "z"],
++        "outputs": ["x + y*z + (y*z)^2", "2*x + y*z + (y*z)^2"],
++        "inputs": [1.5, 2.0, 3.0],
++        "expected_outputs": [43.5, 45.0],
++        "move_scenario": "move_construct_destroy_source"
++    })
++
++    # Case 5: Multiple moves in sequence
++    cases.append({
++        "case_id": "cse_multiple_moves",
++        "symbols": ["x", "y", "z"],
++        "outputs": ["x + y*z + (y*z)^2", "2*x + y*z + (y*z)^2"],
++        "inputs": [1.5, 2.0, 3.0],
++        "expected_outputs": [43.5, 45.0],
++        "move_scenario": "multiple_moves"
++    })
++
++    # Case 6: Single output with CSE (still uses CSE internally)
++    # r = x + y*z + (y*z)^2
++    cases.append({
++        "case_id": "cse_single_output",
++        "symbols": ["x", "y", "z"],
++        "outputs": ["x + y*z + (y*z)^2"],
++        "inputs": [1.5, 2.0, 3.0],
++        "expected_outputs": [43.5],
++        "move_scenario": "move_assign_destroy_source"
++    })
++
++    # Case 7: More complex CSE with trigonometric functions
++    # r = sin(x) + cos(y*z)
++    # s = sin(x)^2 + cos(y*z)
++    # The shared subexpression is sin(x) and cos(y*z)
++    # Expected: r(0.5, 2, 3) = sin(0.5) + cos(6) ≈ 0.4794255 + 0.9601703 = 1.4395958
++    #           s(0.5, 2, 3) = sin(0.5)^2 + cos(6) ≈ 0.2298488 + 0.9601703 = 1.1900191
++    sin05 = math.sin(0.5)
++    cos6 = math.cos(6.0)
++    cases.append({
++        "case_id": "cse_trig_outputs",
++        "symbols": ["x", "y", "z"],
++        "outputs": ["sin(x) + cos(y*z)", "sin(x)^2 + cos(y*z)"],
++        "inputs": [0.5, 2.0, 3.0],
++        "expected_outputs": [sin05 + cos6, sin05*sin05 + cos6],
++        "move_scenario": "move_assign_destroy_source"
++    })
++
++    # Case 8: Move assignment to already-initialized visitor
++    cases.append({
++        "case_id": "cse_move_assign_already_init",
++        "symbols": ["x", "y", "z"],
++        "outputs": ["x + y*z + (y*z)^2", "2*x + y*z + (y*z)^2"],
++        "inputs": [1.5, 2.0, 3.0],
++        "expected_outputs": [43.5, 45.0],
++        "move_scenario": "move_assign_already_initialized"
++    })
++
++    # Case 9: Four symbols, two outputs with CSE
++    # r = a + b*c + d
++    # s = a^2 + b*c + d
++    # Expected: r(1,2,3,4) = 1 + 6 + 4 = 11
++    #           s(1,2,3,4) = 1 + 6 + 4 = 11
++    cases.append({
++        "case_id": "cse_four_symbols",
++        "symbols": ["a", "b", "c", "d"],
++        "outputs": ["a + b*c + d", "a^2 + b*c + d"],
++        "inputs": [1.0, 2.0, 3.0, 4.0],
++        "expected_outputs": [11.0, 11.0],
++        "move_scenario": "move_assign_destroy_source"
++    })
++
++    # Case 10: Repeated CSE pattern with pow
++    # r = (x+y)^2 + (x+y)
++    # s = (x+y)^3 + (x+y)
++    # The shared subexpression is (x+y)
++    # Expected: r(3,4) = 49 + 7 = 56
++    #           s(3,4) = 343 + 7 = 350
++    cases.append({
++        "case_id": "cse_pow_pattern",
++        "symbols": ["x", "y"],
++        "outputs": ["(x+y)^2 + (x+y)", "(x+y)^3 + (x+y)"],
++        "inputs": [3.0, 4.0],
++        "expected_outputs": [56.0, 350.0],
++        "move_scenario": "move_assign_destroy_source"
++    })
++
++    return cases
++
++
++def main():
++    cases = make_cse_cases()
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} cases")
++
++
++if __name__ == "__main__":
++    main()
+--- a/symengine/tests/eval/brata_replay_harness.cpp
++++ b/symengine/tests/eval/brata_replay_harness.cpp
+@@ -0,0 +1,502 @@
++#include <cmath>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstring>
++
++#include <symengine/lambda_double.h>
++#include <symengine/symengine_exception.h>
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/symbol.h>
++#include <symengine/integer.h>
++#include <symengine/functions.h>
++#include <symengine/parser.h>
++
++using namespace SymEngine;
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++// Parse a JSON string value (simple, no nesting)
++std::string parse_json_string(const std::string &line, const std::string &key)
++{
++    std::string search = "\"" + key + "\": \"";
++    auto pos = line.find(search);
++    if (pos == std::string::npos) return "";
++    pos += search.size();
++    std::string val;
++    while (pos < line.size() && line[pos] != '"') {
++        if (line[pos] == '\\' && pos + 1 < line.size()) {
++            char next = line[pos + 1];
++            if (next == '"') val += '"';
++            else if (next == '\\') val += '\\';
++            else if (next == 'n') val += '\n';
++            else if (next == 't') val += '\t';
++            else val += line[pos];
++            pos += 2;
++        } else {
++            val += line[pos];
++            pos++;
++        }
++    }
++    return val;
++}
++
++// Parse a JSON array of strings
++std::vector<std::string> parse_json_string_array(const std::string &line, const std::string &key)
++{
++    std::vector<std::string> result;
++    std::string search = "\"" + key + "\": [";
++    auto pos = line.find(search);
++    if (pos == std::string::npos) return result;
++    pos += search.size();
++    // Skip whitespace
++    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
++    while (pos < line.size() && line[pos] != ']') {
++        // Skip whitespace
++        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == ',')) pos++;
++        if (pos >= line.size() || line[pos] == ']') break;
++        if (line[pos] == '"') {
++            pos++; // skip opening quote
++            std::string val;
++            while (pos < line.size() && line[pos] != '"') {
++                if (line[pos] == '\\' && pos + 1 < line.size()) {
++                    char next = line[pos + 1];
++                    if (next == '"') val += '"';
++                    else if (next == '\\') val += '\\';
++                    else val += line[pos];
++                    pos += 2;
++                } else {
++                    val += line[pos];
++                    pos++;
++                }
++            }
++            if (pos < line.size()) pos++; // skip closing quote
++            result.push_back(val);
++        }
++    }
++    return result;
++}
++
++// Parse a JSON array of doubles
++std::vector<double> parse_json_double_array(const std::string &line, const std::string &key)
++{
++    std::vector<double> result;
++    std::string search = "\"" + key + "\": [";
++    auto pos = line.find(search);
++    if (pos == std::string::npos) return result;
++    pos += search.size();
++    while (pos < line.size() && line[pos] != ']') {
++        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == ',')) pos++;
++        if (pos >= line.size() || line[pos] == ']') break;
++        char *end = nullptr;
++        double val = std::strtod(&line[pos], &end);
++        if (end != &line[pos]) {
++            result.push_back(val);
++            pos = end - &line[0];
++        } else {
++            pos++;
++        }
++    }
++    return result;
++}
++
++// Parse move_scenario string
++std::string parse_move_scenario(const std::string &line)
++{
++    return parse_json_string(line, "move_scenario");
++}
++
++// Build expression from string using parser
++RCP<const Basic> parse_expr(const std::string &expr_str)
++{
++    return parse(expr_str);
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::vector<double> numeric_outputs;
++    std::vector<double> expected_outputs;
++    std::string exception_type;
++    std::string exception_msg;
++};
++
++std::string result_to_json(const CaseResult &cr)
++{
++    std::ostringstream oss;
++    oss << "{";
++    oss << "\"case_id\": \"" << json_escape(cr.case_id) << "\", ";
++    oss << "\"ok\": " << (cr.ok ? "true" : "false") << ", ";
++    oss << "\"exit_code\": " << cr.exit_code << ", ";
++    oss << "\"status\": \"" << json_escape(cr.status) << "\"";
++
++    if (!cr.numeric_outputs.empty()) {
++        oss << ", \"numeric_outputs\": {";
++        oss << "\"result\": [";
++        for (size_t i = 0; i < cr.numeric_outputs.size(); ++i) {
++            if (i > 0) oss << ", ";
++            oss << cr.numeric_outputs[i];
++        }
++        oss << "], \"expected\": [";
++        for (size_t i = 0; i < cr.expected_outputs.size(); ++i) {
++            if (i > 0) oss << ", ";
++            oss << cr.expected_outputs[i];
++        }
++        oss << "]";
++        oss << "}";
++    }
++
++    if (!cr.exception_type.empty()) {
++        oss << ", \"exception_type\": \"" << json_escape(cr.exception_type) << "\"";
++    }
++    if (!cr.exception_msg.empty()) {
++        oss << ", \"exception_msg\": \"" << json_escape(cr.exception_msg) << "\"";
++    }
++
++    oss << "}";
++    return oss.str();
++}
++
++int main(int argc, char *argv[])
++{
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++
++    if (argc > 1) corpus_path = argv[1];
++    if (argc > 2) results_path = argv[2];
++
++    std::ifstream corpus_file(corpus_path);
++    if (!corpus_file.is_open()) {
++        std::cerr << "ERROR: Cannot open corpus file: " << corpus_path << std::endl;
++        return 1;
++    }
++
++    // Ensure results directory exists
++    system("mkdir -p brata_results");
++
++    std::ofstream results_file(results_path);
++    if (!results_file.is_open()) {
++        std::cerr << "ERROR: Cannot open results file: " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++
++    while (std::getline(corpus_file, line)) {
++        line_num++;
++        if (line.empty()) continue;
++
++        CaseResult cr;
++        cr.ok = true;
++        cr.exit_code = 0;
++        cr.status = "pass";
++
++        try {
++            // Parse case_id
++            cr.case_id = parse_json_string(line, "case_id");
++            if (cr.case_id.empty()) {
++                cr.case_id = "line_" + std::to_string(line_num);
++            }
++
++            // Parse symbols
++            std::vector<std::string> sym_names = parse_json_string_array(line, "symbols");
++            // Parse outputs
++            std::vector<std::string> output_strs = parse_json_string_array(line, "outputs");
++            // Parse inputs
++            std::vector<double> inputs = parse_json_double_array(line, "inputs");
++            // Parse expected outputs
++            std::vector<double> expected = parse_json_double_array(line, "expected_outputs");
++            // Parse move scenario
++            std::string scenario = parse_move_scenario(line);
++
++            cr.expected_outputs = expected;
++
++            if (sym_names.empty() || output_strs.empty() || inputs.empty()) {
++                cr.ok = false;
++                cr.exit_code = 1;
++                cr.status = "error";
++                cr.exception_msg = "Missing required fields";
++                results_file << result_to_json(cr) << "\n";
++                error_count++;
++                continue;
++            }
++
++            // Build symbol RCPs
++            vec_basic symbols;
++            for (const auto &name : sym_names) {
++                symbols.push_back(symbol(name));
++            }
++
++            // Build output expressions
++            vec_basic outputs;
++            for (const auto &expr_str : output_strs) {
++                outputs.push_back(parse_expr(expr_str));
++            }
++
++            // Allocate output buffer
++            std::vector<double> result_buf(outputs.size(), 0.0);
++
++            // --- Test the move scenario ---
++
++            if (scenario == "move_assign_destroy_source") {
++                // Create visitor v, init with CSE, call it, then move-assign to v2, destroy v, call v2
++                LambdaRealDoubleVisitor v2;
++                {
++                    LambdaRealDoubleVisitor v;
++                    v.init(symbols, outputs, true);
++
++                    // Baseline call
++                    v.call(result_buf.data(), inputs.data());
++
++                    // Check baseline
++                    bool baseline_ok = true;
++                    for (size_t i = 0; i < expected.size(); ++i) {
++                        if (std::fabs(result_buf[i] - expected[i]) > 1e-12) {
++                            baseline_ok = false;
++                        }
++                    }
++                    if (!baseline_ok) {
++                        cr.ok = false;
++                        cr.exit_code = 1;
++                        cr.status = "fail";
++                        cr.exception_msg = "Baseline call failed before move";
++                        cr.numeric_outputs = result_buf;
++                        results_file << result_to_json(cr) << "\n";
++                        fail_count++;
++                        continue;
++                    }
++
++                    // Move-assign v to v2
++                    v2 = std::move(v);
++                } // v destroyed here
++
++                // Call v2 after v is destroyed
++                v2.call(result_buf.data(), inputs.data());
++
++                // Check results
++                bool ok = true;
++                for (size_t i = 0; i < expected.size(); ++i) {
++                    if (std::fabs(result_buf[i] - expected[i]) > 1e-12) {
++                        ok = false;
++                    }
++                }
++                cr.ok = ok;
++                cr.exit_code = ok ? 0 : 1;
++                cr.status = ok ? "pass" : "fail";
++                cr.numeric_outputs = result_buf;
++
++            } else if (scenario == "move_construct_destroy_source") {
++                // Move-construct v2 from v, destroy v, call v2
++                LambdaRealDoubleVisitor *v2 = nullptr;
++                {
++                    LambdaRealDoubleVisitor v;
++                    v.init(symbols, outputs, true);
++
++                    // Baseline call
++                    v.call(result_buf.data(), inputs.data());
++                    bool baseline_ok = true;
++                    for (size_t i = 0; i < expected.size(); ++i) {
++                        if (std::fabs(result_buf[i] - expected[i]) > 1e-12) {
++                            baseline_ok = false;
++                        }
++                    }
++                    if (!baseline_ok) {
++                        cr.ok = false;
++                        cr.exit_code = 1;
++                        cr.status = "fail";
++                        cr.exception_msg = "Baseline call failed before move";
++                        cr.numeric_outputs = result_buf;
++                        results_file << result_to_json(cr) << "\n";
++                        fail_count++;
++                        continue;
++                    }
++
++                    // Move-construct
++                    v2 = new LambdaRealDoubleVisitor(std::move(v));
++                } // v destroyed here
++
++                // Call v2 after v is destroyed
++                v2->call(result_buf.data(), inputs.data());
++                bool ok = true;
++                for (size_t i = 0; i < expected.size(); ++i) {
++                    if (std::fabs(result_buf[i] - expected[i]) > 1e-12) {
++                        ok = false;
++                    }
++                }
++                cr.ok = ok;
++                cr.exit_code = ok ? 0 : 1;
++                cr.status = ok ? "pass" : "fail";
++                cr.numeric_outputs = result_buf;
++                delete v2;
++
++            } else if (scenario == "multiple_moves") {
++                // Multiple moves in sequence
++                LambdaRealDoubleVisitor v1;
++                {
++                    LambdaRealDoubleVisitor v;
++                    v.init(symbols, outputs, true);
++
++                    // Baseline
++                    v.call(result_buf.data(), inputs.data());
++                    bool baseline_ok = true;
++                    for (size_t i = 0; i < expected.size(); ++i) {
++                        if (std::fabs(result_buf[i] - expected[i]) > 1e-12) {
++                            baseline_ok = false;
++                        }
++                    }
++                    if (!baseline_ok) {
++                        cr.ok = false;
++                        cr.exit_code = 1;
++                        cr.status = "fail";
++                        cr.exception_msg = "Baseline call failed before move";
++                        cr.numeric_outputs = result_buf;
++                        results_file << result_to_json(cr) << "\n";
++                        fail_count++;
++                        continue;
++                    }
++
++                    v1 = std::move(v);
++                } // v destroyed
++
++                // Move again
++                LambdaRealDoubleVisitor v3;
++                v3 = std::move(v1);
++
++                // Call v3
++                v3.call(result_buf.data(), inputs.data());
++                bool ok = true;
++                for (size_t i = 0; i < expected.size(); ++i) {
++                    if (std::fabs(result_buf[i] - expected[i]) > 1e-12) {
++                        ok = false;
++                    }
++                }
++                cr.ok = ok;
++                cr.exit_code = ok ? 0 : 1;
++                cr.status = ok ? "pass" : "fail";
++                cr.numeric_outputs = result_buf;
++
++            } else if (scenario == "move_assign_already_initialized") {
++                // Move-assign to a visitor that already has CSE state
++                LambdaRealDoubleVisitor v2;
++                // Initialize v2 with a different expression first
++                {
++                    vec_basic other_outputs = {symbol("x")};
++                    v2.init({symbol("x")}, other_outputs, false);
++                }
++
++                {
++                    LambdaRealDoubleVisitor v;
++                    v.init(symbols, outputs, true);
++
++                    // Baseline
++                    v.call(result_buf.data(), inputs.data());
++                    bool baseline_ok = true;
++                    for (size_t i = 0; i < expected.size(); ++i) {
++                        if (std::fabs(result_buf[i] - expected[i]) > 1e-12) {
++                            baseline_ok = false;
++                        }
++                    }
++                    if (!baseline_ok) {
++                        cr.ok = false;
++                        cr.exit_code = 1;
++                        cr.status = "fail";
++                        cr.exception_msg = "Baseline call failed before move";
++                        cr.numeric_outputs = result_buf;
++                        results_file << result_to_json(cr) << "\n";
++                        fail_count++;
++                        continue;
++                    }
++
++                    v2 = std::move(v);
++                } // v destroyed
++
++                // Call v2 after v is destroyed
++                v2.call(result_buf.data(), inputs.data());
++                bool ok = true;
++                for (size_t i = 0; i < expected.size(); ++i) {
++                    if (std::fabs(result_buf[i] - expected[i]) > 1e-12) {
++                        ok = false;
++                    }
++                }
++                cr.ok = ok;
++                cr.exit_code = ok ? 0 : 1;
++                cr.status = ok ? "pass" : "fail";
++                cr.numeric_outputs = result_buf;
++
++            } else {
++                // Unknown scenario - just do basic call without move
++                LambdaRealDoubleVisitor v;
++                v.init(symbols, outputs, true);
++                v.call(result_buf.data(), inputs.data());
++                bool ok = true;
++                for (size_t i = 0; i < expected.size(); ++i) {
++                    if (std::fabs(result_buf[i] - expected[i]) > 1e-12) {
++                        ok = false;
++                    }
++                }
++                cr.ok = ok;
++                cr.exit_code = ok ? 0 : 1;
++                cr.status = ok ? "pass" : "fail";
++                cr.numeric_outputs = result_buf;
++            }
++
++        } catch (SymEngineException &e) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "error";
++            cr.exception_type = "SymEngineException";
++            cr.exception_msg = std::string(e.what());
++        } catch (std::exception &e) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "error";
++            cr.exception_type = "std::exception";
++            cr.exception_msg = std::string(e.what());
++        } catch (...) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "error";
++            cr.exception_type = "unknown";
++            cr.exception_msg = "Unknown exception";
++        }
++
++        results_file << result_to_json(cr) << "\n";
++        if (cr.status == "pass") pass_count++;
++        else if (cr.status == "fail") fail_count++;
++        else error_count++;
++    }
++
++    results_file.close();
++    std::cerr << "RESULTS: " << pass_count << " pass, " << fail_count << " fail, "
++              << error_count << " error" << std::endl;
++
++    return (fail_count > 0 || error_count > 0) ? 1 : 0;
++}

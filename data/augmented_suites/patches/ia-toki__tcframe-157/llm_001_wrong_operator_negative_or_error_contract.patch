@@ -1,0 +1,968 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -308,3 +308,14 @@
+         COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/scripts $<TARGET_FILE_DIR:test_ete>/tcframe/scripts
+         COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/test/ete/resources $<TARGET_FILE_DIR:test_ete>/test-ete
+ )
++
++# BRATA runner for semantic differential evaluation
++add_executable(brata_runner
++        test/brata_runner.cpp
++)
++
++target_link_libraries(brata_runner
++        ${CMAKE_THREAD_LIBS_INIT}
++)
++
++
+--- a/test/brata_gen_corpus.py
++++ b/test/brata_gen_corpus.py
+@@ -0,0 +1,247 @@
++#!/usr/bin/env python3
++"""
++Generate corpus.jsonl for BRATA harness testing LinesIOSegmentManipulator
++with jagged-vector-only and mixed segments.
++
++The bug: when printing a LINES segment that contains only a jagged vector variable,
++the original code always inserts a space before each row (including the first).
++The fix adds `i > 0 &&` to skip the space for the first row.
++
++The mutant changes `i > 0` to `i > 1`, which would skip spaces for the first TWO
++variables, breaking mixed segments with 2+ variables.
++
++We generate cases covering:
++1. Jagged-vector-only segments (the core bug scenario)
++2. Mixed segments (vector + jagged vector) to catch the mutant
++3. Various boundary cases: empty rows, single element rows, varying column counts
++4. With and without explicit size
++"""
++import json
++import os
++
++
++def generate_corpus():
++    cases = []
++
++    # ============================================================
++    # Family 1: Jagged-vector-only segments (the core bug scenario)
++    # ============================================================
++
++    # Case 1.1: First row has one element, second row empty, third row has two elements
++    cases.append({
++        "case_id": "jagged_only_basic",
++        "segment_type": "jagged_only",
++        "data": [[10], [], [20, 30]],
++        "vec_data": [],
++        "size": 3,
++        "with_size": True,
++    })
++
++    # Case 1.2: First row has multiple elements
++    cases.append({
++        "case_id": "jagged_only_first_row_multi",
++        "segment_type": "jagged_only",
++        "data": [[1, 2, 3], [4], [5, 6]],
++        "vec_data": [],
++        "size": 3,
++        "with_size": True,
++    })
++
++    # Case 1.3: First row is empty
++    cases.append({
++        "case_id": "jagged_only_first_row_empty",
++        "segment_type": "jagged_only",
++        "data": [[], [1], [2, 3]],
++        "vec_data": [],
++        "size": 3,
++        "with_size": True,
++    })
++
++    # Case 1.4: Single row with one element
++    cases.append({
++        "case_id": "jagged_only_single_row_single_elem",
++        "segment_type": "jagged_only",
++        "data": [[42]],
++        "vec_data": [],
++        "size": 1,
++        "with_size": True,
++    })
++
++    # Case 1.5: Single row with multiple elements
++    cases.append({
++        "case_id": "jagged_only_single_row_multi_elem",
++        "segment_type": "jagged_only",
++        "data": [[1, 2, 3, 4, 5]],
++        "vec_data": [],
++        "size": 1,
++        "with_size": True,
++    })
++
++    # Case 1.6: All rows empty
++    cases.append({
++        "case_id": "jagged_only_all_empty",
++        "segment_type": "jagged_only",
++        "data": [[], [], []],
++        "vec_data": [],
++        "size": 3,
++        "with_size": True,
++    })
++
++    # Case 1.7: Many rows with varying column counts (the issue example)
++    cases.append({
++        "case_id": "jagged_only_many_rows_varying",
++        "segment_type": "jagged_only",
++        "data": [[0], [0, 1], [0, 1, 2], [0, 1, 2, 3], [0, 1, 2, 3, 4]],
++        "vec_data": [],
++        "size": 5,
++        "with_size": True,
++    })
++
++    # Case 1.8: Two rows, one element each
++    cases.append({
++        "case_id": "jagged_only_two_rows",
++        "segment_type": "jagged_only",
++        "data": [[10], [20]],
++        "vec_data": [],
++        "size": 2,
++        "with_size": True,
++    })
++
++    # ============================================================
++    # Family 2: Jagged-vector-only WITHOUT explicit size
++    # ============================================================
++
++    cases.append({
++        "case_id": "jagged_only_nosize_basic",
++        "segment_type": "jagged_only",
++        "data": [[10], [], [20, 30]],
++        "vec_data": [],
++        "size": 3,
++        "with_size": False,
++    })
++
++    cases.append({
++        "case_id": "jagged_only_nosize_first_row_empty",
++        "segment_type": "jagged_only",
++        "data": [[], [1], [2, 3]],
++        "vec_data": [],
++        "size": 3,
++        "with_size": False,
++    })
++
++    cases.append({
++        "case_id": "jagged_only_nosize_single_row",
++        "segment_type": "jagged_only",
++        "data": [[99]],
++        "vec_data": [],
++        "size": 1,
++        "with_size": False,
++    })
++
++    # ============================================================
++    # Family 3: Mixed segments (vector + jagged vector)
++    # These are CRITICAL for catching the mutant (i > 1)
++    # The mutant would skip spaces for i=1, which is the jagged vector
++    # in a 2-variable segment
++    # ============================================================
++
++    # Case 3.1: Mixed basic - vector then jagged vector, 3 rows
++    # Golden: "1 10\n2\n3 20 30\n"
++    # Mutant (i>1): "110\n2\n32030\n" (no spaces!)
++    cases.append({
++        "case_id": "mixed_basic",
++        "segment_type": "mixed",
++        "data": [[10], [], [20, 30]],
++        "vec_data": [1, 2, 3],
++        "size": 3,
++        "with_size": True,
++    })
++
++    # Case 3.2: Mixed with all rows having multiple jagged elements
++    cases.append({
++        "case_id": "mixed_multi_elements",
++        "segment_type": "mixed",
++        "data": [[10, 11], [20, 21], [30, 31]],
++        "vec_data": [1, 2, 3],
++        "size": 3,
++        "with_size": True,
++    })
++
++    # Case 3.3: Mixed with first jagged row empty
++    cases.append({
++        "case_id": "mixed_first_row_empty",
++        "segment_type": "mixed",
++        "data": [[], [20], [30, 31]],
++        "vec_data": [1, 2, 3],
++        "size": 3,
++        "with_size": True,
++    })
++
++    # Case 3.4: Mixed without explicit size
++    cases.append({
++        "case_id": "mixed_nosize",
++        "segment_type": "mixed",
++        "data": [[10], [], [20, 30]],
++        "vec_data": [1, 2, 3],
++        "size": 3,
++        "with_size": False,
++    })
++
++    # Case 3.5: Mixed with single row
++    cases.append({
++        "case_id": "mixed_single_row",
++        "segment_type": "mixed",
++        "data": [[10, 20]],
++        "vec_data": [5],
++        "size": 1,
++        "with_size": True,
++    })
++
++    # ============================================================
++    # Family 4: Size mismatch (should throw)
++    # ============================================================
++
++    cases.append({
++        "case_id": "jagged_only_size_mismatch_fewer",
++        "segment_type": "jagged_only",
++        "data": [[10], [20]],
++        "vec_data": [],
++        "size": 3,
++        "with_size": True,
++    })
++
++    cases.append({
++        "case_id": "jagged_only_size_mismatch_more",
++        "segment_type": "jagged_only",
++        "data": [[10], [20], [30], [40]],
++        "vec_data": [],
++        "size": 3,
++        "with_size": True,
++    })
++
++    # ============================================================
++    # Family 5: Empty jagged vector (0 rows)
++    # ============================================================
++
++    cases.append({
++        "case_id": "jagged_only_empty_zero_size",
++        "segment_type": "jagged_only",
++        "data": [],
++        "vec_data": [],
++        "size": 0,
++        "with_size": True,
++    })
++
++    # ============================================================
++    # Write corpus
++    # ============================================================
++    os.makedirs("brata_corpus", exist_ok=True)
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus cases")
++
++
++if __name__ == "__main__":
++    generate_corpus()
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,307 @@
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <functional>
++#include <stdexcept>
++
++#include "tcframe/spec/io/LinesIOSegment.hpp"
++#include "tcframe/spec/io/LinesIOSegmentManipulator.hpp"
++
++using std::cerr;
++using std::cout;
++using std::endl;
++using std::getline;
++using std::ifstream;
++using std::istringstream;
++using std::ofstream;
++using std::ostringstream;
++using std::runtime_error;
++using std::string;
++using std::vector;
++
++namespace tcframe {
++
++/**
++ * JSON escape a string for safe JSON output.
++ */
++static string json_escape(const string& s) {
++    string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++/**
++ * Write a JSONL result line to the output file.
++ */
++static void write_result(ofstream& out, const string& case_id, bool ok,
++                         int exit_code, const string& status,
++                         const string& exception_type,
++                         const string& exception_msg,
++                         const string& serialized_output) {
++    out << "{"
++        << "\"case_id\":\"" << json_escape(case_id) << "\","
++        << "\"ok\":" << (ok ? "true" : "false") << ","
++        << "\"exit_code\":" << exit_code << ","
++        << "\"status\":\"" << json_escape(status) << "\","
++        << "\"exception_type\":\"" << json_escape(exception_type) << "\","
++        << "\"exception_msg\":\"" << json_escape(exception_msg) << "\","
++        << "\"serialized_outputs\":{\"printed\":\"" << json_escape(serialized_output) << "\"}"
++        << "}" << endl;
++}
++
++/**
++ * Run a single test case.
++ * Returns true if the test passes, false otherwise.
++ * The test checks that printing a jagged-vector-only segment does NOT produce
++ * a leading space before the first row.
++ */
++static bool run_case(const string& case_id,
++                     const vector<vector<int>>& jagged_data,
++                     int size,
++                     bool with_size,
++                     bool expect_parse_success,
++                     string& out_printed,
++                     string& out_exception_type,
++                     string& out_exception_msg) {
++    // Create the jagged vector variable
++    vector<vector<int>> Z = jagged_data;
++    Matrix* matrixVar = Matrix::create(Z, "Z");
++
++    // Build the segment
++    LinesIOSegmentBuilder builder;
++    builder.addJaggedVectorVariable(matrixVar);
++    if (with_size) {
++        builder.setSize([size] {return size;});
++    }
++
++    LinesIOSegment* segment = nullptr;
++    try {
++        segment = builder.build();
++    } catch (runtime_error& e) {
++        out_exception_type = "std::runtime_error";
++        out_exception_msg = e.what();
++        return false;
++    }
++
++    LinesIOSegmentManipulator manipulator;
++
++    // --- Test printing ---
++    {
++        ostringstream out;
++        try {
++            manipulator.print(segment, &out);
++            out_printed = out.str();
++        } catch (runtime_error& e) {
++            out_exception_type = "std::runtime_error";
++            out_exception_msg = e.what();
++            out_printed = out.str();
++            return false;
++        }
++    }
++
++    // --- Test parsing round-trip ---
++    if (expect_parse_success) {
++        // Clear Z and parse back
++        Z.clear();
++        // Need a fresh segment for parsing since the old one references old Z
++        // Actually the segment references the Matrix which references Z.
++        // After printing, Z still has the data. Let's create a fresh copy.
++        vector<vector<int>> Z2;
++        Matrix* matrixVar2 = Matrix::create(Z2, "Z");
++        LinesIOSegmentBuilder builder2;
++        builder2.addJaggedVectorVariable(matrixVar2);
++        if (with_size) {
++            builder2.setSize([size] {return size;});
++        }
++        LinesIOSegment* segment2 = builder2.build();
++
++        istringstream in(out_printed);
++        try {
++            manipulator.parse(segment2, &in);
++            // Verify round-trip: Z2 should equal original jagged_data
++            if (Z2.size() != jagged_data.size()) {
++                out_exception_type = "roundtrip_mismatch";
++                out_exception_msg = "Row count mismatch";
++                return false;
++            }
++            for (size_t r = 0; r < jagged_data.size(); r++) {
++                if (Z2[r].size() != jagged_data[r].size()) {
++                    out_exception_type = "roundtrip_mismatch";
++                    out_exception_msg = "Column count mismatch at row " + std::to_string(r);
++                    return false;
++                }
++                for (size_t c = 0; c < jagged_data[r].size(); c++) {
++                    if (Z2[r][c] != jagged_data[r][c]) {
++                        out_exception_type = "roundtrip_mismatch";
++                        out_exception_msg = "Value mismatch at [" + std::to_string(r) + "][" + std::to_string(c) + "]";
++                        return false;
++                    }
++                }
++            }
++        } catch (runtime_error& e) {
++            out_exception_type = "std::runtime_error";
++            out_exception_msg = e.what();
++            return false;
++        }
++    }
++
++    return true;
++}
++
++} // namespace tcframe
++
++int main() {
++    using namespace tcframe;
++
++    ifstream corpus("brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << endl;
++        return 1;
++    }
++
++    ofstream results("brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        cerr << "ERROR: Could not open brata_results/case_results.jsonl" << endl;
++        return 1;
++    }
++
++    string line;
++    int line_num = 0;
++    while (getline(corpus, line)) {
++        line_num++;
++        if (line.empty()) continue;
++
++        // Parse JSON line manually (simple parser for known format)
++        // Format: {"case_id":"...", "data":[[...],...], "size":N, "with_size":bool, "expect_parse_success":bool}
++        // We'll extract fields using simple string search
++        string case_id;
++        vector<vector<int>> jagged_data;
++        int size = 0;
++        bool with_size = true;
++        bool expect_parse_success = true;
++
++        // Extract case_id
++        auto pos = line.find("\"case_id\":\"");
++        if (pos != string::npos) {
++            pos += 11; // length of "case_id":"
++            auto end = line.find("\"", pos);
++            if (end != string::npos) {
++                case_id = line.substr(pos, end - pos);
++            }
++        }
++
++        // Extract "with_size"
++        if (line.find("\"with_size\":false") != string::npos) {
++            with_size = false;
++        }
++
++        // Extract "expect_parse_success"
++        if (line.find("\"expect_parse_success\":false") != string::npos) {
++            expect_parse_success = false;
++        }
++
++        // Extract size
++        {
++            auto pos = line.find("\"size\":");
++            if (pos != string::npos) {
++                pos += 7;
++                auto end = line.find_first_of(",}", pos);
++                if (end != string::npos) {
++                    size = std::stoi(line.substr(pos, end - pos));
++                }
++            }
++        }
++
++        // Extract data array: "data":[[...],...]
++        {
++            auto pos = line.find("\"data\":");
++            if (pos != string::npos) {
++                pos = line.find('[', pos);
++                if (pos != string::npos) {
++                    // Find matching closing bracket
++                    int depth = 0;
++                    auto start = pos;
++                    for (size_t i = pos; i < line.size(); i++) {
++                        if (line[i] == '[') depth++;
++                        else if (line[i] == ']') {
++                            depth--;
++                            if (depth == 0) {
++                                // Parse the array
++                                string arr = line.substr(start, i - start + 1);
++                                // Simple parser for [[int,int,...],...]
++                                size_t j = 1; // skip first [
++                                while (j < arr.size() - 1) {
++                                    if (arr[j] == '[') {
++                                        j++;
++                                        vector<int> row;
++                                        while (j < arr.size() && arr[j] != ']') {
++                                            // skip whitespace
++                                            while (j < arr.size() && (arr[j] == ' ' || arr[j] == ',')) j++;
++                                            if (j < arr.size() && arr[j] != ']') {
++                                                // parse number
++                                                size_t num_start = j;
++                                                while (j < arr.size() && arr[j] != ',' && arr[j] != ']') j++;
++                                                if (j > num_start) {
++                                                    row.push_back(std::stoi(arr.substr(num_start, j - num_start)));
++                                                }
++                                            }
++                                        }
++                                        jagged_data.push_back(row);
++                                        if (j < arr.size()) j++; // skip ]
++                                    } else {
++                                        j++;
++                                    }
++                                }
++                                break;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        if (case_id.empty()) {
++            cerr << "WARNING: Could not parse case_id on line " << line_num << endl;
++            write_result(results, "unknown_" + std::to_string(line_num), false, 1, "error",
++                        "parse_error", "Could not parse case_id", "");
++            continue;
++        }
++
++        string printed;
++        string exc_type, exc_msg;
++        bool ok = run_case(case_id, jagged_data, size, with_size, expect_parse_success,
++                          printed, exc_type, exc_msg);
++
++        string status;
++        if (ok) {
++            status = "pass";
++        } else if (!exc_type.empty()) {
++            status = "fail";
++        } else {
++            status = "error";
++        }
++
++        write_result(results, case_id, ok, ok ? 0 : 1, status,
++                    exc_type, exc_msg, printed);
++    }
++
++    if (line_num == 0) {
++        cerr << "WARNING: corpus.jsonl was empty" << endl;
++    }
++
++    results.close();
++    corpus.close();
++    return 0;
++}
+--- a/test/brata_replay.py
++++ b/test/brata_replay.py
+@@ -0,0 +1,130 @@
++#!/usr/bin/env python3
++"""
++BRATA replay harness for LinesIOSegmentManipulator semantic differential evaluation.
++
++Reads corpus.jsonl, invokes the C++ brata_runner for each case,
++collects results, and writes case_results.jsonl.
++"""
++import json
++import os
++import subprocess
++import sys
++
++
++def main():
++    corpus_path = "brata_corpus/corpus.jsonl"
++    results_path = "brata_results/case_results.jsonl"
++
++    if not os.path.exists(corpus_path):
++        print(f"ERROR: {corpus_path} not found", file=sys.stderr)
++        sys.exit(1)
++
++    os.makedirs("brata_results", exist_ok=True)
++
++    cases = []
++    with open(corpus_path) as f:
++        for line in f:
++            line = line.strip()
++            if line:
++                cases.append(json.loads(line))
++
++    if not cases:
++        print("WARNING: corpus.jsonl is empty", file=sys.stderr)
++        with open(results_path, "w") as f:
++            pass
++        sys.exit(0)
++
++    runner_bin = "/home/tcframe/build/brata_runner"
++
++    with open(results_path, "w") as results_file:
++        for case in cases:
++            case_id = case.get("case_id", "unknown")
++            segment_type = case.get("segment_type", "jagged_only")
++            data = case.get("data", [])
++            vec_data = case.get("vec_data", [])
++            size = case.get("size", 0)
++            with_size = case.get("with_size", True)
++
++            # Convert data to compact JSON string for passing as argument
++            data_str = json.dumps(data, separators=(",", ":"))
++            vec_data_str = json.dumps(vec_data, separators=(",", ":"))
++
++            try:
++                cmd = [
++                    runner_bin,
++                    case_id,
++                    segment_type,
++                    data_str,
++                    vec_data_str,
++                    str(size),
++                    "true" if with_size else "false",
++                ]
++                proc = subprocess.run(
++                    cmd, capture_output=True, text=True, timeout=30,
++                    cwd="/home/tcframe"
++                )
++
++                # Parse the JSON result from stdout
++                if proc.stdout.strip():
++                    try:
++                        result = json.loads(proc.stdout.strip())
++                        results_file.write(json.dumps(result) + "\n")
++                    except json.JSONDecodeError:
++                        record = {
++                            "case_id": case_id,
++                            "ok": False,
++                            "exit_code": proc.returncode,
++                            "status": "error",
++                            "exception_type": "json_decode_error",
++                            "exception_msg": f"Could not parse runner output: {proc.stdout[:200]}",
++                            "serialized_outputs": {"printed": ""}
++                        }
++                        results_file.write(json.dumps(record) + "\n")
++                else:
++                    record = {
++                        "case_id": case_id,
++                        "ok": False,
++                        "exit_code": proc.returncode,
++                        "status": "error",
++                        "exception_type": "no_output",
++                        "exception_msg": f"Runner produced no stdout. stderr: {proc.stderr[:200]}",
++                        "serialized_outputs": {"printed": ""}
++                    }
++                    results_file.write(json.dumps(record) + "\n")
++
++            except subprocess.TimeoutExpired:
++                record = {
++                    "case_id": case_id,
++                    "ok": False,
++                    "exit_code": 1,
++                    "status": "error",
++                    "exception_type": "timeout",
++                    "exception_msg": "Test runner timed out",
++                    "serialized_outputs": {"printed": ""}
++                }
++                results_file.write(json.dumps(record) + "\n")
++            except Exception as e:
++                record = {
++                    "case_id": case_id,
++                    "ok": False,
++                    "exit_code": 1,
++                    "status": "error",
++                    "exception_type": "harness_error",
++                    "exception_msg": str(e),
++                    "serialized_outputs": {"printed": ""}
++                }
++                results_file.write(json.dumps(record) + "\n")
++
++    print(f"Processed {len(cases)} cases")
++
++    # Verify results file
++    with open(results_path) as f:
++        content = f.read()
++        lines = content.strip().split("\n")
++        print(f"Results file has {len(lines)} lines")
++        if lines:
++            print(f"First result: {lines[0][:200]}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/test/brata_runner.cpp
++++ b/test/brata_runner.cpp
+@@ -0,0 +1,255 @@
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "tcframe/spec/io/LinesIOSegment.hpp"
++#include "tcframe/spec/io/LinesIOSegmentManipulator.hpp"
++
++using namespace std;
++using namespace tcframe;
++
++/**
++ * Simple JSON string escaper.
++ */
++static string json_escape(const string& s) {
++    string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++/**
++ * Parse a compact JSON array of arrays like "[[10],[],[20,30]]"
++ * into a vector<vector<int>>.
++ */
++static vector<vector<int>> parse_jagged_json(const string& s) {
++    vector<vector<int>> result;
++    size_t i = 0;
++    while (i < s.size() && s[i] == ' ') i++;
++    if (i >= s.size() || s[i] != '[') return result;
++    i++;
++    
++    while (i < s.size()) {
++        while (i < s.size() && (s[i] == ' ' || s[i] == ',')) i++;
++        if (i >= s.size() || s[i] == ']') break;
++        
++        if (s[i] == '[') {
++            i++;
++            vector<int> row;
++            while (i < s.size() && s[i] != ']') {
++                while (i < s.size() && (s[i] == ' ' || s[i] == ',')) i++;
++                if (i < s.size() && s[i] != ']') {
++                    size_t start = i;
++                    while (i < s.size() && s[i] != ',' && s[i] != ']') i++;
++                    if (i > start) {
++                        row.push_back(stoi(s.substr(start, i - start)));
++                    }
++                }
++            }
++            result.push_back(row);
++            if (i < s.size()) i++;
++        } else {
++            i++;
++        }
++    }
++    return result;
++}
++
++/**
++ * Parse a compact JSON array like "[1,2,3]" into a vector<int>.
++ */
++static vector<int> parse_vector_json(const string& s) {
++    vector<int> result;
++    size_t i = 0;
++    while (i < s.size() && s[i] == ' ') i++;
++    if (i >= s.size() || s[i] != '[') return result;
++    i++;
++    
++    while (i < s.size() && s[i] != ']') {
++        while (i < s.size() && (s[i] == ' ' || s[i] == ',')) i++;
++        if (i < s.size() && s[i] != ']') {
++            size_t start = i;
++            while (i < s.size() && s[i] != ',' && s[i] != ']') i++;
++            if (i > start) {
++                result.push_back(stoi(s.substr(start, i - start)));
++            }
++        }
++    }
++    return result;
++}
++
++int main(int argc, char* argv[]) {
++    if (argc < 7) {
++        cerr << "Usage: brata_runner <case_id> <segment_type> <data_json> <vec_data_json> <size> <with_size>" << endl;
++        return 1;
++    }
++
++    string case_id = argv[1];
++    string segment_type = argv[2];  // "jagged_only" or "mixed"
++    string data_json = argv[3];
++    string vec_data_json = argv[4];
++    int size = atoi(argv[5]);
++    bool with_size = (string(argv[6]) == "true");
++
++    vector<vector<int>> jagged_data = parse_jagged_json(data_json);
++    vector<int> vec_data = parse_vector_json(vec_data_json);
++
++    // Create variables
++    vector<vector<int>> Z = jagged_data;
++    vector<int> X = vec_data;
++    
++    Matrix* matrixVar = Matrix::create(Z, "Z");
++    
++    LinesIOSegmentBuilder builder;
++    
++    if (segment_type == "mixed") {
++        Vector* vectorVar = Vector::create(X, "X");
++        builder.addVectorVariable(vectorVar);
++    }
++    builder.addJaggedVectorVariable(matrixVar);
++    
++    if (with_size) {
++        builder.setSize([size] {return size;});
++    }
++
++    LinesIOSegment* segment = nullptr;
++    try {
++        segment = builder.build();
++    } catch (exception& e) {
++        cout << "{\"case_id\":\"" << json_escape(case_id)
++             << "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\""
++             << ",\"exception_type\":\"build_error\""
++             << ",\"exception_msg\":\"" << json_escape(e.what())
++             << "\",\"serialized_outputs\":{\"printed\":\"\"}}" << endl;
++        return 0;
++    }
++
++    LinesIOSegmentManipulator manipulator;
++
++    // Test printing
++    ostringstream printed;
++    try {
++        manipulator.print(segment, &printed);
++    } catch (exception& e) {
++        cout << "{\"case_id\":\"" << json_escape(case_id)
++             << "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\""
++             << ",\"exception_type\":\"print_error\""
++             << ",\"exception_msg\":\"" << json_escape(e.what())
++             << "\",\"serialized_outputs\":{\"printed\":\"\"}}" << endl;
++        return 0;
++    }
++
++    string printed_str = printed.str();
++
++    // For mixed segments, verify the printed output contains expected spacing
++    if (segment_type == "mixed" && !printed_str.empty()) {
++        // Check that there's a space between vector element and jagged row elements
++        // For a mixed segment with 2 variables, each line should have a space
++        // between the vector element and the jagged row elements
++        istringstream check_stream(printed_str);
++        string line;
++        int line_num = 0;
++        bool spacing_ok = true;
++        while (getline(check_stream, line)) {
++            if (!line.empty() && line_num < (int)vec_data.size()) {
++                // The line should contain the vector element followed by space(s)
++                // and then the jagged row elements
++                // For vec_data[line_num] and jagged_data[line_num] with content,
++                // there should be a space between them
++                if (jagged_data.size() > (size_t)line_num && !jagged_data[line_num].empty()) {
++                    // The line should have at least one space (between vector and jagged)
++                    if (line.find(' ') == string::npos) {
++                        spacing_ok = false;
++                    }
++                }
++            }
++            line_num++;
++        }
++        
++        if (!spacing_ok) {
++            cout << "{\"case_id\":\"" << json_escape(case_id)
++                 << "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\""
++                 << ",\"exception_type\":\"missing_spacing\""
++                 << ",\"exception_msg\":\"Missing space between vector and jagged vector elements in mixed segment\""
++                 << ",\"serialized_outputs\":{\"printed\":\"" << json_escape(printed_str) << "\"}}" << endl;
++            return 0;
++        }
++    }
++
++    // For jagged-only segments, verify no leading space
++    if (segment_type == "jagged_only" && !printed_str.empty()) {
++        if (printed_str[0] == ' ') {
++            cout << "{\"case_id\":\"" << json_escape(case_id)
++                 << "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\""
++                 << ",\"exception_type\":\"leading_space\""
++                 << ",\"exception_msg\":\"Printed output starts with a space\""
++                 << ",\"serialized_outputs\":{\"printed\":\"" << json_escape(printed_str) << "\"}}" << endl;
++            return 0;
++        }
++    }
++
++    // Test round-trip parsing for jagged-only segments
++    if (segment_type == "jagged_only" && !jagged_data.empty()) {
++        vector<vector<int>> Z2;
++        Matrix* matrixVar2 = Matrix::create(Z2, "Z");
++        LinesIOSegmentBuilder builder2;
++        builder2.addJaggedVectorVariable(matrixVar2);
++        if (with_size) {
++            builder2.setSize([size] {return size;});
++        }
++        LinesIOSegment* segment2 = builder2.build();
++
++        istringstream in(printed_str);
++        try {
++            manipulator.parse(segment2, &in);
++            bool match = (Z2.size() == jagged_data.size());
++            if (match) {
++                for (size_t r = 0; r < jagged_data.size() && match; r++) {
++                    if (Z2[r].size() != jagged_data[r].size()) {
++                        match = false;
++                    } else {
++                        for (size_t c = 0; c < jagged_data[r].size() && match; c++) {
++                            if (Z2[r][c] != jagged_data[r][c]) {
++                                match = false;
++                            }
++                        }
++                    }
++                }
++            }
++            if (!match) {
++                cout << "{\"case_id\":\"" << json_escape(case_id)
++                     << "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\""
++                     << ",\"exception_type\":\"roundtrip_mismatch\""
++                     << ",\"exception_msg\":\"Round-trip parse produced different data\""
++                     << ",\"serialized_outputs\":{\"printed\":\"" << json_escape(printed_str) << "\"}}" << endl;
++                return 0;
++            }
++        } catch (exception& e) {
++            cout << "{\"case_id\":\"" << json_escape(case_id)
++                 << "\",\"ok\":false,\"exit_code\":1,\"status\":\"fail\""
++                 << ",\"exception_type\":\"parse_error\""
++                 << ",\"exception_msg\":\"" << json_escape(e.what())
++                 << "\",\"serialized_outputs\":{\"printed\":\"" << json_escape(printed_str) << "\"}}" << endl;
++            return 0;
++        }
++    }
++
++    // Success
++    cout << "{\"case_id\":\"" << json_escape(case_id)
++         << "\",\"ok\":true,\"exit_code\":0,\"status\":\"pass\""
++         << ",\"exception_type\":\"\""
++         << ",\"exception_msg\":\"\""
++         << ",\"serialized_outputs\":{\"printed\":\"" << json_escape(printed_str) << "\"}}" << endl;
++    return 0;
++}

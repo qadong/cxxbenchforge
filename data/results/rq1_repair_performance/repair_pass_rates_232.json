@@ -1,0 +1,110 @@
+[
+  {
+    "tool": "OpenHands",
+    "model": "GPT-5",
+    "denominator": "232",
+    "evaluated": "205",
+    "missing": "27",
+    "pass": "63",
+    "pass_rate": "0.27155172413793105"
+  },
+  {
+    "tool": "OpenHands",
+    "model": "DeepSeek-V4-Flash",
+    "denominator": "232",
+    "evaluated": "146",
+    "missing": "86",
+    "pass": "58",
+    "pass_rate": "0.25"
+  },
+  {
+    "tool": "OpenHands",
+    "model": "DeepSeek-V3.2",
+    "denominator": "232",
+    "evaluated": "209",
+    "missing": "23",
+    "pass": "55",
+    "pass_rate": "0.23706896551724138"
+  },
+  {
+    "tool": "OpenHands",
+    "model": "Qwen3-Coder",
+    "denominator": "232",
+    "evaluated": "171",
+    "missing": "61",
+    "pass": "37",
+    "pass_rate": "0.15948275862068967"
+  },
+  {
+    "tool": "SWE-Agent",
+    "model": "GPT-5",
+    "denominator": "232",
+    "evaluated": "228",
+    "missing": "4",
+    "pass": "45",
+    "pass_rate": "0.1939655172413793"
+  },
+  {
+    "tool": "SWE-Agent",
+    "model": "DeepSeek-V4-Flash",
+    "denominator": "232",
+    "evaluated": "112",
+    "missing": "120",
+    "pass": "37",
+    "pass_rate": "0.15948275862068967"
+  },
+  {
+    "tool": "SWE-Agent",
+    "model": "DeepSeek-V3.2",
+    "denominator": "232",
+    "evaluated": "161",
+    "missing": "71",
+    "pass": "33",
+    "pass_rate": "0.14224137931034483"
+  },
+  {
+    "tool": "SWE-Agent",
+    "model": "Qwen3-Coder",
+    "denominator": "232",
+    "evaluated": "180",
+    "missing": "52",
+    "pass": "21",
+    "pass_rate": "0.09051724137931035"
+  },
+  {
+    "tool": "Agentless",
+    "model": "GPT-5",
+    "denominator": "232",
+    "evaluated": "231",
+    "missing": "1",
+    "pass": "38",
+    "pass_rate": "0.16379310344827586"
+  },
+  {
+    "tool": "Agentless",
+    "model": "DeepSeek-V4-Flash",
+    "denominator": "232",
+    "evaluated": "219",
+    "missing": "13",
+    "pass": "33",
+    "pass_rate": "0.14224137931034483"
+  },
+  {
+    "tool": "Agentless",
+    "model": "DeepSeek-V3.2",
+    "denominator": "232",
+    "evaluated": "215",
+    "missing": "17",
+    "pass": "28",
+    "pass_rate": "0.1206896551724138"
+  },
+  {
+    "tool": "Agentless",
+    "model": "Qwen3-Coder",
+    "denominator": "232",
+    "evaluated": "226",
+    "missing": "6",
+    "pass": "30",
+    "pass_rate": "0.12931034482758622"
+  }
+]

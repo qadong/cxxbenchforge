@@ -1,0 +1,886 @@
+--- a/test/extension/dynamic_image/CMakeLists.txt
++++ b/test/extension/dynamic_image/CMakeLists.txt
+@@ -25,3 +25,22 @@
+   unset(_target)
+   unset(_test)
+ endforeach()
++
++# BRATA harness for any_image rvalue construction testing
++set(_name brata_harness)
++set(_test t_ext_dynamic_image_${_name})
++set(_target test_ext_dynamic_image_${_name})
++
++add_executable(${_target} "")
++target_sources(${_target} PRIVATE ${_name}.cpp)
++target_link_libraries(${_target}
++  PRIVATE
++    gil_compile_options
++    gil_include_directories
++    gil_dependencies)
++target_compile_definitions(${_target} PRIVATE BOOST_GIL_USE_CONCEPT_CHECK)
++
++unset(_name)
++unset(_target)
++unset(_test)
++
+--- a/test/extension/dynamic_image/brata_harness.cpp
++++ b/test/extension/dynamic_image/brata_harness.cpp
+@@ -0,0 +1,374 @@
++//
++// Copyright 2024 BRATA
++//
++// Distributed under the Boost Software License, Version 1.0
++// See accompanying file LICENSE_1_0.txt or copy at
++// http://www.boost.org/LICENSE_1_0.txt
++//
++// BRATA harness: test any_image construction from rvalue concrete images.
++// Reads corpus.jsonl, constructs any_image from std::move(img), checks
++// dimensions and moved-from state, writes case_results.jsonl.
++//
++
++#include <boost/gil.hpp>
++#include <boost/gil/extension/dynamic_image/any_image.hpp>
++
++#include <boost/mp11.hpp>
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cstring>
++#include <cstdio>
++
++namespace gil = boost::gil;
++
++// Simple JSON string escape helper
++static std::string json_escape(std::string const& s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s)
++    {
++        switch (c)
++        {
++        case '"':  out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b";  break;
++        case '\f': out += "\\f";  break;
++        case '\n': out += "\\n";  break;
++        case '\r': out += "\\r";  break;
++        case '\t': out += "\\t";  break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20)
++            {
++                char buf[8];
++                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            }
++            else
++                out += c;
++        }
++    }
++    return out;
++}
++
++// Parse a simple JSON string value (assumes well-formed)
++static std::string parse_json_string(std::string const& s, std::size_t& pos)
++{
++    if (pos >= s.size() || s[pos] != '"')
++        return "";
++    ++pos;
++    std::string result;
++    while (pos < s.size() && s[pos] != '"')
++    {
++        if (s[pos] == '\\')
++        {
++            ++pos;
++            if (pos < s.size())
++            {
++                switch (s[pos])
++                {
++                case '"': result += '"'; break;
++                case '\\': result += '\\'; break;
++                case '/': result += '/'; break;
++                case 'b': result += '\b'; break;
++                case 'f': result += '\f'; break;
++                case 'n': result += '\n'; break;
++                case 'r': result += '\r'; break;
++                case 't': result += '\t'; break;
++                case 'u': result += '?'; pos += 4; break;
++                default: result += s[pos]; break;
++                }
++                ++pos;
++            }
++        }
++        else
++        {
++            result += s[pos];
++            ++pos;
++        }
++    }
++    if (pos < s.size() && s[pos] == '"')
++        ++pos;
++    return result;
++}
++
++static long long parse_json_int(std::string const& s, std::size_t& pos)
++{
++    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r'))
++        ++pos;
++    bool neg = false;
++    if (pos < s.size() && s[pos] == '-')
++    {
++        neg = true;
++        ++pos;
++    }
++    long long val = 0;
++    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9')
++    {
++        val = val * 10 + (s[pos] - '0');
++        ++pos;
++    }
++    return neg ? -val : val;
++}
++
++struct CorpusEntry
++{
++    std::string case_id;
++    std::string image_type;
++    long long width = 0;
++    long long height = 0;
++    long long channel_value = 0;
++};
++
++static CorpusEntry parse_corpus_line(std::string const& line)
++{
++    CorpusEntry entry;
++    std::size_t pos = 0;
++    while (pos < line.size())
++    {
++        while (pos < line.size() && (line[pos] == '{' || line[pos] == '}' || line[pos] == ',' || line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\n' || line[pos] == '\r'))
++            ++pos;
++        if (pos >= line.size())
++            break;
++        if (line[pos] == '"')
++        {
++            std::string key = parse_json_string(line, pos);
++            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == ':'))
++                ++pos;
++            if (key == "case_id")
++                entry.case_id = parse_json_string(line, pos);
++            else if (key == "image_type")
++                entry.image_type = parse_json_string(line, pos);
++            else if (key == "width")
++                entry.width = parse_json_int(line, pos);
++            else if (key == "height")
++                entry.height = parse_json_int(line, pos);
++            else if (key == "channel_value")
++                entry.channel_value = parse_json_int(line, pos);
++            else
++            {
++                if (pos < line.size() && line[pos] == '"')
++                    parse_json_string(line, pos);
++                else
++                    parse_json_int(line, pos);
++            }
++        }
++        else
++        {
++            ++pos;
++        }
++    }
++    return entry;
++}
++
++static void write_result(std::ofstream& out, std::string const& case_id,
++                         bool ok, int exit_code, std::string const& status,
++                         bool dimensions_match, bool source_moved_from,
++                         long long expected_w, long long expected_h,
++                         long long actual_w, long long actual_h,
++                         long long source_w, long long source_h,
++                         std::string const& error_msg = "")
++{
++    out << "{"
++        << "\"case_id\":\"" << json_escape(case_id) << "\","
++        << "\"ok\":" << (ok ? "true" : "false") << ","
++        << "\"exit_code\":" << exit_code << ","
++        << "\"status\":\"" << json_escape(status) << "\","
++        << "\"dimensions_match\":" << (dimensions_match ? "true" : "false") << ","
++        << "\"source_moved_from\":" << (source_moved_from ? "true" : "false") << ","
++        << "\"expected_width\":" << expected_w << ","
++        << "\"expected_height\":" << expected_h << ","
++        << "\"actual_width\":" << actual_w << ","
++        << "\"actual_height\":" << actual_h << ","
++        << "\"source_width\":" << source_w << ","
++        << "\"source_height\":" << source_h;
++    if (!error_msg.empty())
++        out << ",\"error_msg\":\"" << json_escape(error_msg) << "\"";
++    out << "}\n";
++}
++
++// Test functor for a specific image type
++template <typename ImageType>
++struct test_rvalue_construction
++{
++    std::ofstream* out;
++    CorpusEntry const* entry;
++
++    test_rvalue_construction(std::ofstream* o, CorpusEntry const* e)
++        : out(o), entry(e) {}
++
++    void operator()(ImageType const& /*type_val*/)
++    {
++        using image_t = ImageType;
++        using any_image_t = gil::any_image<image_t>;
++
++        std::ptrdiff_t w = static_cast<std::ptrdiff_t>(entry->width);
++        std::ptrdiff_t h = static_cast<std::ptrdiff_t>(entry->height);
++        int cv = static_cast<int>(entry->channel_value);
++
++        try
++        {
++            image_t src(w, h);
++            gil::for_each_pixel(gil::view(src), [cv](typename image_t::value_type& p) {
++                gil::static_fill(p, cv);
++            });
++
++            auto orig_w = src.dimensions().x;
++            auto orig_h = src.dimensions().y;
++
++            any_image_t ai(std::move(src));
++
++            auto ai_w = ai.dimensions().x;
++            auto ai_h = ai.dimensions().y;
++            bool dims_match = (ai_w == orig_w && ai_h == orig_h);
++
++            auto src_w = src.dimensions().x;
++            auto src_h = src.dimensions().y;
++            bool src_moved = (src_w == 0 && src_h == 0);
++
++            bool ok = dims_match && src_moved;
++            write_result(*out, entry->case_id, ok, 0,
++                         ok ? "pass" : "fail",
++                         dims_match, src_moved,
++                         orig_w, orig_h, ai_w, ai_h,
++                         src_w, src_h);
++        }
++        catch (std::exception const& e)
++        {
++            write_result(*out, entry->case_id, false, 1, "error",
++                         false, false,
++                         entry->width, entry->height, -1, -1, -1, -1,
++                         e.what());
++        }
++        catch (...)
++        {
++            write_result(*out, entry->case_id, false, 1, "error",
++                         false, false,
++                         entry->width, entry->height, -1, -1, -1, -1,
++                         "unknown exception");
++        }
++    }
++};
++
++// Type name matcher
++struct type_name_matcher
++{
++    std::string target_name;
++    std::ofstream* out;
++    CorpusEntry const* entry;
++    bool matched;
++
++    type_name_matcher(std::string const& name, std::ofstream* o, CorpusEntry const* e)
++        : target_name(name), out(o), entry(e), matched(false) {}
++
++    template <typename ImageType>
++    void operator()(ImageType const& type_val)
++    {
++        if (matched) return;
++        using image_t = ImageType;
++
++        std::string actual_name;
++        if (typeid(image_t) == typeid(gil::gray8_image_t)) actual_name = "gray8";
++        else if (typeid(image_t) == typeid(gil::gray16_image_t)) actual_name = "gray16";
++        else if (typeid(image_t) == typeid(gil::gray32_image_t)) actual_name = "gray32";
++        else if (typeid(image_t) == typeid(gil::bgr8_image_t)) actual_name = "bgr8";
++        else if (typeid(image_t) == typeid(gil::bgr16_image_t)) actual_name = "bgr16";
++        else if (typeid(image_t) == typeid(gil::bgr32_image_t)) actual_name = "bgr32";
++        else if (typeid(image_t) == typeid(gil::rgb8_image_t)) actual_name = "rgb8";
++        else if (typeid(image_t) == typeid(gil::rgb16_image_t)) actual_name = "rgb16";
++        else if (typeid(image_t) == typeid(gil::rgb32_image_t)) actual_name = "rgb32";
++        else if (typeid(image_t) == typeid(gil::rgba8_image_t)) actual_name = "rgba8";
++        else if (typeid(image_t) == typeid(gil::rgba16_image_t)) actual_name = "rgba16";
++        else if (typeid(image_t) == typeid(gil::rgba32_image_t)) actual_name = "rgba32";
++
++        if (actual_name == target_name)
++        {
++            test_rvalue_construction<image_t> tester(out, entry);
++            tester(type_val);
++            matched = true;
++        }
++    }
++};
++
++using all_image_types = boost::mp11::mp_list<
++    gil::gray8_image_t,
++    gil::gray16_image_t,
++    gil::gray32_image_t,
++    gil::bgr8_image_t,
++    gil::bgr16_image_t,
++    gil::bgr32_image_t,
++    gil::rgb8_image_t,
++    gil::rgb16_image_t,
++    gil::rgb32_image_t,
++    gil::rgba8_image_t,
++    gil::rgba16_image_t,
++    gil::rgba32_image_t
++>;
++
++int main()
++{
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_dir = "brata_results";
++    std::string results_path = results_dir + "/case_results.jsonl";
++
++    std::string mkdir_cmd = "mkdir -p " + results_dir;
++    std::system(mkdir_cmd.c_str());
++
++    std::ifstream corpus(corpus_path);
++    if (!corpus.is_open())
++    {
++        std::cerr << "ERROR: Cannot open corpus file: " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::ofstream results(results_path);
++    if (!results.is_open())
++    {
++        std::cerr << "ERROR: Cannot open results file: " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    int total_cases = 0;
++
++    while (std::getline(corpus, line))
++    {
++        line_num++;
++        if (line.empty())
++            continue;
++
++        CorpusEntry entry = parse_corpus_line(line);
++        if (entry.case_id.empty())
++        {
++            std::cerr << "WARNING: Empty case_id at line " << line_num << std::endl;
++            continue;
++        }
++
++        type_name_matcher matcher(entry.image_type, &results, &entry);
++        boost::mp11::mp_for_each<all_image_types>(matcher);
++
++        if (!matcher.matched)
++        {
++            write_result(results, entry.case_id, false, 1, "error",
++                         false, false,
++                         entry.width, entry.height, -1, -1, -1, -1,
++                         "unknown image type: " + entry.image_type);
++        }
++
++        total_cases++;
++    }
++
++    corpus.close();
++    results.close();
++
++    std::cout << "Processed " << total_cases << " cases, results written to "
++              << results_path << std::endl;
++
++    return 0;
++}
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,54 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for any_image rvalue construction testing."""
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++# Image types supported by the test fixture
++IMAGE_TYPES = [
++    "gray8", "gray16", "gray32",
++    "rgb8", "rgb16", "rgb32",
++    "rgba8", "rgba16", "rgba32",
++]
++
++# Boundary dimensions
++DIMENSIONS = [
++    (0, 0),       # zero-sized
++    (1, 1),       # single pixel
++    (2, 2),       # small square
++    (4, 4),       # small square
++    (5, 3),       # non-square small
++    (100, 100),   # medium
++    (100, 1),     # wide strip
++    (1, 100),     # tall strip
++    (1000, 1000), # large
++]
++
++def main():
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++
++    cases = []
++    case_id = 0
++
++    for img_type in IMAGE_TYPES:
++        for w, h in DIMENSIONS:
++            case = {
++                "case_id": f"case_{case_id}",
++                "image_type": img_type,
++                "width": w,
++                "height": h,
++                "channel_value": 128,
++            }
++            cases.append(case)
++            case_id += 1
++
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus entries to {CORPUS_FILE}")
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,424 @@
++//
++// Copyright 2024 BRATA
++//
++// Distributed under the Boost Software License, Version 1.0
++// See accompanying file LICENSE_1_0.txt or copy at
++// http://www.boost.org/LICENSE_1_0.txt
++//
++// BRATA harness: test any_image construction from rvalue concrete images.
++// Reads corpus.jsonl, constructs any_image from std::move(img), checks
++// dimensions and moved-from state, writes case_results.jsonl.
++//
++
++#include <boost/gil.hpp>
++#include <boost/gil/extension/dynamic_image/any_image.hpp>
++
++#include <boost/mp11.hpp>
++
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cstring>
++
++namespace gil = boost::gil;
++
++// Simple JSON string escape helper
++static std::string json_escape(std::string const& s)
++{
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s)
++    {
++        switch (c)
++        {
++        case '"':  out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b";  break;
++        case '\f': out += "\\f";  break;
++        case '\n': out += "\\n";  break;
++        case '\r': out += "\\r";  break;
++        case '\t': out += "\\t";  break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20)
++            {
++                char buf[8];
++                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            }
++            else
++                out += c;
++        }
++    }
++    return out;
++}
++
++// Parse a simple JSON string value (assumes well-formed)
++static std::string parse_json_string(std::string const& s, std::size_t& pos)
++{
++    if (pos >= s.size() || s[pos] != '"')
++        return "";
++    ++pos; // skip opening quote
++    std::string result;
++    while (pos < s.size() && s[pos] != '"')
++    {
++        if (s[pos] == '\\')
++        {
++            ++pos;
++            if (pos < s.size())
++            {
++                switch (s[pos])
++                {
++                case '"': result += '"'; break;
++                case '\\': result += '\\'; break;
++                case '/': result += '/'; break;
++                case 'b': result += '\b'; break;
++                case 'f': result += '\f'; break;
++                case 'n': result += '\n'; break;
++                case 'r': result += '\r'; break;
++                case 't': result += '\t'; break;
++                case 'u':
++                    // Simplified: just skip unicode escapes
++                    result += '?';
++                    pos += 4;
++                    break;
++                default: result += s[pos]; break;
++                }
++                ++pos;
++            }
++        }
++        else
++        {
++            result += s[pos];
++            ++pos;
++        }
++    }
++    if (pos < s.size() && s[pos] == '"')
++        ++pos; // skip closing quote
++    return result;
++}
++
++// Parse a JSON integer value
++static long long parse_json_int(std::string const& s, std::size_t& pos)
++{
++    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r'))
++        ++pos;
++    bool neg = false;
++    if (pos < s.size() && s[pos] == '-')
++    {
++        neg = true;
++        ++pos;
++    }
++    long long val = 0;
++    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9')
++    {
++        val = val * 10 + (s[pos] - '0');
++        ++pos;
++    }
++    return neg ? -val : val;
++}
++
++// Find a JSON key and return its value as string (for simple types)
++// This is a minimal parser that works for our known corpus format
++struct CorpusEntry
++{
++    std::string case_id;
++    std::string image_type;
++    long long width = 0;
++    long long height = 0;
++    long long channel_value = 0;
++};
++
++static CorpusEntry parse_corpus_line(std::string const& line)
++{
++    CorpusEntry entry;
++    std::size_t pos = 0;
++    while (pos < line.size())
++    {
++        // Skip whitespace and structural chars
++        while (pos < line.size() && (line[pos] == '{' || line[pos] == '}' || line[pos] == ',' || line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\n' || line[pos] == '\r'))
++            ++pos;
++        if (pos >= line.size())
++            break;
++
++        // Find key
++        if (line[pos] == '"')
++        {
++            std::string key = parse_json_string(line, pos);
++            // Skip colon
++            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == ':'))
++                ++pos;
++
++            if (key == "case_id")
++                entry.case_id = parse_json_string(line, pos);
++            else if (key == "image_type")
++                entry.image_type = parse_json_string(line, pos);
++            else if (key == "width")
++                entry.width = parse_json_int(line, pos);
++            else if (key == "height")
++                entry.height = parse_json_int(line, pos);
++            else if (key == "channel_value")
++                entry.channel_value = parse_json_int(line, pos);
++            else
++            {
++                // Skip unknown value
++                if (pos < line.size() && line[pos] == '"')
++                    parse_json_string(line, pos);
++                else
++                    parse_json_int(line, pos);
++            }
++        }
++        else
++        {
++            ++pos;
++        }
++    }
++    return entry;
++}
++
++// Helper to write a JSON result line
++static void write_result(std::ofstream& out, std::string const& case_id,
++                         bool ok, int exit_code, std::string const& status,
++                         bool dimensions_match, bool source_moved_from,
++                         long long expected_w, long long expected_h,
++                         long long actual_w, long long actual_h,
++                         long long source_w, long long source_h,
++                         std::string const& error_msg = "")
++{
++    out << "{"
++        << "\"case_id\":\"" << json_escape(case_id) << "\","
++        << "\"ok\":" << (ok ? "true" : "false") << ","
++        << "\"exit_code\":" << exit_code << ","
++        << "\"status\":\"" << json_escape(status) << "\","
++        << "\"dimensions_match\":" << (dimensions_match ? "true" : "false") << ","
++        << "\"source_moved_from\":" << (source_moved_from ? "true" : "false") << ","
++        << "\"expected_width\":" << expected_w << ","
++        << "\"expected_height\":" << expected_h << ","
++        << "\"actual_width\":" << actual_w << ","
++        << "\"actual_height\":" << actual_h << ","
++        << "\"source_width\":" << source_w << ","
++        << "\"source_height\":" << source_h;
++    if (!error_msg.empty())
++        out << ",\"error_msg\":\"" << json_escape(error_msg) << "\"";
++    out << "}\n";
++}
++
++// Template function to test a specific image type
++template <typename ImageType>
++struct test_rvalue_construction
++{
++    std::ofstream* out;
++    CorpusEntry const* entry;
++
++    test_rvalue_construction(std::ofstream* o, CorpusEntry const* e)
++        : out(o), entry(e) {}
++
++    void operator()(ImageType const&)
++    {
++        using image_t = ImageType;
++        using any_image_t = gil::any_image<boost::mp11::mp_list<image_t>>;
++
++        std::ptrdiff_t w = static_cast<std::ptrdiff_t>(entry->width);
++        std::ptrdiff_t h = static_cast<std::ptrdiff_t>(entry->height);
++        int cv = static_cast<int>(entry->channel_value);
++
++        try
++        {
++            // Create source image
++            image_t src(w, h);
++            gil::for_each_pixel(gil::view(src), [cv](typename image_t::value_type& p) {
++                gil::static_fill(p, cv);
++            });
++
++            // Record original dimensions
++            auto orig_w = src.dimensions().x;
++            auto orig_h = src.dimensions().y;
++
++            // Construct any_image from rvalue (using std::move)
++            any_image_t ai(std::move(src));
++
++            // Check any_image dimensions
++            auto ai_w = ai.dimensions().x;
++            auto ai_h = ai.dimensions().y;
++            bool dims_match = (ai_w == orig_w && ai_h == orig_h);
++
++            // Check source image moved-from state
++            // After move, image move constructor sets _view = view_t() which has dimensions 0x0
++            auto src_w = src.dimensions().x;
++            auto src_h = src.dimensions().y;
++            bool src_moved = (src_w == 0 && src_h == 0);
++
++            bool ok = dims_match && src_moved;
++            write_result(*out, entry->case_id, ok, 0,
++                         ok ? "pass" : "fail",
++                         dims_match, src_moved,
++                         orig_w, orig_h, ai_w, ai_h,
++                         src_w, src_h);
++        }
++        catch (std::exception const& e)
++        {
++            write_result(*out, entry->case_id, false, 1, "error",
++                         false, false,
++                         entry->width, entry->height, -1, -1, -1, -1,
++                         e.what());
++        }
++        catch (...)
++        {
++            write_result(*out, entry->case_id, false, 1, "error",
++                         false, false,
++                         entry->width, entry->height, -1, -1, -1, -1,
++                         "unknown exception");
++        }
++    }
++};
++
++// Map image type string to actual type and run test
++struct run_test_for_type
++{
++    std::ofstream* out;
++    CorpusEntry const* entry;
++    bool handled;
++
++    run_test_for_type(std::ofstream* o, CorpusEntry const* e)
++        : out(o), entry(e), handled(false) {}
++
++    template <typename ImageType>
++    void operator()(ImageType const& type_val)
++    {
++        if (handled) return;
++        using image_t = ImageType;
++        // Get a name for this type
++        std::string type_name = typeid(image_t).name();
++        // We'll just try to match by running the test
++        test_rvalue_construction<image_t> tester(out, entry);
++        tester(type_val);
++        handled = true;
++    }
++};
++
++// Map type name to actual type using mp_for_each with a filter
++struct type_name_matcher
++{
++    std::string target_name;
++    std::ofstream* out;
++    CorpusEntry const* entry;
++    bool matched;
++
++    type_name_matcher(std::string const& name, std::ofstream* o, CorpusEntry const* e)
++        : target_name(name), out(o), entry(e), matched(false) {}
++
++    template <typename ImageType>
++    void operator()(ImageType const&)
++    {
++        if (matched) return;
++        using image_t = ImageType;
++
++        // Determine type name from the image type
++        std::string actual_name;
++        if (typeid(image_t) == typeid(gil::gray8_image_t)) actual_name = "gray8";
++        else if (typeid(image_t) == typeid(gil::gray16_image_t)) actual_name = "gray16";
++        else if (typeid(image_t) == typeid(gil::gray32_image_t)) actual_name = "gray32";
++        else if (typeid(image_t) == typeid(gil::bgr8_image_t)) actual_name = "bgr8";
++        else if (typeid(image_t) == typeid(gil::bgr16_image_t)) actual_name = "bgr16";
++        else if (typeid(image_t) == typeid(gil::bgr32_image_t)) actual_name = "bgr32";
++        else if (typeid(image_t) == typeid(gil::rgb8_image_t)) actual_name = "rgb8";
++        else if (typeid(image_t) == typeid(gil::rgb16_image_t)) actual_name = "rgb16";
++        else if (typeid(image_t) == typeid(gil::rgb32_image_t)) actual_name = "rgb32";
++        else if (typeid(image_t) == typeid(gil::rgba8_image_t)) actual_name = "rgba8";
++        else if (typeid(image_t) == typeid(gil::rgba16_image_t)) actual_name = "rgba16";
++        else if (typeid(image_t) == typeid(gil::rgba32_image_t)) actual_name = "rgba32";
++
++        if (actual_name == target_name)
++        {
++            test_rvalue_construction<image_t> tester(out, entry);
++            tester(boost::mp11::mp_identity<image_t>{});
++            matched = true;
++        }
++    }
++};
++
++// Define all image types for iteration
++using all_image_types = boost::mp11::mp_list<
++    gil::gray8_image_t,
++    gil::gray16_image_t,
++    gil::gray32_image_t,
++    gil::bgr8_image_t,
++    gil::bgr16_image_t,
++    gil::bgr32_image_t,
++    gil::rgb8_image_t,
++    gil::rgb16_image_t,
++    gil::rgb32_image_t,
++    gil::rgba8_image_t,
++    gil::rgba16_image_t,
++    gil::rgba32_image_t
++>;
++
++int main()
++{
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_dir = "brata_results";
++    std::string results_path = results_dir + "/case_results.jsonl";
++
++    // Create results directory
++    std::string mkdir_cmd = "mkdir -p " + results_dir;
++    std::system(mkdir_cmd.c_str());
++
++    std::ifstream corpus(corpus_path);
++    if (!corpus.is_open())
++    {
++        std::cerr << "ERROR: Cannot open corpus file: " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::ofstream results(results_path);
++    if (!results.is_open())
++    {
++        std::cerr << "ERROR: Cannot open results file: " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    int total_cases = 0;
++    int passed = 0;
++    int failed = 0;
++
++    while (std::getline(corpus, line))
++    {
++        line_num++;
++        if (line.empty())
++            continue;
++
++        CorpusEntry entry = parse_corpus_line(line);
++        if (entry.case_id.empty())
++        {
++            std::cerr << "WARNING: Empty case_id at line " << line_num << std::endl;
++            continue;
++        }
++
++        // Find and run the test for this image type
++        type_name_matcher matcher(entry.image_type, &results, &entry);
++        boost::mp11::mp_for_each<all_image_types>(matcher);
++
++        if (!matcher.matched)
++        {
++            // Unknown image type
++            write_result(results, entry.case_id, false, 1, "error",
++                         false, false,
++                         entry.width, entry.height, -1, -1, -1, -1,
++                         "unknown image type: " + entry.image_type);
++        }
++
++        total_cases++;
++    }
++
++    corpus.close();
++    results.close();
++
++    std::cout << "Processed " << total_cases << " cases, results written to "
++              << results_path << std::endl;
++
++    return 0;
++}

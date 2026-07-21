@@ -1,0 +1,455 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -244,6 +244,18 @@
+     PROPERTY LINK_FLAGS -stdlib=libc++)
+ endif()
+ 
++
++# BRATA replay harness for configurable subcommand help priority
++add_executable(brata_replay_harness brata_replay_harness.cpp)
++target_link_libraries(brata_replay_harness PRIVATE CLI11)
++target_include_directories(brata_replay_harness PRIVATE ${CMAKE_SOURCE_DIR}/include)
++set_target_properties(brata_replay_harness PROPERTIES
++    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
++    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
++    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}"
++    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}"
++    RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_BINARY_DIR}")
++
+ # Force this to be in a standard location so CTest can find it
+ set_target_properties(
+   informational
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,182 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing configurable subcommand help priority.
++
++The invariant: When --help is provided on the command line, the main app help
++should be displayed even if a config file contains a configurable subcommand
++that would otherwise be parsed into parsed_subcommands_.
++
++We test this by constructing apps with configurable subcommands, providing
++--help on the command line, and checking that CLI::CallForHelp is thrown
++(rather than subcommand-specific help being triggered).
++"""
++import json
++import os
++import random
++import sys
++
++random.seed(42)
++
++CORPUS_DIR = "brata_corpus"
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++def make_toml(subcom_name, options):
++    """Generate a TOML config file content."""
++    lines = [f"[{subcom_name}]"]
++    for k, v in options:
++        if isinstance(v, str):
++            lines.append(f'{k} = "{v}"')
++        else:
++            lines.append(f"{k} = {v}")
++    return "\n".join(lines) + "\n"
++
++
++def make_case(case_id, subcom_name, config_options, extra_args, description):
++    """Create a single corpus entry."""
++    toml_content = make_toml(subcom_name, config_options)
++    return {
++        "case_id": case_id,
++        "subcom_name": subcom_name,
++        "config_toml": toml_content,
++        "extra_args": extra_args,
++        "description": description,
++    }
++
++
++cases = []
++
++# === Core test: --help with configurable subcommand in config ===
++# This is the primary behavior gap: when --help is on command line and
++# a config file has a [subcom] section, the main app help should be shown.
++cases.append(make_case(
++    "help_priority_single_subcom",
++    "security",
++    [("ssl-certification-location", "/etc/ssl/certs")],
++    ["--help"],
++    "Core case: --help with config file containing a configurable subcommand. Should throw CallForHelp."
++))
++
++# === Multiple configurable subcommands ===
++cases.append(make_case(
++    "help_priority_multi_subcom",
++    "logging",
++    [("level", "debug"), ("output", "/var/log/app.log")],
++    ["--help"],
++    "Multiple options in configurable subcommand with --help."
++))
++
++# === Config with both main and subcommand options ===
++cases.append(make_case(
++    "help_priority_main_and_sub",
++    "database",
++    [("host", "localhost"), ("port", 5432)],
++    ["--help"],
++    "Config with subcommand options and --help on command line."
++))
++
++# === Configurable subcommand with --help and explicit subcommand request ===
++# When user does --help subcom, subcommand help should still work
++cases.append(make_case(
++    "help_subcom_explicit",
++    "network",
++    [("timeout", "30")],
++    ["--help", "network"],
++    "Explicit --help subcom should show subcommand help even with config."
++))
++
++# === Config file that would cause FileError combined with --help ===
++cases.append(make_case(
++    "help_priority_file_error",
++    "cache",
++    [("size", "1024")],
++    ["--help"],
++    "Config file exists but --help should still take priority."
++))
++
++# === Empty config file with configurable subcommand ===
++cases.append(make_case(
++    "help_priority_empty_config",
++    "empty_sub",
++    [],
++    ["--help"],
++    "Empty config section with --help."
++))
++
++# === Configurable subcommand with multiple options ===
++cases.append(make_case(
++    "help_priority_multi_options",
++    "server",
++    [("host", "0.0.0.0"), ("port", 8080), ("workers", 4), ("debug", "true")],
++    ["--help"],
++    "Multiple options in configurable subcommand with --help."
++))
++
++# === Config with nested-like structure ===
++cases.append(make_case(
++    "help_priority_deep_config",
++    "deep",
++    [("setting1", "value1"), ("setting2", "value2")],
++    ["--help"],
++    "Config with multiple settings in subcommand section."
++))
++
++# === --help with no config file (baseline) ===
++cases.append(make_case(
++    "help_no_config_baseline",
++    "unused",
++    [],
++    ["--help"],
++    "Baseline: --help without config file should throw CallForHelp."
++))
++
++# === Configurable subcommand with --help-all ===
++cases.append(make_case(
++    "help_all_priority",
++    "all_sub",
++    [("option1", "val1")],
++    ["--help-all"],
++    "--help-all should also take priority over config-parsed subcommands."
++))
++
++# === Config with special characters in option values ===
++cases.append(make_case(
++    "help_priority_special_chars",
++    "special",
++    [("path", "/usr/local/bin:/usr/bin"), ("name", "test value with spaces")],
++    ["--help"],
++    "Config values with special characters."
++))
++
++# === Config with numeric values ===
++cases.append(make_case(
++    "help_priority_numeric",
++    "numbers",
++    [("count", 42), ("ratio", 3.14), ("enabled", 1)],
++    ["--help"],
++    "Config with numeric option values."
++))
++
++# === Configurable subcommand with --help and extra flags ===
++cases.append(make_case(
++    "help_with_extra_flags",
++    "flags",
++    [("flag1", "true")],
++    ["--help", "--verbose"],
++    "--help with extra unrecognized flags."
++))
++
++# === Config with multiple subcommand sections (only first matters) ===
++cases.append(make_case(
++    "help_priority_two_sections",
++    "first_sub",
++    [("key", "value")],
++    ["--help"],
++    "Config with first section being a configurable subcommand."
++))
++
++corpus = {"cases": cases}
++
++with open(os.path.join(CORPUS_DIR, "corpus.jsonl"), "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} corpus cases")
+--- a/tests/brata_replay_harness.cpp
++++ b/tests/brata_replay_harness.cpp
+@@ -0,0 +1,246 @@
++// BRATA Replay Harness for configurable subcommand help priority
++//
++// Tests the invariant: When --help is provided on the command line, the main
++// app help should be displayed even if a config file contains a configurable
++// subcommand that would otherwise be parsed into parsed_subcommands_.
++//
++// Patch-agnostic: uses only public API available in the base image.
++
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cstdio>
++
++// Simple JSON string escape helper
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (size_t i = 0; i < s.size(); ++i) {
++        char c = s[i];
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// Write a JSON result line with rich semantic fields
++static void write_result(std::ostream &os,
++                          const std::string &case_id,
++                          bool ok,
++                          int exit_code,
++                          const std::string &status,
++                          const std::string &exception_type,
++                          const std::string &exception_msg,
++                          const std::string &help_output,
++                          bool help_contains_main_opt,
++                          bool help_contains_subcom) {
++    os << "{"
++       << "\"case_id\":\"" << json_escape(case_id) << "\","
++       << "\"ok\":" << (ok ? "true" : "false") << ","
++       << "\"exit_code\":" << exit_code << ","
++       << "\"status\":\"" << json_escape(status) << "\","
++       << "\"exception_type\":\"" << json_escape(exception_type) << "\","
++       << "\"exception_msg\":\"" << json_escape(exception_msg) << "\","
++       << "\"serialized_outputs\":{"
++       << "\"help_contains_main_option\":" << (help_contains_main_opt ? "true" : "false") << ","
++       << "\"help_contains_subcom_name\":" << (help_contains_subcom ? "true" : "false")
++       << "},"
++       << "\"help_output\":\"" << json_escape(help_output) << "\""
++       << "}\n";
++}
++
++// Extract a quoted string field value from a JSON line
++static std::string extract_json_string(const std::string &line, const std::string &key) {
++    std::string search = "\"" + key + "\"";
++    std::string::size_type pos = line.find(search);
++    if (pos == std::string::npos) return "";
++    pos = line.find(':', pos + search.size());
++    if (pos == std::string::npos) return "";
++    ++pos;
++    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
++    if (pos >= line.size() || line[pos] != '"') return "";
++    ++pos;
++    std::string val;
++    while (pos < line.size() && line[pos] != '"') {
++        if (line[pos] == '\\' && pos + 1 < line.size()) {
++            ++pos;
++            if (line[pos] == '"') val += '"';
++            else if (line[pos] == '\\') val += '\\';
++            else if (line[pos] == 'n') val += '\n';
++            else { val += '\\'; val += line[pos]; }
++        } else {
++            val += line[pos];
++        }
++        ++pos;
++    }
++    return val;
++}
++
++int main() {
++    std::ifstream corpus_file("brata_corpus/corpus.jsonl");
++    if (!corpus_file.is_open()) {
++        std::cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results_file("brata_results/case_results.jsonl");
++    if (!results_file.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_num = 0;
++    while (std::getline(corpus_file, line)) {
++        if (line.empty() || line[0] == '#') continue;
++        ++case_num;
++
++        std::string case_id = extract_json_string(line, "case_id");
++        std::string subcom_name = extract_json_string(line, "subcom_name");
++        std::string config_toml = extract_json_string(line, "config_toml");
++        std::string extra_args_str = extract_json_string(line, "extra_args");
++
++        if (case_id.empty()) case_id = "case_" + std::to_string(case_num);
++        if (subcom_name.empty()) subcom_name = "sub";
++
++        // Parse extra_args from JSON array string like ["--help"]
++        std::vector<std::string> extra_args;
++        if (!extra_args_str.empty()) {
++            std::string::size_type pos = 0;
++            while (true) {
++                std::string::size_type q1 = extra_args_str.find('"', pos);
++                if (q1 == std::string::npos) break;
++                std::string::size_type q2 = extra_args_str.find('"', q1 + 1);
++                if (q2 == std::string::npos) break;
++                extra_args.push_back(extra_args_str.substr(q1 + 1, q2 - q1 - 1));
++                pos = q2 + 1;
++            }
++        }
++
++        // Build the app
++        CLI::App app("TestApp");
++
++        // Add a flag to verify help output contains main app options
++        std::string helptest_val;
++        app.add_option("--helptest", helptest_val, "A test option to verify main help is shown");
++
++        // Add the configurable subcommand
++        CLI::App *subcom = app.add_subcommand(subcom_name, "A configurable subcommand");
++        subcom->configurable();
++
++        // Add an option to the subcommand
++        std::string subcom_opt_val;
++        subcom->add_option("--subopt", subcom_opt_val, "Subcommand option");
++
++        // Set up config file
++        std::string config_file = "brata_test_config_" + std::to_string(case_num) + ".toml";
++        {
++            std::ofstream cf(config_file.c_str());
++            if (!config_toml.empty()) {
++                cf << config_toml;
++            } else {
++                cf << "[" << subcom_name << "]\n";
++                cf << "subopt = \"from_config\"\n";
++            }
++        }
++        app.set_config("--config", config_file);
++
++        // Build argv
++        std::vector<const char *> argv;
++        argv.push_back("testapp");
++        argv.push_back("--config");
++        argv.push_back(config_file.c_str());
++        for (std::size_t i = 0; i < extra_args.size(); ++i) {
++            argv.push_back(extra_args[i].c_str());
++        }
++
++        bool ok = false;
++        int exit_code = 0;
++        std::string status = "error";
++        std::string exception_type;
++        std::string exception_msg;
++        std::string help_output;
++        bool help_contains_main_opt = false;
++        bool help_contains_subcom = false;
++
++        try {
++            app.parse(static_cast<int>(argv.size()), &argv[0]);
++            status = "pass";
++            ok = true;
++            exit_code = 0;
++            exception_type = "none";
++            exception_msg = "parse completed without help exception";
++            std::stringstream ss;
++            ss << app.help();
++            help_output = ss.str();
++        } catch (const CLI::CallForHelp &e) {
++            status = "pass";
++            ok = true;
++            exit_code = 0;
++            exception_type = "CLI::CallForHelp";
++            exception_msg = e.what();
++            std::stringstream ss;
++            ss << app.help();
++            help_output = ss.str();
++        } catch (const CLI::CallForAllHelp &e) {
++            status = "pass";
++            ok = true;
++            exit_code = 0;
++            exception_type = "CLI::CallForAllHelp";
++            exception_msg = e.what();
++            std::stringstream ss;
++            ss << app.help();
++            help_output = ss.str();
++        } catch (const CLI::Error &e) {
++            status = "fail";
++            ok = false;
++            exit_code = e.get_exit_code();
++            exception_type = e.get_name();
++            exception_msg = e.what();
++        } catch (const std::exception &e) {
++            status = "error";
++            ok = false;
++            exit_code = 1;
++            exception_type = "std::exception";
++            exception_msg = e.what();
++        }
++
++        // Analyze help output for semantic content
++        if (!help_output.empty()) {
++            help_contains_main_opt = (help_output.find("--helptest") != std::string::npos);
++            help_contains_subcom = (help_output.find(subcom_name) != std::string::npos);
++        }
++
++        // Clean up config file
++        std::remove(config_file.c_str());
++
++        write_result(results_file, case_id, ok, exit_code, status,
++                     exception_type, exception_msg, help_output,
++                     help_contains_main_opt, help_contains_subcom);
++    }
++
++    results_file.close();
++    corpus_file.close();
++    std::cout << "Processed " << case_num << " cases" << std::endl;
++    return 0;
++}
++

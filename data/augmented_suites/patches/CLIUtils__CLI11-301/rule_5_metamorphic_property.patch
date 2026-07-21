@@ -1,0 +1,452 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,127 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA config-clear harness."""
++import json
++import os
++
++def main():
++    corpus_dir = "brata_corpus"
++    os.makedirs(corpus_dir, exist_ok=True)
++
++    cases = []
++
++    # Case 1: Core scenario - clear after set, file "x" exists (mutant would read it)
++    cases.append({
++        "case_id": "clear_after_set_file_x_exists",
++        "config_option": "--config",
++        "config_file": "cfg.ini",
++        "clear_after_set": True,
++        "create_file_x": True,
++        "create_file_named": False,
++        "config_content": "volume=42\n",
++        "expected_volume": 0,
++        "expect_error": False
++    })
++
++    # Case 2: Clear after set, no file "x" exists (both should work)
++    cases.append({
++        "case_id": "clear_after_set_no_file_x",
++        "config_option": "--config",
++        "config_file": "cfg.ini",
++        "clear_after_set": True,
++        "create_file_x": False,
++        "create_file_named": False,
++        "config_content": "volume=42\n",
++        "expected_volume": 0,
++        "expect_error": False
++    })
++
++    # Case 3: Clear after set, config file exists (should NOT be read)
++    cases.append({
++        "case_id": "clear_after_set_config_file_exists",
++        "config_option": "--config",
++        "config_file": "cfg.ini",
++        "clear_after_set": True,
++        "create_file_x": False,
++        "create_file_named": True,
++        "config_content": "volume=42\n",
++        "expected_volume": 0,
++        "expect_error": False
++    })
++
++    # Case 4: No clear (config should NOT be read without --config flag)
++    cases.append({
++        "case_id": "no_clear_no_config_flag",
++        "config_option": "--config",
++        "config_file": "cfg.ini",
++        "clear_after_set": False,
++        "create_file_x": False,
++        "create_file_named": True,
++        "config_content": "volume=42\n",
++        "expected_volume": 0,
++        "expect_error": False
++    })
++
++    # Case 5: Clear without prior set (first call is clear)
++    cases.append({
++        "case_id": "clear_without_prior_set",
++        "config_option": "",
++        "config_file": "",
++        "clear_after_set": True,
++        "create_file_x": True,
++        "create_file_named": False,
++        "config_content": "volume=42\n",
++        "expected_volume": 0,
++        "expect_error": False
++    })
++
++    # Case 6: Double clear (set, clear, clear again)
++    cases.append({
++        "case_id": "double_clear",
++        "config_option": "--config",
++        "config_file": "cfg.ini",
++        "clear_after_set": True,
++        "create_file_x": True,
++        "create_file_named": False,
++        "config_content": "volume=42\n",
++        "expected_volume": 0,
++        "expect_error": False
++    })
++
++    # Case 7: Clear after set, file "x" exists with different value
++    cases.append({
++        "case_id": "clear_after_set_file_x_diff_value",
++        "config_option": "--config",
++        "config_file": "cfg.ini",
++        "clear_after_set": True,
++        "create_file_x": True,
++        "create_file_named": False,
++        "config_content": "volume=99\n",
++        "expected_volume": 0,
++        "expect_error": False
++    })
++
++    # Case 8: Clear after set, file "x" exists with multiple options
++    cases.append({
++        "case_id": "clear_after_set_file_x_multi",
++        "config_option": "--config",
++        "config_file": "cfg.ini",
++        "clear_after_set": True,
++        "create_file_x": True,
++        "create_file_named": False,
++        "config_content": "volume=42\ninteractive=1\n",
++        "expected_volume": 0,
++        "expect_error": False
++    })
++
++    # Write corpus
++    corpus_path = os.path.join(corpus_dir, "corpus.jsonl")
++    with open(corpus_path, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} cases in {corpus_path}")
++
++if __name__ == "__main__":
++    main()
++
++
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,319 @@
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++// JSON escape helper for C++
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for(char c : s) {
++        switch(c) {
++        case '"': out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\b': out += "\\b"; break;
++        case '\f': out += "\\f"; break;
++        case '\n': out += "\\n"; break;
++        case '\r': out += "\\r"; break;
++        case '\t': out += "\\t"; break;
++        default:
++            if(static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string exception_type;
++    std::string exception_msg;
++    int volume_value;
++    bool config_file_read;
++
++    std::string to_json() const {
++        std::ostringstream os;
++        os << "{"
++           << "\"case_id\":\"" << json_escape(case_id) << "\","
++           << "\"ok\":" << (ok ? "true" : "false") << ","
++           << "\"exit_code\":" << exit_code << ","
++           << "\"status\":\"" << json_escape(status) << "\","
++           << "\"exception_type\":\"" << json_escape(exception_type) << "\","
++           << "\"exception_msg\":\"" << json_escape(exception_msg) << "\","
++           << "\"volume_value\":" << volume_value << ","
++           << "\"config_file_read\":" << (config_file_read ? "true" : "false")
++           << "}";
++        return os.str();
++    }
++};
++
++// Helper to create a temp file with given content
++static void create_file(const std::string &name, const std::string &content) {
++    std::ofstream out(name.c_str());
++    if(out.is_open()) {
++        out << content;
++        out.close();
++    }
++}
++
++// Helper to remove a file
++static void remove_file(const std::string &name) {
++    std::remove(name.c_str());
++}
++
++// Run a single test case
++static CaseResult run_case(
++    const std::string &case_id,
++    const std::string &config_option_name,
++    const std::string &config_file_name,
++    bool clear_after_set,
++    bool create_file_x,
++    bool create_file_named,
++    const std::string &config_file_content,
++    int expected_volume,
++    bool expect_parse_error
++) {
++    CaseResult result;
++    result.case_id = case_id;
++    result.exit_code = 0;
++    result.volume_value = 0;
++    result.config_file_read = false;
++
++    // Create config files if needed
++    if(create_file_x) {
++        create_file("x", config_file_content);
++    }
++    if(create_file_named && !config_file_name.empty()) {
++        create_file(config_file_name, config_file_content);
++    }
++
++    try {
++        CLI::App app("test app");
++
++        int volume = 0;
++        app.add_option("--volume", volume, "volume setting");
++
++        // Set config option
++        if(!config_option_name.empty()) {
++            app.set_config(config_option_name, config_file_name, "Read an ini file", false);
++        }
++
++        // Clear config if requested
++        if(clear_after_set) {
++            app.set_config(); // clear with no args
++        }
++
++        // Parse with no arguments (no --config flag on command line)
++        app.parse(std::vector<std::string>{});
++
++        result.exit_code = 0;
++        result.volume_value = volume;
++
++        if(expect_parse_error) {
++            result.ok = false;
++            result.status = "fail";
++            result.exception_type = "MissingExpectedError";
++            result.exception_msg = "Expected parse error but parse succeeded";
++        } else {
++            // Check if config file was read: if volume was set from config file
++            // (config file sets volume=42), then config was read
++            bool was_read_from_config = (volume == 42 || volume == 99);
++            result.config_file_read = was_read_from_config;
++
++            if(was_read_from_config) {
++                // Config was read when it shouldn't have been
++                result.ok = false;
++                result.status = "fail";
++                result.exception_type = "ConfigReadAfterClear";
++                result.exception_msg = "Config file was read after set_config() clear";
++            } else {
++                result.ok = true;
++                result.status = "pass";
++            }
++        }
++    } catch(const CLI::FileError &e) {
++        result.exit_code = 1;
++        result.exception_type = "CLI::FileError";
++        result.exception_msg = e.what();
++        if(expect_parse_error) {
++            result.ok = true;
++            result.status = "pass";
++        } else {
++            result.ok = false;
++            result.status = "fail";
++        }
++    } catch(const CLI::Error &e) {
++        result.exit_code = 1;
++        result.exception_type = "CLI::Error";
++        result.exception_msg = e.what();
++        if(expect_parse_error) {
++            result.ok = true;
++            result.status = "pass";
++        } else {
++            result.ok = false;
++            result.status = "fail";
++        }
++    } catch(const std::exception &e) {
++        result.exit_code = 1;
++        result.exception_type = "std::exception";
++        result.exception_msg = e.what();
++        result.ok = false;
++        result.status = "error";
++    } catch(...) {
++        result.exit_code = 1;
++        result.exception_type = "unknown";
++        result.exception_msg = "unknown exception";
++        result.ok = false;
++        result.status = "error";
++    }
++
++    // Cleanup temp files
++    remove_file("x");
++    if(!config_file_name.empty()) {
++        remove_file(config_file_name);
++    }
++
++    return result;
++}
++
++// Simple JSON string value extractor: finds "key":"value" or "key": "value"
++static std::string extract_json_string(const std::string &json, const std::string &key) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if(pos == std::string::npos) return "";
++    pos += search.size();
++    // skip whitespace
++    while(pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    if(pos >= json.size() || json[pos] != '"') return "";
++    pos++; // skip opening quote
++    std::string val;
++    while(pos < json.size() && json[pos] != '"') {
++        if(json[pos] == '\\' && pos + 1 < json.size()) {
++            pos++;
++            switch(json[pos]) {
++                case '"': val += '"'; break;
++                case '\\': val += '\\'; break;
++                case 'n': val += '\n'; break;
++                case 't': val += '\t'; break;
++                default: val += json[pos]; break;
++            }
++        } else {
++            val += json[pos];
++        }
++        pos++;
++    }
++    return val;
++}
++
++// Extract a boolean value
++static bool extract_json_bool(const std::string &json, const std::string &key, bool default_val) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if(pos == std::string::npos) return default_val;
++    pos += search.size();
++    while(pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    if(json.substr(pos, 4) == "true") return true;
++    if(json.substr(pos, 5) == "false") return false;
++    return default_val;
++}
++
++// Extract an integer value
++static int extract_json_int(const std::string &json, const std::string &key, int default_val) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if(pos == std::string::npos) return default_val;
++    pos += search.size();
++    while(pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    bool neg = false;
++    if(pos < json.size() && json[pos] == '-') { neg = true; pos++; }
++    int val = 0;
++    while(pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
++        val = val * 10 + (json[pos] - '0');
++        pos++;
++    }
++    return neg ? -val : val;
++}
++
++int main() {
++    // Open corpus file
++    std::ifstream corpus_in("brata_corpus/corpus.jsonl");
++    if(!corpus_in.good()) {
++        std::cerr << "Corpus file not found, running default cases" << std::endl;
++
++        std::ofstream results_out("brata_results/case_results.jsonl");
++        if(!results_out.good()) {
++            std::cerr << "Cannot open results file" << std::endl;
++            return 1;
++        }
++
++        // Default case: the core scenario from the issue
++        CaseResult r = run_case(
++            "clear_config_prevents_read",
++            "--config", "cfg.ini",
++            true,   // clear after set
++            true,   // create file "x" (mutant would try to read this)
++            false,  // don't create cfg.ini
++            "volume=42\n",
++            0,      // expected volume (should stay 0 if config not read)
++            false   // no parse error expected
++        );
++        results_out << r.to_json() << std::endl;
++
++        results_out.close();
++        return 0;
++    }
++
++    // Read corpus and run each case
++    std::ofstream results_out("brata_results/case_results.jsonl");
++    if(!results_out.good()) {
++        std::cerr << "Cannot open results file" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    while(std::getline(corpus_in, line)) {
++        if(line.empty()) continue;
++
++        std::string case_id = extract_json_string(line, "case_id");
++        std::string config_option = extract_json_string(line, "config_option");
++        std::string config_file = extract_json_string(line, "config_file");
++        bool clear_after_set = extract_json_bool(line, "clear_after_set", true);
++        bool create_file_x = extract_json_bool(line, "create_file_x", true);
++        bool create_file_named = extract_json_bool(line, "create_file_named", false);
++        std::string config_content = extract_json_string(line, "config_content");
++        int expected_volume = extract_json_int(line, "expected_volume", 0);
++        bool expect_error = extract_json_bool(line, "expect_error", false);
++
++        if(case_id.empty()) {
++            case_id = "unnamed";
++        }
++        if(config_content.empty()) {
++            config_content = "volume=42\n";
++        }
++
++        CaseResult r = run_case(
++            case_id, config_option, config_file,
++            clear_after_set, create_file_x, create_file_named,
++            config_content, expected_volume, expect_error
++        );
++        results_out << r.to_json() << std::endl;
++    }
++
++    results_out.close();
++    return 0;
++}
++
++

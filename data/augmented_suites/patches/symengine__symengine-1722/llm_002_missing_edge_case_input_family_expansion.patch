@@ -1,0 +1,960 @@
+--- a/tests/brata_debug_moves.cpp
++++ b/tests/brata_debug_moves.cpp
+@@ -0,0 +1,100 @@
++// Debug multiple moves - pinpoint crash
++#include <symengine/lambda_double.h>
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/symbol.h>
++#include <symengine/integer.h>
++#include <iostream>
++#include <cmath>
++#include <unistd.h>
++
++using namespace SymEngine;
++
++int main() {
++    auto x = symbol("x");
++    auto y = symbol("y");
++    
++    auto xy = add(x, y);
++    auto r = add(xy, pow(xy, integer(2)));
++    auto s = add(mul(integer(2), x), pow(xy, integer(2)));
++    
++    double d[2];
++    double inps[] = {1.0, 2.0};
++    
++    write(1, "Test A: move assign to default\n", 31);
++    {
++        LambdaRealDoubleVisitor v;
++        v.init({x, y}, {r, s}, true);
++        v.call(d, inps);
++        
++        LambdaRealDoubleVisitor v2;  // default constructed
++        write(1, "  v2 default constructed\n", 25);
++        v2 = std::move(v);  // move assign
++        write(1, "  v2 move assigned\n", 19);
++        v2.call(d, inps);
++        write(1, "  v2 called\n", 12);
++    }
++    write(1, "Test A OK\n", 10);
++    
++    write(1, "Test B: move assign to already initialized\n", 43);
++    {
++        LambdaRealDoubleVisitor v;
++        v.init({x, y}, {r, s}, true);
++        v.call(d, inps);
++        
++        LambdaRealDoubleVisitor v2;
++        v2.init({x, y}, {r}, true);  // already initialized
++        write(1, "  v2 initialized\n", 17);
++        v2 = std::move(v);  // move assign over initialized
++        write(1, "  v2 move assigned\n", 19);
++        v2.call(d, inps);
++        write(1, "  v2 called\n", 12);
++    }
++    write(1, "Test B OK\n", 10);
++    
++    write(1, "Test C: move chain v->vt->v2\n", 29);
++    {
++        LambdaRealDoubleVisitor v;
++        v.init({x, y}, {r, s}, true);
++        v.call(d, inps);
++        
++        LambdaRealDoubleVisitor v2;
++        {
++            LambdaRealDoubleVisitor vt = std::move(v);
++            write(1, "  vt move constructed\n", 22);
++            v2 = std::move(vt);
++            write(1, "  v2 move assigned from vt\n", 27);
++        }
++        write(1, "  vt destroyed\n", 15);
++        v2.call(d, inps);
++        write(1, "  v2 called\n", 12);
++    }
++    write(1, "Test C OK\n", 10);
++    
++    write(1, "Test D: move chain v->vt, then v2->v3\n", 38);
++    {
++        LambdaRealDoubleVisitor v;
++        v.init({x, y}, {r, s}, true);
++        v.call(d, inps);
++        
++        LambdaRealDoubleVisitor v2;
++        {
++            LambdaRealDoubleVisitor vt = std::move(v);
++            v2 = std::move(vt);
++        }
++        write(1, "  v2 has state from v\n", 22);
++        
++        LambdaRealDoubleVisitor v3;  // default
++        write(1, "  v3 default constructed\n", 25);
++        v3 = std::move(v2);  // move assign from v2 to v3
++        write(1, "  v3 move assigned from v2\n", 27);
++        v3.call(d, inps);
++        write(1, "  v3 called\n", 12);
++    }
++    write(1, "Test D OK\n", 10);
++    
++    write(1, "DONE\n", 5);
++    return 0;
++}
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,220 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for LambdaRealDoubleVisitor CSE move testing.
++
++Includes a case specifically targeting the llm_002_missing_edge_case survivor:
++the mutant changes the lambda capture from cse_intermediate_results[index]
++(by reference through this) to *cse_intermediate_result (pointer to element).
++The test must trigger the CSE intermediate lookup path in bvisit(Symbol).
++"""
++
++import json
++import os
++import sys
++
++CORPUS_PATH = os.path.join(os.environ.get("CONTAINER_REPO", "/home/symengine"),
++                           "brata_corpus", "corpus.jsonl")
++
++
++def make_case(case_id, symbols, outputs, input_values, move_type,
++              description):
++    return {
++        "case_id": case_id,
++        "symbols": symbols,
++        "outputs": outputs,
++        "input_values": input_values,
++        "move_type": move_type,
++        "description": description,
++    }
++
++
++def generate():
++    cases = []
++
++    # ============================================================
++    # Seed case: the original issue reproduction
++    # This triggers the CSE intermediate lookup path because y*z
++    # is a shared subexpression that gets replaced by CSE.
++    # ============================================================
++    cases.append(make_case(
++        "seed_cse_move_construct",
++        ["x", "y", "z"],
++        ["x + y*z + (y*z)^2", "2*x + y*z + (y*z)^2"],
++        [1.5, 2.0, 3.0],
++        "move_construct_then_destroy_source",
++        "Original issue: CSE visitor with shared subexpression, move construct, destroy source, then call"
++    ))
++
++    # ============================================================
++    # Single output with CSE
++    # ============================================================
++    cases.append(make_case(
++        "single_output_cse_move",
++        ["x", "y"],
++        ["x + y + (x+y)^2"],
++        [2.0, 3.0],
++        "move_construct_then_destroy_source",
++        "Single output with CSE (shared subexpression x+y)"
++    ))
++
++    # ============================================================
++    # Three outputs with deep CSE sharing
++    # ============================================================
++    cases.append(make_case(
++        "three_outputs_deep_cse",
++        ["x", "y", "z"],
++        [
++            "x + y*z + (y*z)^2 + (y*z)^3",
++            "2*x + y*z + (y*z)^2",
++            "3*x + (y*z)^3"
++        ],
++        [0.5, 2.0, 3.0],
++        "move_construct_then_destroy_source",
++        "Three outputs with deep CSE sharing on y*z"
++    ))
++
++    # ============================================================
++    # Move assignment (not construction)
++    # ============================================================
++    cases.append(make_case(
++        "cse_move_assignment",
++        ["x", "y", "z"],
++        ["x + y*z + (y*z)^2", "2*x + y*z + (y*z)^2"],
++        [1.5, 2.0, 3.0],
++        "move_assign_then_destroy_source",
++        "Move assignment instead of move construction"
++    ))
++
++    # ============================================================
++    # Move assignment to already-initialized visitor
++    # ============================================================
++    cases.append(make_case(
++        "cse_move_assign_over_initialized",
++        ["x", "y"],
++        ["x + y + (x+y)^2"],
++        [3.0, 4.0],
++        "move_assign_over_initialized",
++        "Move assign to a visitor that already has CSE state"
++    ))
++
++    # ============================================================
++    # Edge input values
++    # ============================================================
++    cases.append(make_case(
++        "cse_edge_values_zero",
++        ["x", "y", "z"],
++        ["x + y*z + (y*z)^2", "2*x + y*z + (y*z)^2"],
++        [0.0, 0.0, 0.0],
++        "move_construct_then_destroy_source",
++        "All zero inputs"
++    ))
++
++    cases.append(make_case(
++        "cse_edge_values_negative",
++        ["x", "y", "z"],
++        ["x + y*z + (y*z)^2", "2*x + y*z + (y*z)^2"],
++        [-1.5, -2.0, -3.0],
++        "move_construct_then_destroy_source",
++        "All negative inputs"
++    ))
++
++    cases.append(make_case(
++        "cse_edge_values_mixed",
++        ["x", "y", "z"],
++        ["x + y*z + (y*z)^2", "2*x + y*z + (y*z)^2"],
++        [0.0, -1.0, 100.0],
++        "move_construct_then_destroy_source",
++        "Mixed edge values: zero, negative, large"
++    ))
++
++    # ============================================================
++    # Minimal: single symbol, single output
++    # ============================================================
++    cases.append(make_case(
++        "cse_minimal",
++        ["x"],
++        ["x + x^2"],
++        [5.0],
++        "move_construct_then_destroy_source",
++        "Minimal: single symbol, single output, trivial CSE"
++    ))
++
++    # ============================================================
++    # Many symbols (5) with CSE
++    # ============================================================
++    cases.append(make_case(
++        "cse_many_symbols",
++        ["a", "b", "c", "d", "e"],
++        ["a + b*c + (b*c)^2 + d*e", "2*a + b*c + d*e + (d*e)^2"],
++        [1.0, 2.0, 3.0, 4.0, 5.0],
++        "move_construct_then_destroy_source",
++        "Five symbols with two shared subexpressions"
++    ))
++
++    # ============================================================
++    # Repeated call after move
++    # ============================================================
++    cases.append(make_case(
++        "cse_repeated_call_after_move",
++        ["x", "y", "z"],
++        ["x + y*z + (y*z)^2", "2*x + y*z + (y*z)^2"],
++        [1.5, 2.0, 3.0],
++        "move_construct_call_twice",
++        "Call moved-to visitor twice to check state persistence"
++    ))
++
++    # ============================================================
++    # Different input values after move
++    # ============================================================
++    cases.append(make_case(
++        "cse_diff_inputs_after_move",
++        ["x", "y", "z"],
++        ["x + y*z + (y*z)^2", "2*x + y*z + (y*z)^2"],
++        [1.5, 2.0, 3.0],
++        "move_construct_diff_inputs",
++        "Call with different input values before and after move"
++    ))
++
++    # ============================================================
++    # No CSE baseline
++    # ============================================================
++    cases.append(make_case(
++        "no_cse_move",
++        ["x", "y", "z"],
++        ["x + y*z", "2*x + y*z"],
++        [1.5, 2.0, 3.0],
++        "move_construct_then_destroy_source",
++        "No CSE (cse=false) - baseline"
++    ))
++
++    # ============================================================
++    # Survivor-targeting case: CSE symbol lookup after move
++    # This specifically triggers the bvisit(Symbol) path where
++    # the symbol is found in cse_intermediate_fns_map.
++    # The expression has a CSE replacement symbol that appears
++    # as a symbol in the reduced expression.
++    # ============================================================
++    # Use a more complex expression where CSE creates a replacement
++    # symbol that then appears in the output expressions.
++    # The key is that the CSE intermediate result is accessed
++    # via the lambda that captures cse_intermediate_results[index].
++    cases.append(make_case(
++        "cse_survivor_target",
++        ["x", "y", "z"],
++        ["x + y*z + (y*z)^2 + (y*z)^3", "2*x + (y*z)^2"],
++        [0.5, 2.0, 3.0],
++        "move_construct_then_destroy_source",
++        "Targets the CSE intermediate lookup path: y*z appears in multiple powers, forcing CSE replacement"
++    ))
++
++    # Write corpus
++    os.makedirs(os.path.dirname(CORPUS_PATH), exist_ok=True)
++    with open(CORPUS_PATH, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus cases to {CORPUS_PATH}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(generate())
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,416 @@
++// BRATA replay harness - fixed diff_inputs comparison
++
++#include <symengine/lambda_double.h>
++#include <symengine/symengine_exception.h>
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/symbol.h>
++#include <symengine/integer.h>
++
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <map>
++#include <unistd.h>
++#include <sys/wait.h>
++
++using namespace SymEngine;
++
++static std::string je(const std::string &s) {
++    std::string out;
++    for (char c : s) {
++        switch (c) {
++        case '"': out += "\\\""; break;
++        case '\\': out += "\\\\"; break;
++        case '\n': out += "\\n"; break;
++        case '\r': out += "\\r"; break;
++        case '\t': out += "\\t"; break;
++        default: out += c;
++        }
++    }
++    return out;
++}
++
++struct Case {
++    std::string id;
++    std::vector<std::string> syms;
++    std::vector<std::string> outs;
++    std::vector<double> inps;
++    std::string move_type;
++};
++
++static std::vector<Case> read_corpus(const std::string &path) {
++    std::vector<Case> cases;
++    std::ifstream f(path);
++    if (!f) return cases;
++    std::string line;
++    while (std::getline(f, line)) {
++        if (line.empty()) continue;
++        Case c;
++        c.id = "unknown";
++
++        auto find_str_field = [&](const std::string &field) -> std::string {
++            std::string search = "\"" + field + "\"";
++            auto p = line.find(search);
++            if (p == std::string::npos) return "";
++            p = line.find(':', p + search.size());
++            if (p == std::string::npos) return "";
++            p = line.find('"', p);
++            if (p == std::string::npos) return "";
++            p++;
++            std::string v;
++            while (p < line.size() && line[p] != '"') {
++                if (line[p] == '\\' && p+1 < line.size()) {
++                    if (line[p+1] == '"') { v += '"'; p += 2; continue; }
++                    if (line[p+1] == '\\') { v += '\\'; p += 2; continue; }
++                }
++                v += line[p]; p++;
++            }
++            return v;
++        };
++
++        c.id = find_str_field("case_id");
++        if (c.id.empty()) c.id = "unknown";
++        c.move_type = find_str_field("move_type");
++
++        {
++            auto p = line.find("\"symbols\"");
++            if (p != std::string::npos) {
++                p = line.find('[', p);
++                if (p != std::string::npos) {
++                    p++;
++                    while (p < line.size() && line[p] != ']') {
++                        while (p < line.size() && (line[p] == ' ' || line[p] == ',')) p++;
++                        if (p < line.size() && line[p] == '"') {
++                            p++;
++                            std::string s;
++                            while (p < line.size() && line[p] != '"') { s += line[p]; p++; }
++                            if (!s.empty()) c.syms.push_back(s);
++                            if (p < line.size()) p++;
++                        }
++                    }
++                }
++            }
++        }
++
++        {
++            auto p = line.find("\"outputs\"");
++            if (p != std::string::npos) {
++                p = line.find('[', p);
++                if (p != std::string::npos) {
++                    p++;
++                    while (p < line.size() && line[p] != ']') {
++                        while (p < line.size() && (line[p] == ' ' || line[p] == ',')) p++;
++                        if (p < line.size() && line[p] == '"') {
++                            p++;
++                            std::string o;
++                            while (p < line.size() && line[p] != '"') {
++                                if (line[p] == '\\' && p+1 < line.size()) {
++                                    if (line[p+1] == '"') { o += '"'; p += 2; continue; }
++                                    if (line[p+1] == '\\') { o += '\\'; p += 2; continue; }
++                                }
++                                o += line[p]; p++;
++                            }
++                            if (!o.empty()) c.outs.push_back(o);
++                            if (p < line.size()) p++;
++                        }
++                    }
++                }
++            }
++        }
++
++        {
++            auto p = line.find("\"input_values\"");
++            if (p != std::string::npos) {
++                p = line.find('[', p);
++                if (p != std::string::npos) {
++                    p++;
++                    while (p < line.size() && line[p] != ']') {
++                        while (p < line.size() && (line[p] == ' ' || line[p] == ',')) p++;
++                        if (p < line.size() && (line[p] == '-' || line[p] == '.' || isdigit(line[p]))) {
++                            size_t e = p;
++                            while (e < line.size() && line[e] != ',' && line[e] != ']' && line[e] != ' ') e++;
++                            try { c.inps.push_back(std::stod(line.substr(p, e-p))); }
++                            catch (...) { c.inps.push_back(0.0); }
++                            p = e;
++                        }
++                    }
++                }
++            }
++        }
++
++        cases.push_back(c);
++    }
++    return cases;
++}
++
++static void child_write(const std::string &s) {
++    write(1, s.data(), s.size());
++}
++
++static void run_case_child(const Case &c) {
++    std::map<std::string, RCP<const Basic>> sm;
++    std::vector<RCP<const Basic>> sv;
++    for (auto &n : c.syms) {
++        auto s = symbol(n);
++        sm[n] = s;
++        sv.push_back(s);
++    }
++
++    auto gs = [&](const std::string &n) -> RCP<const Basic> {
++        auto it = sm.find(n);
++        if (it == sm.end()) { child_write("ERROR:sym_not_found:" + n); _exit(1); }
++        return it->second;
++    };
++
++    std::vector<RCP<const Basic>> exprs;
++    for (auto &os : c.outs) {
++        RCP<const Basic> ex;
++        if (os == "x + y*z + (y*z)^2") {
++            auto yz = mul(gs("y"), gs("z")); ex = add(gs("x"), add(yz, pow(yz, integer(2))));
++        } else if (os == "2*x + y*z + (y*z)^2") {
++            auto yz = mul(gs("y"), gs("z")); ex = add(mul(integer(2), gs("x")), add(yz, pow(yz, integer(2))));
++        } else if (os == "x + y*z + (y*z)^2 + (y*z)^3") {
++            auto yz = mul(gs("y"), gs("z")); ex = add(gs("x"), add(yz, add(pow(yz, integer(2)), pow(yz, integer(3)))));
++        } else if (os == "3*x + (y*z)^3") {
++            auto yz = mul(gs("y"), gs("z")); ex = add(mul(integer(3), gs("x")), pow(yz, integer(3)));
++        } else if (os == "x + y + (x+y)^2") {
++            auto xy = add(gs("x"), gs("y")); ex = add(xy, pow(xy, integer(2)));
++        } else if (os == "2*x + (x+y)^2") {
++            auto xy = add(gs("x"), gs("y")); ex = add(mul(integer(2), gs("x")), pow(xy, integer(2)));
++        } else if (os == "x + x^2") {
++            ex = add(gs("x"), pow(gs("x"), integer(2)));
++        } else if (os == "a + b*c + (b*c)^2 + d*e") {
++            auto bc = mul(gs("b"), gs("c")); auto de = mul(gs("d"), gs("e"));
++            ex = add(gs("a"), add(bc, add(pow(bc, integer(2)), de)));
++        } else if (os == "2*a + b*c + d*e + (d*e)^2") {
++            auto bc = mul(gs("b"), gs("c")); auto de = mul(gs("d"), gs("e"));
++            ex = add(mul(integer(2), gs("a")), add(bc, add(de, pow(de, integer(2)))));
++        } else if (os == "x + y*z") {
++            ex = add(gs("x"), mul(gs("y"), gs("z")));
++        } else if (os == "2*x + y*z") {
++            ex = add(mul(integer(2), gs("x")), mul(gs("y"), gs("z")));
++        } else if (os == "2*x + (y*z)^2") {
++            auto yz = mul(gs("y"), gs("z")); ex = add(mul(integer(2), gs("x")), pow(yz, integer(2)));
++        } else {
++            child_write("ERROR:unknown_expr:" + os); _exit(1);
++        }
++        exprs.push_back(ex);
++    }
++
++    bool cse = (c.id.find("no_cse") == std::string::npos);
++
++    std::vector<double> outs(exprs.size(), 0.0);
++    std::vector<double> outs2(exprs.size(), 0.0);
++    std::vector<double> inps = c.inps;
++
++    // Compute expected values using a reference visitor (no move)
++    std::vector<double> expected(exprs.size(), 0.0);
++    {
++        LambdaRealDoubleVisitor v_ref;
++        v_ref.init(sv, exprs, cse);
++        v_ref.call(expected.data(), inps.data());
++    }
++
++    // Now test with move
++    if (c.move_type == "move_construct_then_destroy_source" ||
++        c.move_type == "move_assign_then_destroy_source" ||
++        c.move_type.empty()) {
++        LambdaRealDoubleVisitor v;
++        v.init(sv, exprs, cse);
++        v.call(outs.data(), inps.data());
++
++        LambdaRealDoubleVisitor v2;
++        {
++            LambdaRealDoubleVisitor vt = std::move(v);
++            v2 = std::move(vt);
++        }
++        v2.call(outs2.data(), inps.data());
++
++    } else if (c.move_type == "move_assign_over_initialized") {
++        LambdaRealDoubleVisitor v;
++        v.init(sv, exprs, cse);
++        v.call(outs.data(), inps.data());
++
++        auto x2 = symbol("x"); auto y2 = symbol("y");
++        LambdaRealDoubleVisitor v2;
++        v2.init({x2, y2}, {add(x2, y2)}, true);
++
++        {
++            LambdaRealDoubleVisitor vt = std::move(v);
++            v2 = std::move(vt);
++        }
++        v2.call(outs2.data(), inps.data());
++
++    } else if (c.move_type == "move_construct_call_twice") {
++        LambdaRealDoubleVisitor v;
++        v.init(sv, exprs, cse);
++        v.call(outs.data(), inps.data());
++
++        LambdaRealDoubleVisitor v2;
++        {
++            LambdaRealDoubleVisitor vt = std::move(v);
++            v2 = std::move(vt);
++        }
++        v2.call(outs2.data(), inps.data());
++
++        std::vector<double> outs3(exprs.size(), 0.0);
++        v2.call(outs3.data(), inps.data());
++        for (size_t i = 0; i < exprs.size(); i++) {
++            if (fabs(outs2[i] - outs3[i]) > 1e-12) {
++                child_write("FAIL:StateMismatch"); _exit(1);
++            }
++        }
++
++    } else if (c.move_type == "move_construct_diff_inputs") {
++        LambdaRealDoubleVisitor v;
++        v.init(sv, exprs, cse);
++        v.call(outs.data(), inps.data());
++
++        LambdaRealDoubleVisitor v2;
++        {
++            LambdaRealDoubleVisitor vt = std::move(v);
++            v2 = std::move(vt);
++        }
++
++        std::vector<double> di = inps;
++        for (auto &val : di) val += 1.0;
++        v2.call(outs2.data(), di.data());
++
++        // Recompute expected with different inputs
++        LambdaRealDoubleVisitor vr;
++        vr.init(sv, exprs, cse);
++        vr.call(expected.data(), di.data());
++        
++        for (size_t i = 0; i < exprs.size(); i++) {
++            if (fabs(outs2[i] - expected[i]) > 1e-12) {
++                child_write("FAIL:ResultMismatch"); _exit(1);
++            }
++        }
++    } else {
++        LambdaRealDoubleVisitor v;
++        v.init(sv, exprs, cse);
++        v.call(outs.data(), inps.data());
++
++        LambdaRealDoubleVisitor v2;
++        {
++            LambdaRealDoubleVisitor vt = std::move(v);
++            v2 = std::move(vt);
++        }
++        v2.call(outs2.data(), inps.data());
++    }
++
++    // Compare against expected values
++    for (size_t i = 0; i < exprs.size(); i++) {
++        if (fabs(outs2[i] - expected[i]) > 1e-12) {
++            child_write("FAIL:Mismatch"); _exit(1);
++        }
++    }
++
++    std::string result = "PASS";
++    for (size_t i = 0; i < exprs.size(); i++) {
++        result += ":" + std::to_string(outs2[i]);
++    }
++    child_write(result);
++    _exit(0);
++}
++
++int main(int argc, char *argv[]) {
++    std::string root = "/home/symengine";
++    if (getenv("CONTAINER_REPO")) root = getenv("CONTAINER_REPO");
++    std::string cp = root + "/brata_corpus/corpus.jsonl";
++    std::string rp = root + "/brata_results/case_results.jsonl";
++    if (argc > 1) cp = argv[1];
++    if (argc > 2) rp = argv[2];
++
++    auto cases = read_corpus(cp);
++    if (cases.empty()) { std::cerr << "No cases\n"; return 1; }
++
++    auto sp = rp.rfind('/');
++    if (sp != std::string::npos) {
++        std::string cmd = "mkdir -p " + rp.substr(0, sp);
++        system(cmd.c_str());
++    }
++
++    std::ofstream of(rp);
++    if (!of) { std::cerr << "Cannot open " << rp << "\n"; return 1; }
++
++    int ec = 0;
++    for (auto &c : cases) {
++        int pipefd[2];
++        if (pipe(pipefd) == -1) { std::cerr << "pipe failed\n"; return 1; }
++        
++        pid_t pid = fork();
++        if (pid == -1) { std::cerr << "fork failed\n"; return 1; }
++
++        if (pid == 0) {
++            close(pipefd[0]);
++            dup2(pipefd[1], STDOUT_FILENO);
++            close(pipefd[1]);
++            run_case_child(c);
++            _exit(0);
++        }
++
++        close(pipefd[1]);
++        int status;
++        waitpid(pid, &status, 0);
++
++        char buf[4096];
++        std::string child_out;
++        ssize_t n;
++        while ((n = read(pipefd[0], buf, sizeof(buf)-1)) > 0) {
++            buf[n] = '\0'; child_out += buf;
++        }
++        close(pipefd[0]);
++
++        std::ostringstream r;
++        r << "{\"case_id\":\"" << je(c.id) << "\",";
++
++        if (WIFSIGNALED(status)) {
++            r << "\"ok\":false,\"exit_code\":139,\"status\":\"error\","
++              << "\"exception_type\":\"Crash\",\"exception_msg\":\"Signal " << WTERMSIG(status) << "\"}";
++        } else if (child_out.substr(0, 4) == "PASS") {
++            r << "\"ok\":true,\"exit_code\":0,\"status\":\"pass\",\"numeric_outputs\":{";
++            std::string vals = (child_out.size() > 5) ? child_out.substr(5) : "";
++            size_t start = 0, idx = 0;
++            while (start < vals.size()) {
++                auto nc = vals.find(':', start);
++                std::string vs = (nc == std::string::npos) ? vals.substr(start) : vals.substr(start, nc - start);
++                if (idx > 0) r << ",";
++                r << "\"o" << idx << "\":" << vs;
++                idx++;
++                if (nc == std::string::npos) break;
++                start = nc + 1;
++            }
++            r << "}";
++        } else if (child_out.substr(0, 5) == "ERROR") {
++            std::string rest = (child_out.size() > 6) ? child_out.substr(6) : "";
++            r << "\"ok\":false,\"exit_code\":1,\"status\":\"error\","
++              << "\"exception_type\":\"Exception\",\"exception_msg\":\"" << je(rest) << "\"";
++        } else if (child_out.substr(0, 4) == "FAIL") {
++            std::string reason = (child_out.size() > 5) ? child_out.substr(5) : "Unknown";
++            r << "\"ok\":false,\"exit_code\":1,\"status\":\"fail\","
++              << "\"exception_type\":\"" << je(reason) << "\","
++              << "\"exception_msg\":\"Results differ from expected\"";
++        } else {
++            r << "\"ok\":false,\"exit_code\":1,\"status\":\"error\","
++              << "\"exception_type\":\"NoOutput\","
++              << "\"exception_msg\":\"Child produced no output, exit=" << WEXITSTATUS(status) << "\"";
++        }
++        r << "}";
++
++        std::string res = r.str();
++        of << res << "\n";
++        if (res.find("\"ok\":false") != std::string::npos) ec = 1;
++    }
++    of.close();
++    std::cout << "Wrote " << cases.size() << " results\n";
++    return ec;
++}
+--- a/tests/brata_minimal_test.cpp
++++ b/tests/brata_minimal_test.cpp
+@@ -0,0 +1,41 @@
++// Minimal test to check if LambdaRealDoubleVisitor move works with golden patch
++#include <symengine/lambda_double.h>
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/symbol.h>
++#include <symengine/integer.h>
++#include <iostream>
++#include <cmath>
++
++using namespace SymEngine;
++
++int main() {
++    auto x = symbol("x");
++    auto y = symbol("y");
++    auto z = symbol("z");
++    
++    auto yz = mul(y, z);
++    auto r = add(x, add(yz, pow(yz, integer(2))));
++    auto s = add(mul(integer(2), x), add(yz, pow(yz, integer(2))));
++    
++    double d[2];
++    double inps[] = {1.5, 2.0, 3.0};
++    
++    LambdaRealDoubleVisitor v2;
++    {
++        LambdaRealDoubleVisitor v;
++        v.init({x, y, z}, {r, s}, true);
++        v.call(d, inps);
++        std::cout << "Before move: d[0]=" << d[0] << " d[1]=" << d[1] << std::endl;
++        v2 = std::move(v);
++    }
++    
++    v2.call(d, inps);
++    std::cout << "After move: d[0]=" << d[0] << " d[1]=" << d[1] << std::endl;
++    
++    bool ok = (std::fabs(d[0] - 43.5) < 1e-12) && (std::fabs(d[1] - 45.0) < 1e-12);
++    std::cout << (ok ? "PASS" : "FAIL") << std::endl;
++    return ok ? 0 : 1;
++}
+--- a/tests/brata_runner.py
++++ b/tests/brata_runner.py
+@@ -0,0 +1,104 @@
++#!/usr/bin/env python3
++"""Runner that isolates each test case in a subprocess to handle crashes."""
++
++import json
++import os
++import subprocess
++import sys
++import tempfile
++
++CORPUS = "/home/symengine/brata_corpus/corpus.jsonl"
++RESULTS = "/home/symengine/brata_results/case_results.jsonl"
++HARNESS = "/home/symengine/tests/brata_harness"
++
++
++def main():
++    os.makedirs(os.path.dirname(RESULTS), exist_ok=True)
++
++    with open(CORPUS) as f:
++        cases = [json.loads(line) for line in f if line.strip()]
++
++    results = []
++    for i, case in enumerate(cases):
++        case_id = case.get("case_id", "unknown")
++
++        # Write single-case corpus
++        single_corpus = tempfile.mktemp(suffix=".jsonl")
++        with open(single_corpus, "w") as f:
++            json.dump(case, f)
++            f.write("\n")
++
++        single_result = tempfile.mktemp(suffix=".jsonl")
++
++        try:
++            result = subprocess.run(
++                [HARNESS, single_corpus, single_result],
++                capture_output=True,
++                timeout=30,
++            )
++            if os.path.exists(single_result):
++                with open(single_result) as f:
++                    for line in f:
++                        line = line.strip()
++                        if line:
++                            results.append(line)
++            else:
++                results.append(
++                    json.dumps(
++                        {
++                            "case_id": case_id,
++                            "ok": False,
++                            "exit_code": result.returncode,
++                            "status": "error",
++                            "exception_type": "Crash",
++                            "exception_msg": f"Exit code {result.returncode}",
++                        }
++                    )
++                )
++        except subprocess.TimeoutExpired:
++            results.append(
++                json.dumps(
++                    {
++                        "case_id": case_id,
++                        "ok": False,
++                        "exit_code": -1,
++                        "status": "error",
++                        "exception_type": "Timeout",
++                        "exception_msg": "Test timed out",
++                    }
++                )
++            )
++        except Exception as e:
++            results.append(
++                json.dumps(
++                    {
++                        "case_id": case_id,
++                        "ok": False,
++                        "exit_code": -1,
++                        "status": "error",
++                        "exception_type": type(e).__name__,
++                        "exception_msg": str(e),
++                    }
++                )
++            )
++
++        # Cleanup
++        for f in [single_corpus, single_result]:
++            try:
++                os.unlink(f)
++            except OSError:
++                pass
++
++    with open(RESULTS, "w") as f:
++        for r in results:
++            f.write(r + "\n")
++
++    print(f"Wrote {len(results)} results")
++
++    # Exit 0 if all pass, 1 otherwise
++    all_ok = all(json.loads(r).get("ok", False) for r in results)
++    return 0 if all_ok else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+--- a/tests/brata_test_multimove.cpp
++++ b/tests/brata_test_multimove.cpp
+@@ -0,0 +1,40 @@
++// Test multiple moves
++#include <symengine/lambda_double.h>
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/symbol.h>
++#include <symengine/integer.h>
++#include <symengine/functions.h>
++#include <iostream>
++#include <cmath>
++
++using namespace SymEngine;
++
++int main() {
++    auto x = symbol("x");
++    auto y = symbol("y");
++    
++    auto xy = add(x, y);
++    auto r = add(xy, pow(xy, integer(2)));
++    auto s = add(mul(integer(2), x), pow(xy, integer(2)));
++    
++    double d[2];
++    double inps[] = {1.0, 2.0};
++    
++    LambdaRealDoubleVisitor v;
++    v.init({x, y}, {r, s}, true);
++    v.call(d, inps);
++    std::cout << "Before: d[0]=" << d[0] << " d[1]=" << d[1] << std::endl;
++    
++    LambdaRealDoubleVisitor v2, v3;
++    { LambdaRealDoubleVisitor vt = std::move(v); v2 = std::move(vt); }
++    v3 = std::move(v2);
++    v3.call(d, inps);
++    std::cout << "After: d[0]=" << d[0] << " d[1]=" << d[1] << std::endl;
++    
++    bool ok = (std::fabs(d[0] - 12.0) < 1e-12) && (std::fabs(d[1] - 11.0) < 1e-12);
++    std::cout << (ok ? "PASS" : "FAIL") << std::endl;
++    return ok ? 0 : 1;
++}
+--- a/tests/brata_test_sincos.cpp
++++ b/tests/brata_test_sincos.cpp
+@@ -0,0 +1,18 @@
++// Test sin/cos
++#include <symengine/functions.h>
++#include <symengine/basic.h>
++#include <symengine/add.h>
++#include <symengine/symbol.h>
++#include <iostream>
++
++using namespace SymEngine;
++
++int main() {
++    auto x = symbol("x");
++    auto y = symbol("y");
++    auto xy = add(x, y);
++    auto s = sin(xy);
++    auto c = cos(xy);
++    std::cout << "sin(x+y) + cos(x+y)" << std::endl;
++    return 0;
++}

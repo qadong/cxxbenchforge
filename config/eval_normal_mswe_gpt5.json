@@ -1,0 +1,22 @@
+{
+  "description": "Normal-mode evaluation for real qwen3 model patches from model_patches/mswe_qwen3_patch.jsonl.",
+  "mode": "normal",
+  "input": "build_success.jsonl",
+  "predictions": "model_patches/mswe_gpt-5_patch.jsonl",
+  "candidate_sources": "none",
+  "out_dir": "results/eval_normal_mswe_gpt5_full",
+  "repo_dir_template": "/home/{project_name}",
+  "image_namespace": "dongqa930",
+  "docker_network": "host",
+  "eval_cmd": "",
+  "normal_eval_cmd": "",
+  "offset": 0,
+  "limit": 0,
+  "instances": null,
+  "jobs": 4,
+  "timeout": 7200,
+  "open_file_limit": 4096,
+  "no_test_patch": false,
+  "no_sanitize_build_run": false,
+  "force_rerun": true
+}

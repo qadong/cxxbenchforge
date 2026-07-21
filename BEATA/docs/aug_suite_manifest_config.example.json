@@ -1,0 +1,13 @@
+{
+  "description": "Example config for building an augmented-test suite manifest.",
+  "strengthening_dirs": [
+    "outputs/full_behavior_mutation_pipeline_0_10_strengthening_rerun_clean_jobs2_20260515",
+    "outputs/full_behavior_mutation_pipeline_11_20/strengthening",
+    "outputs/full_behavior_mutation_pipeline_21_30/strengthening",
+    "outputs/full_behavior_mutation_pipeline_31_40_shared_explore/strengthening",
+    "outputs/full_behavior_mutation_pipeline_41_60_scanjobs4/strengthening"
+  ],
+  "policy": "killed-only",
+  "default_eval_cmd": "",
+  "out": "outputs/eval_harness/aug_suite_manifest.jsonl"
+}

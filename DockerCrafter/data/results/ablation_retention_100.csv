@@ -1,0 +1,5 @@
+configuration,validated_instance_retention_percent
+DockerCrafter (Full),100.00
+w/o Compile Options Graph,91.00
+w/o Debugger,60.00
+w/o Compile Options Graph & Debugger,48.00

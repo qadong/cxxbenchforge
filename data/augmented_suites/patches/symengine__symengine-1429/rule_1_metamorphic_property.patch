@@ -1,0 +1,507 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for trig_simplify semantic differential evaluation.
++
++Tests sin/cos/tan(x + k*pi/2) and sin/cos/tan(-x + k*pi/2) for a range of
++integer k values, with emphasis on negative odd integers (the bug family).
++"""
++import json
++import os
++
++
++def generate_cases():
++    cases = []
++
++    # Core bug family: negative odd integers
++    negative_odd_n = [-1, -3, -5, -7, -9, -11, -13, -15]
++    negative_even_n = [-2, -4, -6, -8, -10, -12, -14]
++    positive_odd_n = [1, 3, 5, 7, 9, 11, 13, 15]
++    positive_even_n = [2, 4, 6, 8, 10, 12, 14]
++    zero_n = [0]
++    large_n = [-101, -1001, 101, 1001]
++
++    all_n = negative_odd_n + negative_even_n + positive_odd_n + positive_even_n + zero_n + large_n
++
++    case_id = 0
++    for n in all_n:
++        k = 2 * n
++
++        # sin(x + n*pi) = (-1)^n * sin(x)
++        sin_expected_sign = 1 if n % 2 == 0 else -1
++        sin_expected = "sin(x)" if sin_expected_sign == 1 else "-sin(x)"
++
++        # cos(x + n*pi) = (-1)^n * cos(x)
++        cos_expected_sign = 1 if n % 2 == 0 else -1
++        cos_expected = "cos(x)" if cos_expected_sign == 1 else "-cos(x)"
++
++        # tan(x + n*pi) = tan(x)
++        tan_expected = "tan(x)"
++
++        # sin(-x + n*pi) = (-1)^n * sin(-x) = -(-1)^n * sin(x)
++        sin_negx_expected_sign = -sin_expected_sign
++        sin_negx_expected = "sin(x)" if sin_negx_expected_sign == 1 else "-sin(x)"
++
++        # cos(-x + n*pi) = (-1)^n * cos(-x) = (-1)^n * cos(x)
++        cos_negx_expected_sign = cos_expected_sign
++        cos_negx_expected = "cos(x)" if cos_negx_expected_sign == 1 else "-cos(x)"
++
++        # tan(-x + n*pi) = tan(-x) = -tan(x)
++        tan_negx_expected = "-tan(x)"
++
++        for func, var, expected in [
++            ("sin", "x", sin_expected),
++            ("cos", "x", cos_expected),
++            ("tan", "x", tan_expected),
++            ("sin", "-x", sin_negx_expected),
++            ("cos", "-x", cos_negx_expected),
++            ("tan", "-x", tan_negx_expected),
++        ]:
++            cases.append({
++                "case_id": f"case_{case_id}",
++                "func": func,
++                "var": var,
++                "n": n,
++                "k": k,
++                "expected": expected
++            })
++            case_id += 1
++
++    return cases
++
++
++def main():
++    os.makedirs("brata_corpus", exist_ok=True)
++
++    cases = generate_cases()
++
++    # Write corpus
++    with open("brata_corpus/corpus.jsonl", "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++    print(f"Generated {len(cases)} corpus cases")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,227 @@
++/**
++ * brata_harness.cpp - Shared-corpus replay harness for trig_simplify
++ *
++ * Reads corpus.jsonl, evaluates sin/cos/tan expressions with integer
++ * multiples of pi/2, and writes case_results.jsonl with serialized results.
++ *
++ * Uses only public SymEngine APIs available in the base image.
++ */
++#include <symengine/add.h>
++#include <symengine/mul.h>
++#include <symengine/pow.h>
++#include <symengine/functions.h>
++#include <symengine/basic.h>
++#include <symengine/integer.h>
++#include <symengine/rational.h>
++#include <symengine/symbol.h>
++#include <symengine/constants.h>
++
++#include <iostream>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cstring>
++
++using namespace SymEngine;
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s) {
++    std::ostringstream oss;
++    for (char c : s) {
++        switch (c) {
++            case '"': oss << "\\\""; break;
++            case '\\': oss << "\\\\"; break;
++            case '\b': oss << "\\b"; break;
++            case '\f': oss << "\\f"; break;
++            case '\n': oss << "\\n"; break;
++            case '\r': oss << "\\r"; break;
++            case '\t': oss << "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    oss << "\\u" << std::hex << (int)(unsigned char)c << std::dec;
++                } else {
++                    oss << c;
++                }
++        }
++    }
++    return oss.str();
++}
++
++// Extract a JSON string field value by key
++std::string extract_json_string(const std::string &json, const std::string &key) {
++    std::string search = "\"" + key + "\": \"";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) {
++        // Try without space after colon
++        search = "\"" + key + "\":\"";
++        pos = json.find(search);
++    }
++    if (pos == std::string::npos) return "";
++    pos = search.size();
++    // Handle escaped quotes
++    std::string result;
++    bool escaped = false;
++    for (; pos < json.size(); ++pos) {
++        char c = json[pos];
++        if (escaped) {
++            result += c;
++            escaped = false;
++        } else if (c == '\\') {
++            escaped = true;
++        } else if (c == '"') {
++            break;
++        } else {
++            result += c;
++        }
++    }
++    return result;
++}
++
++// Extract a JSON integer field value by key
++int extract_json_int(const std::string &json, const std::string &key) {
++    std::string search = "\"" + key + "\": ";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) {
++        search = "\"" + key + "\":";
++        pos = json.find(search);
++    }
++    if (pos == std::string::npos) return 0;
++    pos += search.size();
++    // skip whitespace
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    bool neg = false;
++    if (pos < json.size() && json[pos] == '-') {
++        neg = true;
++        pos++;
++    }
++    int val = 0;
++    while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
++        val = val * 10 + (json[pos] - '0');
++        pos++;
++    }
++    return neg ? -val : val;
++}
++
++// Write a JSONL result line
++void write_result(std::ofstream &out, const std::string &case_id,
++                  bool ok, int exit_code, const std::string &status,
++                  const std::string &result_str,
++                  const std::string &expected_str,
++                  const std::string &func_name,
++                  int n_val)
++{
++    out << "{"
++        << "\"case_id\":\"" << json_escape(case_id) << "\","
++        << "\"ok\":" << (ok ? "true" : "false") << ","
++        << "\"exit_code\":" << exit_code << ","
++        << "\"status\":\"" << json_escape(status) << "\","
++        << "\"serialized_outputs\":{"
++        << "\"result\":\"" << json_escape(result_str) << "\","
++        << "\"expected\":\"" << json_escape(expected_str) << "\""
++        << "},"
++        << "\"numeric_outputs\":{\"n\":" << n_val << "},"
++        << "\"func\":\"" << json_escape(func_name) << "\""
++        << "}\n";
++}
++
++int main() {
++    std::ifstream infile("brata_corpus/corpus.jsonl");
++    if (!infile.is_open()) {
++        std::cerr << "ERROR: cannot open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    // Ensure output directory exists
++    system("mkdir -p brata_results");
++
++    std::ofstream outfile("brata_results/case_results.jsonl");
++    if (!outfile.is_open()) {
++        std::cerr << "ERROR: cannot open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    RCP<const Basic> x = symbol("x");
++    RCP<const Basic> pi_const = pi;
++    RCP<const Basic> half = Rational::from_two_ints(1, 2);
++
++    std::string line;
++    int line_num = 0;
++    while (std::getline(infile, line)) {
++        line_num++;
++        if (line.empty()) continue;
++
++        std::string case_id = extract_json_string(line, "case_id");
++        std::string func_name = extract_json_string(line, "func");
++        std::string var_name = extract_json_string(line, "var");
++        std::string expected_str = extract_json_string(line, "expected");
++        int n_val = extract_json_int(line, "n");
++
++        if (case_id.empty()) {
++            case_id = "line_" + std::to_string(line_num);
++        }
++        if (func_name.empty()) {
++            write_result(outfile, case_id, false, 1, "error",
++                        "missing_func", expected_str, "", n_val);
++            continue;
++        }
++
++        // Build the expression: func(x + k*pi/2) where k = 2*n
++        int k = 2 * n_val;
++        RCP<const Basic> k_int = integer(k);
++        RCP<const Basic> shift = mul(k_int, mul(pi_const, half));  // k * pi / 2
++
++        RCP<const Basic> var_expr;
++        if (var_name == "-x") {
++            var_expr = neg(x);
++        } else {
++            var_expr = x;
++        }
++
++        RCP<const Basic> arg = add(var_expr, shift);
++
++        RCP<const Basic> result;
++        std::string result_str;
++        bool ok = true;
++        std::string status = "pass";
++
++        try {
++            if (func_name == "sin") {
++                result = sin(arg);
++            } else if (func_name == "cos") {
++                result = cos(arg);
++            } else if (func_name == "tan") {
++                result = tan(arg);
++            } else {
++                write_result(outfile, case_id, false, 1, "error",
++                            "unknown_func:" + func_name, expected_str, func_name, n_val);
++                continue;
++            }
++            result_str = result->__str__();
++        } catch (std::exception &e) {
++            result_str = std::string("EXCEPTION: ") + e.what();
++            ok = false;
++            status = "error";
++        }
++
++        // Compare with expected
++        if (ok && result_str != expected_str) {
++            ok = false;
++            status = "fail";
++        }
++
++        write_result(outfile, case_id, ok, ok ? 0 : 1, status,
++                    result_str, expected_str, func_name, n_val);
++    }
++
++    if (line_num == 0) {
++        std::cerr << "ERROR: empty corpus" << std::endl;
++        return 1;
++    }
++
++    outfile.close();
++    infile.close();
++    return 0;
++}
++
+--- a/tests/brata_replay.py
++++ b/tests/brata_replay.py
+@@ -0,0 +1,187 @@
++#!/usr/bin/env python3
++"""
++Replay harness for trig_simplify evaluation.
++
++Reads corpus.jsonl, generates a C++ program that evaluates all cases,
++compiles it, runs it, and writes case_results.jsonl.
++"""
++import json
++import os
++import subprocess
++import sys
++
++
++def json_escape(s):
++    return json.dumps(s)
++
++
++def generate_cpp_harness(cases):
++    """Generate a C++ program that evaluates all cases and outputs JSONL."""
++    lines = []
++    lines.append('#include <symengine/add.h>')
++    lines.append('#include <symengine/mul.h>')
++    lines.append('#include <symengine/pow.h>')
++    lines.append('#include <symengine/functions.h>')
++    lines.append('#include <symengine/basic.h>')
++    lines.append('#include <symengine/integer.h>')
++    lines.append('#include <symengine/rational.h>')
++    lines.append('#include <symengine/symbol.h>')
++    lines.append('#include <symengine/constants.h>')
++    lines.append('#include <iostream>')
++    lines.append('#include <string>')
++    lines.append('#include <sstream>')
++    lines.append('')
++    lines.append('using namespace SymEngine;')
++    lines.append('')
++    lines.append('std::string json_escape(const std::string &s) {')
++    lines.append('    std::ostringstream oss;')
++    lines.append('    for (char c : s) {')
++    lines.append('        switch (c) {')
++    lines.append('            case \'"\': oss << "\\\\\\""; break;')
++    lines.append('            case \'\\\\\': oss << "\\\\\\\\"; break;')
++    lines.append('            case \'\\n\': oss << "\\\\n"; break;')
++    lines.append('            case \'\\r\': oss << "\\\\r"; break;')
++    lines.append('            case \'\\t\': oss << "\\\\t"; break;')
++    lines.append('            default: oss << c;')
++    lines.append('        }')
++    lines.append('    }')
++    lines.append('    return oss.str();')
++    lines.append('}')
++    lines.append('')
++    lines.append('int main() {')
++    lines.append('    auto x = symbol("x");')
++    lines.append('    auto half = Rational::from_two_ints(1, 2);')
++    lines.append('')
++
++    for case in cases:
++        cid = case["case_id"]
++        func = case["func"]
++        var = case["var"]
++        n = case["n"]
++        expected = case["expected"]
++
++        k = 2 * n
++        var_expr = "neg(x)" if var == "-x" else "x"
++        lines.append(f'    {{ // {cid}')
++        lines.append(f'        auto arg = add({var_expr}, mul(integer({k}), mul(pi, half)));')
++        lines.append(f'        std::string result_str;')
++        lines.append(f'        try {{')
++        lines.append(f'            auto result = {func}(arg);')
++        lines.append(f'            result_str = result->__str__();')
++        lines.append(f'        }} catch (std::exception &e) {{')
++        lines.append(f'            result_str = std::string("EXCEPTION:") + e.what();')
++        lines.append(f'        }}')
++        lines.append(f'        bool ok = (result_str == "{expected}");')
++        lines.append(f'        std::cout << "{{"')
++        lines.append(f'            << "\\"case_id\\":\\"{cid}\\","')
++        lines.append(f'            << "\\"ok\\":" << (ok ? "true" : "false") << ","')
++        lines.append(f'            << "\\"exit_code\\":" << (ok ? 0 : 1) << ","')
++        lines.append(f'            << "\\"status\\":\\"" << (ok ? "pass" : "fail") << "\\","')
++        lines.append(f'            << "\\"serialized_outputs\\":{{"')
++        lines.append(f'            << "\\"result\\":\\"" << json_escape(result_str) << "\\","')
++        lines.append(f'            << "\\"expected\\":\\"{expected}\\""')
++        lines.append(f'            << "}},"')
++        lines.append(f'            << "\\"numeric_outputs\\":{{\\"n\\":{n}}},"')
++        lines.append(f'            << "\\"func\\":\\"{func}\\""')
++        lines.append(f'            << "}}" << std::endl;')
++        lines.append(f'    }}')
++        lines.append('')
++
++    lines.append('    return 0;')
++    lines.append('}')
++
++    return '\n'.join(lines)
++
++
++def main():
++    # Read corpus
++    corpus_path = "brata_corpus/corpus.jsonl"
++    if not os.path.exists(corpus_path):
++        print(f"ERROR: {corpus_path} not found", file=sys.stderr)
++        sys.exit(1)
++
++    cases = []
++    with open(corpus_path) as f:
++        for line in f:
++            line = line.strip()
++            if line:
++                cases.append(json.loads(line))
++
++    print(f"Read {len(cases)} corpus cases")
++
++    # Generate C++ source
++    cpp_source = generate_cpp_harness(cases)
++    cpp_path = "tests/brata_harness_eval.cpp"
++    with open(cpp_path, "w") as f:
++        f.write(cpp_source)
++
++    # Compile
++    build_cmd = (
++        "cd /home/symengine && "
++        "g++ -std=c++11 -I. -Ibuild/symengine -Ibuild "
++        "-Lbuild/symengine -o brata_harness_eval "
++        "tests/brata_harness_eval.cpp -lsymengine -lgmp 2>&1"
++    )
++    result = subprocess.run(build_cmd, shell=True, capture_output=True, text=True)
++    if result.returncode != 0:
++        print("BUILD FAILED:", file=sys.stderr)
++        print(result.stderr, file=sys.stderr)
++        print(result.stdout, file=sys.stderr)
++        sys.exit(1)
++
++    print("Compilation succeeded")
++
++    # Run
++    run_cmd = "cd /home/symengine && LD_LIBRARY_PATH=build/symengine:${LD_LIBRARY_PATH:-} ./brata_harness_eval"
++    result = subprocess.run(run_cmd, shell=True, capture_output=True, text=True)
++    if result.returncode != 0:
++        print("RUN FAILED:", file=sys.stderr)
++        print(result.stderr, file=sys.stderr)
++        print(result.stdout, file=sys.stderr)
++        sys.exit(1)
++
++    # Print first 3 result lines for debugging
++    result_lines_list = [l for l in result.stdout.strip().split('\n') if l]
++    print("First 3 results:")
++    for line in result_lines_list[:3]:
++        print(f"  {line[:300]}")
++    print(f"Last result:")
++    for line in result_lines_list[-1:]:
++        print(f"  {line[:300]}")
++
++
++    print("Compilation succeeded")
++
++    # Run
++    run_cmd = "cd /home/symengine && LD_LIBRARY_PATH=build/symengine:${LD_LIBRARY_PATH:-} ./brata_harness_eval"
++    result = subprocess.run(run_cmd, shell=True, capture_output=True, text=True)
++    if result.returncode != 0:
++        print("RUN FAILED:", file=sys.stderr)
++        print(result.stderr, file=sys.stderr)
++        print(result.stdout, file=sys.stderr)
++        sys.exit(1)
++
++    # Write results
++    os.makedirs("brata_results", exist_ok=True)
++    results_path = "brata_results/case_results.jsonl"
++    with open(results_path, "w") as f:
++        f.write(result.stdout)
++
++    # Validate
++    result_lines = [l for l in result.stdout.strip().split('\n') if l]
++    print(f"Generated {len(result_lines)} result lines")
++
++    # Check all lines are valid JSON
++    for i, line in enumerate(result_lines):
++        try:
++            json.loads(line)
++        except json.JSONDecodeError as e:
++            print(f"ERROR: line {i} is not valid JSON: {e}", file=sys.stderr)
++            print(f"  Line: {line[:200]}", file=sys.stderr)
++            sys.exit(1)
++
++    print("All results are valid JSON")
++
++
++if __name__ == "__main__":
++    main()

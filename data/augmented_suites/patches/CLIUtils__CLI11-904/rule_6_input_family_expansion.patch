@@ -1,0 +1,640 @@
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,247 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA envname validator scope testing.
++
++Tests the invariant: environment variable validators should only be triggered
++for the subcommand that is actually invoked, not for all subcommands.
++"""
++
++import json
++import os
++import sys
++
++CASES = []
++
++# ============================================================
++# Case family 1: Basic subcommand isolation (from issue #903)
++# ============================================================
++# sub1 has --file with envname SOME_FILE + ExistingFile validator
++# sub2 has --value (no envname)
++# When invoking sub2, the env var for sub1 should NOT trigger validation
++
++# 1a: sub2 invoked, env var set to invalid file -> should NOT throw
++CASES.append({
++    "case_id": "sub2_invoked_invalid_env",
++    "description": "sub2 invoked with env var set to invalid file for sub1's option",
++    "args": ["sub2", "-v", "111"],
++    "env_vars": {"SOME_FILE": "/nonexistent/path/to/file.txt"},
++    "expected_behavior": "no_throw",
++    "subcommand_invoked": "sub2",
++})
++
++# 1b: sub1 invoked, env var set to invalid file -> SHOULD throw
++CASES.append({
++    "case_id": "sub1_invoked_invalid_env",
++    "description": "sub1 invoked with env var set to invalid file for its own option",
++    "args": ["sub1", "-v", "111"],
++    "env_vars": {"SOME_FILE": "/nonexistent/path/to/file.txt"},
++    "expected_behavior": "throw_validation_error",
++    "subcommand_invoked": "sub1",
++})
++
++# 1c: sub2 invoked, env var not set -> should NOT throw
++CASES.append({
++    "case_id": "sub2_invoked_no_env",
++    "description": "sub2 invoked with no env var set",
++    "args": ["sub2", "-v", "111"],
++    "env_vars": {},
++    "expected_behavior": "no_throw",
++    "subcommand_invoked": "sub2",
++})
++
++# 1d: sub2 invoked, env var set to valid existing path -> should NOT throw
++CASES.append({
++    "case_id": "sub2_invoked_valid_env",
++    "description": "sub2 invoked with env var set to valid existing path for sub1's option",
++    "args": ["sub2", "-v", "111"],
++    "env_vars": {"SOME_FILE": "/etc/hostname"},
++    "expected_behavior": "no_throw",
++    "subcommand_invoked": "sub2",
++})
++
++# 1e: sub1 invoked, env var set to valid existing file -> should NOT throw
++CASES.append({
++    "case_id": "sub1_invoked_valid_env",
++    "description": "sub1 invoked with env var set to valid existing file for its own option",
++    "args": ["sub1", "-v", "111"],
++    "env_vars": {"SOME_FILE": "/etc/hostname"},
++    "expected_behavior": "no_throw",
++    "subcommand_invoked": "sub1",
++})
++
++# ============================================================
++# Case family 2: No subcommand invoked (empty args)
++# ============================================================
++
++# 2a: No args, env var set to invalid file -> should NOT throw
++CASES.append({
++    "case_id": "no_subcommand_invalid_env",
++    "description": "No subcommand invoked, env var set to invalid file",
++    "args": [],
++    "env_vars": {"SOME_FILE": "/nonexistent/path/to/file.txt"},
++    "expected_behavior": "no_throw",
++    "subcommand_invoked": "none",
++})
++
++# 2b: --help flag, env var set to invalid file -> should NOT throw
++CASES.append({
++    "case_id": "help_flag_invalid_env",
++    "description": "--help flag with env var set to invalid file",
++    "args": ["--help"],
++    "env_vars": {"SOME_FILE": "/nonexistent/path/to/file.txt"},
++    "expected_behavior": "throw_success",
++    "subcommand_invoked": "none",
++})
++
++# ============================================================
++# Case family 3: Multiple subcommands with different envname validators
++# ============================================================
++
++# 3a: sub3 invoked, both env vars set to invalid -> should NOT throw
++CASES.append({
++    "case_id": "multi_sub_invoke_third_invalid_envs",
++    "description": "Third subcommand invoked with env vars for first two set to invalid",
++    "args": ["sub3", "-x", "42"],
++    "env_vars": {"SOME_FILE": "/nonexistent/file.txt", "CUSTOM_VAL": "/nonexistent/dir"},
++    "expected_behavior": "no_throw",
++    "subcommand_invoked": "sub3",
++})
++
++# 3b: sub1 invoked, sub1's env var invalid -> SHOULD throw
++CASES.append({
++    "case_id": "multi_sub_invoke_first_invalid_env",
++    "description": "First subcommand invoked with its own env var invalid",
++    "args": ["sub1", "-v", "111"],
++    "env_vars": {"SOME_FILE": "/nonexistent/file.txt", "CUSTOM_VAL": "/etc/hostname"},
++    "expected_behavior": "throw_validation_error",
++    "subcommand_invoked": "sub1",
++})
++
++# 3c: sub_custom invoked, sub_custom's env var invalid, -c NOT on command line -> SHOULD throw
++CASES.append({
++    "case_id": "multi_sub_invoke_custom_invalid_env",
++    "description": "Custom subcommand invoked with its own env var invalid, -c not on command line",
++    "args": ["sub_custom"],
++    "env_vars": {"SOME_FILE": "/etc/hostname", "CUSTOM_VAL": "/nonexistent/dir"},
++    "expected_behavior": "throw_validation_error",
++    "subcommand_invoked": "sub_custom",
++})
++
++# ============================================================
++# Case family 4: Custom validator with envname
++# ============================================================
++
++# 4a: sub2 invoked, custom env var set to failing value -> should NOT throw
++CASES.append({
++    "case_id": "custom_validator_sub2_invalid_env",
++    "description": "sub2 invoked with custom validator env var set to failing value",
++    "args": ["sub2", "-v", "111"],
++    "env_vars": {"CUSTOM_VAL": "bad_value"},
++    "expected_behavior": "no_throw",
++    "subcommand_invoked": "sub2",
++    "validator_type": "custom",
++})
++
++# 4b: sub_custom invoked, custom env var set to failing value, -c NOT on command line -> SHOULD throw
++CASES.append({
++    "case_id": "custom_validator_sub_custom_invalid_env",
++    "description": "custom subcommand invoked with its own env var set to failing value, -c not on cmdline",
++    "args": ["sub_custom"],
++    "env_vars": {"CUSTOM_VAL": "bad_value"},
++    "expected_behavior": "throw_validation_error",
++    "subcommand_invoked": "sub_custom",
++    "validator_type": "custom",
++})
++
++# ============================================================
++# Case family 5: Edge cases - empty env var
++# ============================================================
++
++# 5a: sub2 invoked, env var set to empty string -> should NOT throw
++CASES.append({
++    "case_id": "sub2_invoked_empty_env",
++    "description": "sub2 invoked with env var set to empty string",
++    "args": ["sub2", "-v", "111"],
++    "env_vars": {"SOME_FILE": ""},
++    "expected_behavior": "no_throw",
++    "subcommand_invoked": "sub2",
++})
++
++# ============================================================
++# Case family 6: Nested subcommands
++# ============================================================
++
++# 6a: nested sub2 invoked, env var for nested sub1 invalid -> should NOT throw
++CASES.append({
++    "case_id": "nested_sub2_invoked_invalid_env",
++    "description": "Nested sub2 invoked with env var for nested sub1 set to invalid",
++    "args": ["outer", "sub2", "-n", "99"],
++    "env_vars": {"NESTED_FILE": "/nonexistent/nested_file.txt"},
++    "expected_behavior": "no_throw",
++    "subcommand_invoked": "outer.sub2",
++})
++
++# 6b: nested sub1 invoked, env var for nested sub1 invalid -> SHOULD throw
++CASES.append({
++    "case_id": "nested_sub1_invoked_invalid_env",
++    "description": "Nested sub1 invoked with its own env var set to invalid",
++    "args": ["outer", "sub1", "-n", "99"],
++    "env_vars": {"NESTED_FILE": "/nonexistent/nested_file.txt"},
++    "expected_behavior": "throw_validation_error",
++    "subcommand_invoked": "outer.sub1",
++})
++
++# ============================================================
++# Case family 7: MUTANT KILLER - subcommand invoked with NO additional args
++# ============================================================
++# The mutant changes count_all() > 0 to count_all() > 1.
++# When a subcommand is invoked with just its name (no additional options),
++# count_all() == 1. Golden processes env, mutant does not.
++
++# 7a: sub1 invoked with NO additional args, env var invalid -> SHOULD throw (golden)
++#     Mutant would NOT throw because count_all() == 1, not > 1
++CASES.append({
++    "case_id": "sub1_only_invalid_env",
++    "description": "sub1 invoked with no additional args, env var invalid - golden throws, mutant doesn't",
++    "args": ["sub1"],
++    "env_vars": {"SOME_FILE": "/nonexistent/path/to/file.txt"},
++    "expected_behavior": "throw_validation_error",
++    "subcommand_invoked": "sub1",
++})
++
++# 7b: sub_custom invoked with NO additional args, custom env var invalid -> SHOULD throw (golden)
++#     Mutant would NOT throw because count_all() == 1
++CASES.append({
++    "case_id": "sub_custom_only_invalid_env",
++    "description": "sub_custom invoked with no additional args, custom env var invalid - golden throws, mutant doesn't",
++    "args": ["sub_custom"],
++    "env_vars": {"CUSTOM_VAL": "bad_value"},
++    "expected_behavior": "throw_validation_error",
++    "subcommand_invoked": "sub_custom",
++    "validator_type": "custom",
++})
++
++# 7c: nested sub1 invoked with NO additional args, env var invalid -> SHOULD throw (golden)
++CASES.append({
++    "case_id": "nested_sub1_only_invalid_env",
++    "description": "Nested sub1 invoked with no additional args, env var invalid - golden throws, mutant doesn't",
++    "args": ["outer", "sub1"],
++    "env_vars": {"NESTED_FILE": "/nonexistent/nested_file.txt"},
++    "expected_behavior": "throw_validation_error",
++    "subcommand_invoked": "outer.sub1",
++})
++
++
++def main():
++    corpus_dir = os.environ.get("BRATA_CORPUS_DIR", "brata_corpus")
++    os.makedirs(corpus_dir, exist_ok=True)
++    corpus_path = os.path.join(corpus_dir, "corpus.jsonl")
++
++    with open(corpus_path, "w") as f:
++        for case in CASES:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(CASES)} test cases to {corpus_path}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,387 @@
++// BRATA Replay Harness for envname validator scope
++// Tests that environment variable validators are only triggered
++// for the subcommand that is actually invoked.
++//
++// Reads corpus.jsonl, runs each case, writes case_results.jsonl.
++
++#include "CLI/CLI.hpp"
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <sys/stat.h>
++#include <algorithm>
++
++// Simple JSON string escape helper
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++        case '"':
++            out += "\\\"";
++            break;
++        case '\\':
++            out += "\\\\";
++            break;
++        case '\n':
++            out += "\\n";
++            break;
++        case '\r':
++            out += "\\r";
++            break;
++        case '\t':
++            out += "\\t";
++            break;
++        default:
++            if (static_cast<unsigned char>(c) < 0x20) {
++                char buf[8];
++                snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                out += buf;
++            } else {
++                out += c;
++            }
++        }
++    }
++    return out;
++}
++
++static void set_env(const std::string &name, const std::string &value) {
++#ifdef _WIN32
++    _putenv_s(name.c_str(), value.c_str());
++#else
++    if (value.empty()) {
++        unsetenv(name.c_str());
++    } else {
++        setenv(name.c_str(), value.c_str(), 1);
++    }
++#endif
++}
++
++static void unset_env(const std::string &name) {
++#ifdef _WIN32
++    _putenv_s(name.c_str(), "");
++#else
++    unsetenv(name.c_str());
++#endif
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok = true;
++    int exit_code = 0;
++    std::string status = "pass";
++    std::string exception_type;
++    std::string exception_msg;
++    std::string serialized_output;
++};
++
++static std::string result_to_json(const CaseResult &r) {
++    std::ostringstream os;
++    os << "{";
++    os << "\"case_id\":\"" << json_escape(r.case_id) << "\",";
++    os << "\"ok\":" << (r.ok ? "true" : "false") << ",";
++    os << "\"exit_code\":" << r.exit_code << ",";
++    os << "\"status\":\"" << json_escape(r.status) << "\"";
++    if (!r.exception_type.empty()) {
++        os << ",\"exception_type\":\"" << json_escape(r.exception_type) << "\"";
++    }
++    if (!r.exception_msg.empty()) {
++        os << ",\"exception_msg\":\"" << json_escape(r.exception_msg) << "\"";
++    }
++    if (!r.serialized_output.empty()) {
++        os << ",\"serialized_outputs\":{\"result\":\"" << json_escape(r.serialized_output) << "\"}";
++    }
++    os << "}";
++    return os.str();
++}
++
++static void ensure_dir(const std::string &path) {
++    auto pos = path.rfind('/');
++    if (pos != std::string::npos) {
++        std::string dir = path.substr(0, pos);
++        mkdir(dir.c_str(), 0755);
++    }
++}
++
++int main(int argc, char **argv) {
++    std::string corpus_path = "brata_corpus/corpus.jsonl";
++    std::string results_path = "brata_results/case_results.jsonl";
++
++    if (const char *env = std::getenv("BRATA_CORPUS_DIR")) {
++        corpus_path = std::string(env) + "/corpus.jsonl";
++    }
++    if (const char *env = std::getenv("BRATA_RESULTS_DIR")) {
++        results_path = std::string(env) + "/case_results.jsonl";
++    }
++
++    std::ifstream corpus_file(corpus_path);
++    if (!corpus_file.is_open()) {
++        std::cerr << "ERROR: Could not open corpus file: " << corpus_path << std::endl;
++        return 1;
++    }
++
++    ensure_dir(results_path);
++
++    std::ofstream results_file(results_path);
++    if (!results_file.is_open()) {
++        std::cerr << "ERROR: Could not open results file: " << results_path << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int case_num = 0;
++    int passed = 0;
++    int failed = 0;
++
++    while (std::getline(corpus_file, line)) {
++        if (line.empty())
++            continue;
++
++        case_num++;
++        CaseResult result;
++        result.case_id = "case_" + std::to_string(case_num);
++
++        // Simple JSON field extraction
++        auto get_str_field = [&](const std::string &key) -> std::string {
++            auto kpos = line.find("\"" + key + "\"");
++            if (kpos == std::string::npos) return "";
++            auto vpos = line.find(":", kpos);
++            if (vpos == std::string::npos) return "";
++            vpos = line.find("\"", vpos);
++            if (vpos == std::string::npos) return "";
++            vpos++;
++            auto end = line.find("\"", vpos);
++            if (end == std::string::npos) return "";
++            return line.substr(vpos, end - vpos);
++        };
++
++        auto get_array_field = [&](const std::string &key) -> std::vector<std::string> {
++            std::vector<std::string> items;
++            auto kpos = line.find("\"" + key + "\"");
++            if (kpos == std::string::npos) return items;
++            auto vpos = line.find("[", kpos);
++            if (vpos == std::string::npos) return items;
++            vpos++;
++            while (true) {
++                auto q1 = line.find("\"", vpos);
++                if (q1 == std::string::npos || q1 > line.find("]", vpos)) break;
++                q1++;
++                auto q2 = line.find("\"", q1);
++                if (q2 == std::string::npos) break;
++                items.push_back(line.substr(q1, q2 - q1));
++                vpos = q2 + 1;
++            }
++            return items;
++        };
++
++        auto get_env_vars = [&]() -> std::vector<std::pair<std::string, std::string>> {
++            std::vector<std::pair<std::string, std::string>> vars;
++            auto kpos = line.find("\"env_vars\"");
++            if (kpos == std::string::npos) return vars;
++            auto vpos = line.find("{", kpos);
++            if (vpos == std::string::npos) return vars;
++            vpos++;
++            while (true) {
++                auto q1 = line.find("\"", vpos);
++                if (q1 == std::string::npos || q1 > line.find("}", vpos)) break;
++                q1++;
++                auto q2 = line.find("\"", q1);
++                if (q2 == std::string::npos) break;
++                std::string key = line.substr(q1, q2 - q1);
++                auto col = line.find(":", q2);
++                if (col == std::string::npos) break;
++                auto vq1 = line.find("\"", col);
++                if (vq1 == std::string::npos) break;
++                vq1++;
++                auto vq2 = line.find("\"", vq1);
++                if (vq2 == std::string::npos) break;
++                std::string val = line.substr(vq1, vq2 - vq1);
++                vars.emplace_back(key, val);
++                vpos = vq2 + 1;
++            }
++            return vars;
++        };
++
++        std::string case_id_field = get_str_field("case_id");
++        if (!case_id_field.empty()) {
++            result.case_id = case_id_field;
++        }
++
++        std::string expected = get_str_field("expected_behavior");
++        std::string validator_type = get_str_field("validator_type");
++        auto args = get_array_field("args");
++        auto env_vars = get_env_vars();
++
++        // Set up environment variables
++        for (size_t ei = 0; ei < env_vars.size(); ++ei) {
++            set_env(env_vars[ei].first, env_vars[ei].second);
++        }
++
++        // Build app and parse in a separate scope
++        bool threw = false;
++        std::string caught_type;
++        std::string caught_msg;
++
++        {
++            CLI::App app{"BRATA Test App"};
++            CLI::App *sub1 = app.add_subcommand("sub1", "First subcommand");
++            std::string someFile;
++            int sub1value = 0;
++            auto *opt1 = sub1->add_option("-f,--file", someFile);
++            opt1->envname("SOME_FILE")->required()->expected(1)->check(CLI::ExistingFile);
++            sub1->add_option("-v", sub1value);
++
++            CLI::App *sub2 = app.add_subcommand("sub2", "Second subcommand");
++            int completelyUnrelatedToSub1 = 0;
++            sub2->add_option("-v,--value", completelyUnrelatedToSub1)->required();
++
++            CLI::App *sub3 = app.add_subcommand("sub3", "Third subcommand");
++            int sub3val = 0;
++            sub3->add_option("-x", sub3val)->required();
++
++            CLI::App *sub_custom = app.add_subcommand("sub_custom", "Custom validator subcommand");
++            std::string customStr;
++            auto *opt_custom = sub_custom->add_option("-c,--custom", customStr);
++            if (validator_type == "custom") {
++                opt_custom->envname("CUSTOM_VAL")
++                    ->required()
++                    ->check(CLI::Validator(
++                        [](std::string &input) -> std::string {
++                            if (input == "bad_value") {
++                                return "Custom validator rejected: bad_value";
++                            }
++                            return std::string{};
++                        },
++                        "custom_check", "custom_check"));
++            } else {
++                opt_custom->envname("CUSTOM_VAL")->required()->check(CLI::ExistingFile);
++            }
++
++            CLI::App *outer = app.add_subcommand("outer", "Outer subcommand");
++            CLI::App *nested_sub1 = outer->add_subcommand("sub1", "Nested first");
++            std::string nestedFile;
++            nested_sub1->add_option("-n,--nfile", nestedFile)
++                ->envname("NESTED_FILE")
++                ->required()
++                ->check(CLI::ExistingFile);
++            int nestedVal1 = 0;
++            nested_sub1->add_option("-v", nestedVal1);
++
++            CLI::App *nested_sub2 = outer->add_subcommand("sub2", "Nested second");
++            int nestedVal2 = 0;
++            nested_sub2->add_option("-n", nestedVal2)->required();
++
++            // CLI11 parse() expects args in REVERSE order (it processes from the back)
++            std::vector<std::string> reversed_args = args;
++            std::reverse(reversed_args.begin(), reversed_args.end());
++
++            try {
++                app.parse(reversed_args);
++            } catch (const CLI::ValidationError &e) {
++                threw = true;
++                caught_type = "CLI::ValidationError";
++                caught_msg = e.what();
++            } catch (const CLI::ParseError &e) {
++                threw = true;
++                caught_type = "CLI::ParseError";
++                caught_msg = e.what();
++            } catch (const std::exception &e) {
++                threw = true;
++                caught_type = "std::exception";
++                caught_msg = e.what();
++            }
++        }
++
++        // Clean up environment variables
++        for (size_t ei = 0; ei < env_vars.size(); ++ei) {
++            unset_env(env_vars[ei].first);
++        }
++
++        // Determine result - use exact comparison on exception_type and exception_msg
++        if (expected == "no_throw") {
++            if (threw) {
++                result.ok = false;
++                result.exit_code = 1;
++                result.status = "fail";
++                result.exception_type = caught_type;
++                result.exception_msg = caught_msg;
++                result.serialized_output = "threw_unexpectedly";
++                failed++;
++            } else {
++                result.ok = true;
++                result.exit_code = 0;
++                result.status = "pass";
++                result.serialized_output = "no_exception";
++                passed++;
++            }
++        } else if (expected == "throw_success") {
++            if (threw && caught_type == "CLI::ParseError") {
++                result.ok = true;
++                result.exit_code = 0;
++                result.status = "pass";
++                result.exception_type = caught_type;
++                result.exception_msg = caught_msg;
++                result.serialized_output = "parse_error_as_expected";
++                passed++;
++            } else if (threw) {
++                result.ok = false;
++                result.exit_code = 1;
++                result.status = "fail";
++                result.exception_type = caught_type;
++                result.exception_msg = caught_msg;
++                result.serialized_output = "wrong_exception_type";
++                failed++;
++            } else {
++                result.ok = false;
++                result.exit_code = 1;
++                result.status = "fail";
++                result.serialized_output = "expected_exception_not_thrown";
++                failed++;
++            }
++        } else if (expected == "throw_validation_error") {
++            if (threw && caught_type == "CLI::ValidationError") {
++                result.ok = true;
++                result.exit_code = 0;
++                result.status = "pass";
++                result.exception_type = caught_type;
++                result.exception_msg = caught_msg;
++                // Include the full exception message for exact comparison
++                result.serialized_output = "validation_error:" + caught_msg;
++                passed++;
++            } else if (threw) {
++                result.ok = false;
++                result.exit_code = 1;
++                result.status = "fail";
++                result.exception_type = caught_type;
++                result.exception_msg = caught_msg;
++                result.serialized_output = "wrong_exception_type";
++                failed++;
++            } else {
++                result.ok = false;
++                result.exit_code = 1;
++                result.status = "fail";
++                result.serialized_output = "expected_validation_error_not_thrown";
++                failed++;
++            }
++        } else {
++            result.ok = false;
++            result.exit_code = 1;
++            result.status = "error";
++            result.serialized_output = "unknown_expected_behavior";
++            failed++;
++        }
++
++        results_file << result_to_json(result) << "\n";
++    }
++
++    results_file.close();
++    std::cerr << "BRATA harness: " << passed << " passed, " << failed << " failed, "
++              << case_num << " total" << std::endl;
++
++    // Always exit 0 so framework reads results; pass/fail is in the JSON
++    return 0;
++}

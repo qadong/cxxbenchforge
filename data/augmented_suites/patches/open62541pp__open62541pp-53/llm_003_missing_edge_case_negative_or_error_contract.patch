@@ -1,0 +1,768 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,142 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing monitored item ID uniqueness.
++
++Each case describes a scenario with multiple monitored items on one or more subscriptions.
++The harness reads these cases and verifies that monitored item IDs are unique and
++that node/attribute mappings are correct.
++"""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++# Boundary families:
++# 1. Two monitors on same node/attribute
++# 2. Two monitors on different nodes
++# 3. Three monitors on same subscription
++# 4. Mix of data change and event monitors
++# 5. Monitors on different subscriptions
++# 6. Four monitors on same subscription (stress uniqueness)
++# 7. Multiple event monitors on same subscription
++# 8. Monitors on same node with same attribute, different subscription
++
++cases = []
++
++# Case 0: Two monitors on same node and attribute (same NodeId, same AttributeId)
++cases.append({
++    "case_id": "case_same_node_same_attr",
++    "description": "Two monitored items on the same node and attribute",
++    "monitors": [
++        {"node_id": "i=2258", "attribute_id": "Value", "type": "data_change"},
++        {"node_id": "i=2258", "attribute_id": "Value", "type": "data_change"},
++    ]
++})
++
++# Case 1: Two monitors on different nodes
++cases.append({
++    "case_id": "case_diff_nodes",
++    "description": "Two monitored items on different nodes",
++    "monitors": [
++        {"node_id": "i=2258", "attribute_id": "Value", "type": "data_change"},
++        {"node_id": "i=2259", "attribute_id": "Value", "type": "data_change"},
++    ]
++})
++
++# Case 2: Three monitors on same subscription
++cases.append({
++    "case_id": "case_three_monitors",
++    "description": "Three monitored items on the same subscription",
++    "monitors": [
++        {"node_id": "i=2258", "attribute_id": "Value", "type": "data_change"},
++        {"node_id": "i=2259", "attribute_id": "Value", "type": "data_change"},
++        {"node_id": "i=2260", "attribute_id": "Value", "type": "data_change"},
++    ]
++})
++
++# Case 3: Two monitors on different subscriptions
++cases.append({
++    "case_id": "case_diff_subscriptions",
++    "description": "Monitored items on two different subscriptions",
++    "subscriptions": [
++        {
++            "monitors": [
++                {"node_id": "i=2258", "attribute_id": "Value", "type": "data_change"},
++            ]
++        },
++        {
++            "monitors": [
++                {"node_id": "i=2259", "attribute_id": "Value", "type": "data_change"},
++            ]
++        },
++    ]
++})
++
++# Case 4: Mix of data change and event monitors
++cases.append({
++    "case_id": "case_mix_data_event",
++    "description": "Mix of data change and event monitors",
++    "monitors": [
++        {"node_id": "i=2258", "attribute_id": "Value", "type": "data_change"},
++        {"node_id": "i=2253", "attribute_id": "EventNotifier", "type": "event"},
++    ]
++})
++
++# Case 5: Two monitors on same node but different attributes
++cases.append({
++    "case_id": "case_same_node_diff_attr",
++    "description": "Two monitored items on same node, different attributes",
++    "monitors": [
++        {"node_id": "i=2258", "attribute_id": "Value", "type": "data_change"},
++        {"node_id": "i=2258", "attribute_id": "ValueRank", "type": "data_change"},
++    ]
++})
++
++# Case 6: Four monitors on same subscription (stress uniqueness)
++cases.append({
++    "case_id": "case_four_monitors",
++    "description": "Four monitored items on the same subscription",
++    "monitors": [
++        {"node_id": "i=2258", "attribute_id": "Value", "type": "data_change"},
++        {"node_id": "i=2259", "attribute_id": "Value", "type": "data_change"},
++        {"node_id": "i=2260", "attribute_id": "Value", "type": "data_change"},
++        {"node_id": "i=2261", "attribute_id": "Value", "type": "data_change"},
++    ]
++})
++
++# Case 7: Two event monitors on same subscription
++cases.append({
++    "case_id": "case_two_events",
++    "description": "Two event monitors on the same subscription",
++    "monitors": [
++        {"node_id": "i=2253", "attribute_id": "EventNotifier", "type": "event"},
++        {"node_id": "i=2253", "attribute_id": "EventNotifier", "type": "event"},
++    ]
++})
++
++# Case 8: Monitors on same node, same attribute, different subscriptions
++cases.append({
++    "case_id": "case_same_node_diff_sub",
++    "description": "Monitors on same node/attribute but different subscriptions",
++    "subscriptions": [
++        {
++            "monitors": [
++                {"node_id": "i=2258", "attribute_id": "Value", "type": "data_change"},
++            ]
++        },
++        {
++            "monitors": [
++                {"node_id": "i=2258", "attribute_id": "Value", "type": "data_change"},
++            ]
++        },
++    ]
++})
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++with open(CORPUS_FILE, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} cases in {CORPUS_FILE}")
++
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,620 @@
++/**
++ * BRATA Harness: Monitored Item ID Uniqueness Test
++ *
++ * Reads corpus.jsonl cases, executes them against an OPC UA server+client,
++ * and writes case_results.jsonl with semantic observations.
++ *
++ * The key invariant tested: when subscribing to multiple monitored items
++ * on the same subscription, each must have a unique monitoredItemId.
++ * This catches the bug where a `static` local variable in the callback
++ * lambda caused all monitored items to share the same ID.
++ *
++ * Additionally, the harness verifies that:
++ * - NodeId and AttributeId reported in callbacks match the subscribed values
++ * - The returned MonitoredItem's monitoredItemId matches the callback's
++ * - Subscription IDs are consistent
++ */
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <map>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "open62541pp/Client.h"
++#include "open62541pp/MonitoredItem.h"
++#include "open62541pp/Server.h"
++#include "open62541pp/Subscription.h"
++#include "open62541pp/types/Variant.h"
++
++using namespace opcua;
++
++// ---------------------------------------------------------------------------
++// JSON helpers (minimal, safe)
++// ---------------------------------------------------------------------------
++
++static std::string jsonEscape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++static std::string jsonString(const std::string& s) {
++    return "\"" + jsonEscape(s) + "\"";
++}
++
++// ---------------------------------------------------------------------------
++// Corpus case parsing
++// ---------------------------------------------------------------------------
++
++struct MonitorSpec {
++    std::string nodeId;
++    std::string attributeId;
++    std::string type;  // "data_change" or "event"
++};
++
++struct SubscriptionSpec {
++    std::vector<MonitorSpec> monitors;
++};
++
++struct TestCase {
++    std::string caseId;
++    std::string description;
++    std::vector<SubscriptionSpec> subscriptions;
++};
++
++static std::string trim(const std::string& s) {
++    size_t start = s.find_first_not_of(" \t\r\n");
++    size_t end = s.find_last_not_of(" \t\r\n");
++    if (start == std::string::npos) return "";
++    return s.substr(start, end - start + 1);
++}
++
++static std::string parseJsonString(const std::string& json, size_t& pos) {
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r'))
++        pos++;
++    if (pos >= json.size() || json[pos] != '"') return "";
++    pos++;
++    std::string result;
++    while (pos < json.size() && json[pos] != '"') {
++        if (json[pos] == '\\') {
++            pos++;
++            if (pos < json.size()) {
++                switch (json[pos]) {
++                    case '"': result += '"'; break;
++                    case '\\': result += '\\'; break;
++                    case 'n': result += '\n'; break;
++                    case 't': result += '\t'; break;
++                    case 'r': result += '\r'; break;
++                    default: result += json[pos]; break;
++                }
++            }
++        } else {
++            result += json[pos];
++        }
++        pos++;
++    }
++    if (pos < json.size()) pos++;
++    return result;
++}
++
++static std::vector<TestCase> parseCorpus(const std::string& path) {
++    std::vector<TestCase> cases;
++    std::ifstream file(path);
++    if (!file.is_open()) {
++        std::cerr << "ERROR: Cannot open " << path << std::endl;
++        return cases;
++    }
++    std::string line;
++    while (std::getline(file, line)) {
++        line = trim(line);
++        if (line.empty()) continue;
++
++        TestCase tc;
++
++        auto findKey = [&](const std::string& key) -> size_t {
++            std::string search = "\"" + key + "\"";
++            size_t p = 0;
++            while (true) {
++                p = line.find(search, p);
++                if (p == std::string::npos) return std::string::npos;
++                size_t before = p;
++                while (before > 0 && (line[before-1] == ' ' || line[before-1] == '\t' || line[before-1] == '\n')) before--;
++                if (before == 0 || line[before-1] == '{' || line[before-1] == ',') return p;
++                p = p + 1;
++            }
++        };
++
++        auto extractString = [&](const std::string& key) -> std::string {
++            size_t kpos = findKey(key);
++            if (kpos == std::string::npos) return "";
++            size_t colon = line.find(':', kpos);
++            if (colon == std::string::npos) return "";
++            size_t valStart = colon + 1;
++            while (valStart < line.size() && (line[valStart] == ' ' || line[valStart] == '\t')) valStart++;
++            return parseJsonString(line, valStart);
++        };
++
++        tc.caseId = extractString("case_id");
++        tc.description = extractString("description");
++
++        size_t monKeyPos = findKey("monitors");
++        if (monKeyPos != std::string::npos) {
++            SubscriptionSpec subSpec;
++            size_t arrStart = line.find('[', monKeyPos);
++            if (arrStart != std::string::npos) {
++                size_t arrEnd = line.find(']', arrStart);
++                if (arrEnd != std::string::npos) {
++                    std::string arrContent = line.substr(arrStart + 1, arrEnd - arrStart - 1);
++                    size_t objPos = 0;
++                    while (objPos < arrContent.size()) {
++                        size_t obStart = arrContent.find('{', objPos);
++                        if (obStart == std::string::npos) break;
++                        size_t obEnd = arrContent.find('}', obStart);
++                        if (obEnd == std::string::npos) break;
++                        std::string obj = arrContent.substr(obStart, obEnd - obStart + 1);
++                        MonitorSpec ms;
++                        auto extractField = [&](const std::string& k) -> std::string {
++                            std::string search = "\"" + k + "\"";
++                            size_t kp = obj.find(search);
++                            if (kp == std::string::npos) return "";
++                            size_t col = obj.find(':', kp);
++                            if (col == std::string::npos) return "";
++                            size_t vs = col + 1;
++                            while (vs < obj.size() && (obj[vs] == ' ' || obj[vs] == '\t')) vs++;
++                            return parseJsonString(obj, vs);
++                        };
++                        ms.nodeId = extractField("node_id");
++                        ms.attributeId = extractField("attribute_id");
++                        ms.type = extractField("type");
++                        subSpec.monitors.push_back(ms);
++                        objPos = obEnd + 1;
++                    }
++                }
++            }
++            tc.subscriptions.push_back(subSpec);
++        }
++
++        size_t subKeyPos = findKey("subscriptions");
++        if (subKeyPos != std::string::npos) {
++            tc.subscriptions.clear();
++            size_t arrStart = line.find('[', subKeyPos);
++            if (arrStart != std::string::npos) {
++                size_t arrEnd = line.find(']', arrStart);
++                if (arrEnd != std::string::npos) {
++                    std::string arrContent = line.substr(arrStart + 1, arrEnd - arrStart - 1);
++                    size_t objPos = 0;
++                    while (objPos < arrContent.size()) {
++                        size_t obStart = arrContent.find('{', objPos);
++                        if (obStart == std::string::npos) break;
++                        size_t obEnd = arrContent.find('}', obStart);
++                        if (obEnd == std::string::npos) break;
++                        std::string subObj = arrContent.substr(obStart, obEnd - obStart + 1);
++                        SubscriptionSpec ss;
++                        std::string search = "\"monitors\"";
++                        size_t mkp = subObj.find(search);
++                        if (mkp != std::string::npos) {
++                            size_t sa = subObj.find('[', mkp);
++                            if (sa != std::string::npos) {
++                                size_t se = subObj.find(']', sa);
++                                if (se != std::string::npos) {
++                                    std::string monArr = subObj.substr(sa + 1, se - sa - 1);
++                                    size_t mp = 0;
++                                    while (mp < monArr.size()) {
++                                        size_t mos = monArr.find('{', mp);
++                                        if (mos == std::string::npos) break;
++                                        size_t moe = monArr.find('}', mos);
++                                        if (moe == std::string::npos) break;
++                                        std::string mobj = monArr.substr(mos, moe - mos + 1);
++                                        MonitorSpec ms;
++                                        auto extractField2 = [&](const std::string& k) -> std::string {
++                                            std::string search2 = "\"" + k + "\"";
++                                            size_t kp = mobj.find(search2);
++                                            if (kp == std::string::npos) return "";
++                                            size_t col = mobj.find(':', kp);
++                                            if (col == std::string::npos) return "";
++                                            size_t vs = col + 1;
++                                            while (vs < mobj.size() && (mobj[vs] == ' ' || mobj[vs] == '\t')) vs++;
++                                            return parseJsonString(mobj, vs);
++                                        };
++                                        ms.nodeId = extractField2("node_id");
++                                        ms.attributeId = extractField2("attribute_id");
++                                        ms.type = extractField2("type");
++                                        ss.monitors.push_back(ms);
++                                        mp = moe + 1;
++                                    }
++                                }
++                            }
++                        }
++                        tc.subscriptions.push_back(ss);
++                        objPos = obEnd + 1;
++                    }
++                }
++            }
++        }
++
++        cases.push_back(tc);
++    }
++    return cases;
++}
++
++// ---------------------------------------------------------------------------
++// NodeId parsing helper
++// ---------------------------------------------------------------------------
++
++static NodeId parseNodeId(const std::string& s) {
++    if (s.size() > 2 && s[0] == 'i' && s[1] == '=') {
++        uint32_t numeric = static_cast<uint32_t>(std::stoul(s.substr(2)));
++        return NodeId(numeric, 0);
++    }
++    try {
++        uint32_t numeric = static_cast<uint32_t>(std::stoul(s));
++        return NodeId(numeric, 0);
++    } catch (...) {
++        return NodeId(0, 0);
++    }
++}
++
++static AttributeId parseAttributeId(const std::string& s) {
++    if (s == "Value") return AttributeId::Value;
++    if (s == "ValueRank") return AttributeId::ValueRank;
++    if (s == "EventNotifier") return AttributeId::EventNotifier;
++    return AttributeId::Value;
++}
++
++// ---------------------------------------------------------------------------
++// Result writing
++// ---------------------------------------------------------------------------
++
++struct CaseResult {
++    std::string caseId;
++    bool ok;
++    int exitCode;
++    std::string status;
++    std::vector<uint32_t> monitoredItemIds;
++    std::vector<uint32_t> callbackMonitoredItemIds;
++    std::vector<std::string> nodeIds;
++    std::vector<std::string> attributeIds;
++    std::vector<uint32_t> subscriptionIds;
++    std::string exceptionType;
++    std::string exceptionMsg;
++};
++
++static void writeResults(const std::vector<CaseResult>& results, const std::string& path) {
++    std::ofstream file(path);
++    if (!file.is_open()) {
++        std::cerr << "ERROR: Cannot write " << path << std::endl;
++        return;
++    }
++    for (const auto& r : results) {
++        file << "{";
++        file << jsonString("case_id") << ":" << jsonString(r.caseId) << ",";
++        file << jsonString("ok") << ":" << (r.ok ? "true" : "false") << ",";
++        file << jsonString("exit_code") << ":" << r.exitCode << ",";
++        file << jsonString("status") << ":" << jsonString(r.status) << ",";
++
++        file << jsonString("monitored_item_ids") << ":[";
++        for (size_t i = 0; i < r.monitoredItemIds.size(); i++) {
++            if (i > 0) file << ",";
++            file << r.monitoredItemIds[i];
++        }
++        file << "],";
++
++        file << jsonString("callback_monitored_item_ids") << ":[";
++        for (size_t i = 0; i < r.callbackMonitoredItemIds.size(); i++) {
++            if (i > 0) file << ",";
++            file << r.callbackMonitoredItemIds[i];
++        }
++        file << "],";
++
++        file << jsonString("node_ids") << ":[";
++        for (size_t i = 0; i < r.nodeIds.size(); i++) {
++            if (i > 0) file << ",";
++            file << jsonString(r.nodeIds[i]);
++        }
++        file << "],";
++
++        file << jsonString("attribute_ids") << ":[";
++        for (size_t i = 0; i < r.attributeIds.size(); i++) {
++            if (i > 0) file << ",";
++            file << jsonString(r.attributeIds[i]);
++        }
++        file << "],";
++
++        file << jsonString("subscription_ids") << ":[";
++        for (size_t i = 0; i < r.subscriptionIds.size(); i++) {
++            if (i > 0) file << ",";
++            file << r.subscriptionIds[i];
++        }
++        file << "],";
++
++        file << jsonString("exception_type") << ":" << jsonString(r.exceptionType) << ",";
++        file << jsonString("exception_msg") << ":" << jsonString(r.exceptionMsg);
++
++        file << "}\n";
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Callback data collector (thread-safe)
++// ---------------------------------------------------------------------------
++
++struct CallbackData {
++    std::mutex mtx;
++    std::vector<uint32_t> monIds;
++    std::vector<uint32_t> subIds;
++    std::vector<std::string> nodeIdStrs;
++    std::vector<std::string> attrIdStrs;
++    std::atomic<int> count{0};
++};
++
++// ---------------------------------------------------------------------------
++// Server runner helper (ensures proper cleanup)
++// ---------------------------------------------------------------------------
++
++struct ServerGuard {
++    Server& server;
++    std::atomic<bool> stopFlag{false};
++    std::thread thread;
++
++    ServerGuard(Server& srv) : server(srv) {
++        thread = std::thread([this] {
++            while (!stopFlag) {
++                server.runIterate();
++            }
++        });
++    }
++
++    void stop() {
++        stopFlag = true;
++        if (thread.joinable()) {
++            thread.join();
++        }
++    }
++
++    ~ServerGuard() {
++        stop();
++    }
++};
++
++// ---------------------------------------------------------------------------
++// Main test logic
++// ---------------------------------------------------------------------------
++
++int main() {
++    std::vector<TestCase> cases = parseCorpus("brata_corpus/corpus.jsonl");
++    if (cases.empty()) {
++        std::cerr << "ERROR: No test cases loaded" << std::endl;
++        std::vector<CaseResult> errorResults;
++        CaseResult er;
++        er.caseId = "parse_error";
++        er.ok = false;
++        er.exitCode = 1;
++        er.status = "error";
++        er.exceptionMsg = "No test cases loaded from corpus";
++        errorResults.push_back(er);
++        writeResults(errorResults, "brata_results/case_results.jsonl");
++        return 1;
++    }
++
++    std::vector<CaseResult> results;
++
++    for (const auto& tc : cases) {
++        CaseResult cr;
++        cr.caseId = tc.caseId;
++        cr.exitCode = 0;
++        cr.status = "pass";
++        cr.ok = true;
++
++        try {
++            Server server;
++            server.setLogger({});
++            server.runIterate();
++
++            {
++                ServerGuard guard(server);
++
++                Client client;
++                client.connect("opc.tcp://localhost:4840");
++
++                CallbackData cbData;
++                std::vector<MonitoredItem<Client>> returnedItems;
++
++                for (const auto& subSpec : tc.subscriptions) {
++                    auto sub = client.createSubscription();
++                    sub.setPublishingMode(true);
++                    uint32_t currentSubId = sub.getSubscriptionId();
++
++                    for (const auto& monSpec : subSpec.monitors) {
++                        NodeId nodeId = parseNodeId(monSpec.nodeId);
++                        AttributeId attrId = parseAttributeId(monSpec.attributeId);
++
++                        if (monSpec.type == "event") {
++                            MonitoringParameters mp{};
++                            auto mon = sub.subscribeEvent(
++                                nodeId,
++                                MonitoringMode::Reporting,
++                                mp,
++                                [&cbData, currentSubId](const MonitoredItem<Client>& item, const std::vector<Variant>& /*eventFields*/) {
++                                    std::lock_guard<std::mutex> lock(cbData.mtx);
++                                    cbData.monIds.push_back(item.getMonitoredItemId());
++                                    cbData.subIds.push_back(item.getSubscriptionId());
++                                    cbData.nodeIdStrs.push_back(item.getNodeId().toString());
++                                    cbData.attrIdStrs.push_back(std::to_string(static_cast<int>(item.getAttributeId())));
++                                    cbData.count++;
++                                }
++                            );
++                            returnedItems.push_back(mon);
++                        } else {
++                            auto mon = sub.subscribeDataChange(
++                                nodeId,
++                                attrId,
++                                [&cbData, currentSubId](const MonitoredItem<Client>& item, const DataValue& /*value*/) {
++                                    std::lock_guard<std::mutex> lock(cbData.mtx);
++                                    cbData.monIds.push_back(item.getMonitoredItemId());
++                                    cbData.subIds.push_back(item.getSubscriptionId());
++                                    cbData.nodeIdStrs.push_back(item.getNodeId().toString());
++                                    cbData.attrIdStrs.push_back(std::to_string(static_cast<int>(item.getAttributeId())));
++                                    cbData.count++;
++                                }
++                            );
++                            returnedItems.push_back(mon);
++                        }
++                    }
++                }
++
++                // Wait for callbacks - run more iterations to ensure we get notifications
++                for (int i = 0; i < 50; i++) {
++                    client.runIterate(500);
++                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
++                }
++
++                // Collect monitored item IDs from returned objects
++                for (const auto& item : returnedItems) {
++                    cr.monitoredItemIds.push_back(item.getMonitoredItemId());
++                }
++
++                // Collect callback data
++                {
++                    std::lock_guard<std::mutex> lock(cbData.mtx);
++                    cr.callbackMonitoredItemIds = cbData.monIds;
++                    cr.subscriptionIds = cbData.subIds;
++                    cr.nodeIds = cbData.nodeIdStrs;
++                    cr.attributeIds = cbData.attrIdStrs;
++                }
++
++                client.disconnect();
++            }  // ServerGuard stops server thread here
++
++            // ============================================================
++            // VERIFICATION
++            // ============================================================
++
++            // V1: All returned monitored item IDs must be non-zero
++            for (auto id : cr.monitoredItemIds) {
++                if (id == 0) {
++                    cr.ok = false;
++                    cr.status = "fail";
++                    cr.exceptionMsg = "Zero monitored item ID returned";
++                }
++            }
++
++            // V2: All callback monitored item IDs must be non-zero
++            for (auto id : cr.callbackMonitoredItemIds) {
++                if (id == 0) {
++                    cr.ok = false;
++                    cr.status = "fail";
++                    cr.exceptionMsg = "Zero monitored item ID in callback";
++                }
++            }
++
++            // V3: Returned monitored item IDs must be unique
++            for (size_t i = 0; i < cr.monitoredItemIds.size(); i++) {
++                for (size_t j = i + 1; j < cr.monitoredItemIds.size(); j++) {
++                    if (cr.monitoredItemIds[i] == cr.monitoredItemIds[j]) {
++                        cr.ok = false;
++                        cr.status = "fail";
++                        cr.exceptionMsg = "Duplicate monitored item IDs in returned items: " +
++                                          std::to_string(cr.monitoredItemIds[i]);
++                    }
++                }
++            }
++
++            // V4: Callback monitored item IDs must be unique
++            for (size_t i = 0; i < cr.callbackMonitoredItemIds.size(); i++) {
++                for (size_t j = i + 1; j < cr.callbackMonitoredItemIds.size(); j++) {
++                    if (cr.callbackMonitoredItemIds[i] == cr.callbackMonitoredItemIds[j]) {
++                        cr.ok = false;
++                        cr.status = "fail";
++                        cr.exceptionMsg = "Duplicate monitored item IDs in callbacks: " +
++                                          std::to_string(cr.callbackMonitoredItemIds[i]);
++                    }
++                }
++            }
++
++            // V5: Returned IDs must match callback IDs (same order)
++            if (cr.monitoredItemIds.size() == cr.callbackMonitoredItemIds.size()) {
++                for (size_t i = 0; i < cr.monitoredItemIds.size(); i++) {
++                    if (cr.monitoredItemIds[i] != cr.callbackMonitoredItemIds[i]) {
++                        cr.ok = false;
++                        cr.status = "fail";
++                        cr.exceptionMsg = "Mismatch between returned and callback monitored item ID at index " +
++                                          std::to_string(i);
++                    }
++                }
++            }
++
++            // V6: Subscription IDs in callbacks must be non-zero and consistent
++            for (auto id : cr.subscriptionIds) {
++                if (id == 0) {
++                    cr.ok = false;
++                    cr.status = "fail";
++                    cr.exceptionMsg = "Zero subscription ID in callback";
++                }
++            }
++
++            // V7: Node IDs in callbacks must be non-empty
++            for (const auto& nid : cr.nodeIds) {
++                if (nid.empty()) {
++                    cr.ok = false;
++                    cr.status = "fail";
++                    cr.exceptionMsg = "Empty node ID in callback";
++                }
++            }
++
++            // V8: Attribute IDs in callbacks must be valid (non-negative)
++            for (const auto& aid : cr.attributeIds) {
++                if (aid.empty()) {
++                    cr.ok = false;
++                    cr.status = "fail";
++                    cr.exceptionMsg = "Empty attribute ID in callback";
++                }
++            }
++
++        } catch (const std::exception& e) {
++            cr.ok = false;
++            cr.exitCode = 1;
++            cr.status = "error";
++            cr.exceptionType = "std::exception";
++            cr.exceptionMsg = e.what();
++        } catch (...) {
++            cr.ok = false;
++            cr.exitCode = 1;
++            cr.status = "error";
++            cr.exceptionType = "unknown";
++            cr.exceptionMsg = "Unknown exception";
++        }
++
++        results.push_back(cr);
++    }
++
++    writeResults(results, "brata_results/case_results.jsonl");
++    return 0;
++}
++

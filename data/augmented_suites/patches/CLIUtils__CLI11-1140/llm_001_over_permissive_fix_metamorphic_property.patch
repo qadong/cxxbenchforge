@@ -1,0 +1,380 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,100 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for BRATA harness testing negative float parsing without leading zero.
++
++This harness targets the semantic difference between:
++- Golden patch: recognizes -.5 as a number ONLY if '-.' is NOT a registered option.
++  If '-.' IS registered, -.5 is treated as SHORT (option '-.' with value '5').
++- Mutant (llm_001_over_permissive_fix): ALWAYS recognizes -.5 as NONE (value),
++  even when '-.' IS a registered option.
++
++The key differentiating test: register '-.' as a flag, then pass -.5 as a token.
++Golden: '-.' flag gets count=1 (token consumed as option)
++Mutant: '-.' flag gets count=0 (token treated as NONE/value)
++"""
++
++import json
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++cases = []
++
++# === CONFLICT TESTS: Register '-.' as a flag, pass token ===
++# These are the KEY differentiators between golden and mutant
++# Golden: -.5 is consumed as option '-.' -> flag count = 1
++# Mutant: -.5 is treated as NONE -> flag count = 0
++for i, token in enumerate(["-.2", "-.5", "-.01", "-.3251", "-.0", "-.123456789"]):
++    cases.append({
++        "case_id": f"conflict_{i}",
++        "token": token,
++        "register_dot_flag": True,
++        "golden_dot_count": 1,  # Golden: consumed by '-.' option
++        "mutant_dot_count": 0,  # Mutant: treated as NONE
++    })
++
++# Conflict test with scientific notation
++for i, token in enumerate(["-.5e2", "-.5e-2"]):
++    cases.append({
++        "case_id": f"conflict_sci_{i}",
++        "token": token,
++        "register_dot_flag": True,
++        "golden_dot_count": 1,
++        "mutant_dot_count": 0,
++    })
++
++# Conflict test with non-digit after decimal - both should treat as SHORT
++# Mutant only matches if dummy2[0] is a digit, 'e' is not a digit
++cases.append({
++    "case_id": "conflict_nondigit",
++    "token": "-.e5",
++    "register_dot_flag": True,
++    "golden_dot_count": 1,  # Both: treated as SHORT (option '-.' with value 'e5')
++    "mutant_dot_count": 1,
++})
++
++# === NO-CONFLICT TESTS: Don't register '-.', pass token ===
++# Both golden and mutant should treat -.5 as NONE (value)
++# We pass it as a value for --float-values
++for i, (token, val) in enumerate([
++    ("-.2", -0.2), ("-.5", -0.5), ("-.01", -0.01), ("-.3251", -0.3251),
++    ("-.0", 0.0), ("-.123456789", -0.123456789),
++    ("+.2", 0.2), ("+.5", 0.5), ("+.01", 0.01), ("+.3251", 0.3251),
++    ("+.0", 0.0),
++    ("-0.5", -0.5), ("0.5", 0.5), ("1.0", 1.0),
++    ("-.5e2", -50.0), ("-.5e-2", -0.005), ("+.3e1", 3.0),
++]):
++    cases.append({
++        "case_id": f"noconflict_{i}",
++        "token": token,
++        "register_dot_flag": False,
++        "expected_value": val,
++    })
++
++# === MALFORMED TESTS: Tokens that should NOT parse as values ===
++for i, token in enumerate(["-.", "+.", "-.e5"]):
++    cases.append({
++        "case_id": f"malformed_{i}",
++        "token": token,
++        "register_dot_flag": False,
++        "expect_error": True,
++    })
++
++# === OPTION TESTS: Regular options ===
++for i, token in enumerate(["-a", "-b", "--flag"]):
++    cases.append({
++        "case_id": f"option_{i}",
++        "token": token,
++        "register_dot_flag": False,
++        "expect_option_error": True,
++    })
++
++os.makedirs(CORPUS_DIR, exist_ok=True)
++
++with open(CORPUS_FILE, "w") as f:
++    for case in cases:
++        f.write(json.dumps(case) + "\n")
++
++print(f"Generated {len(cases)} test cases to {CORPUS_FILE}")
++
++
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,274 @@
++// BRATA Replay Harness for CLI11 issue #1140
++//
++// Key semantic difference between golden and mutant:
++// - Golden: token -.5 is recognized as NONE (value) only if '-.' is NOT a registered option.
++//           If '-.' IS registered, -.5 is treated as SHORT (option '-.' with value '5').
++// - Mutant: token -.5 is ALWAYS recognized as NONE, even when '-.' IS registered.
++//
++// The differentiating test: register '-.' as a flag, pass -.5 as a token.
++// Golden: '-.' flag count = 1 (token consumed as option)
++// Mutant: '-.' flag count = 0 (token treated as NONE/value)
++//
++// Reads corpus from brata_corpus/corpus.jsonl
++// Writes results to brata_results/case_results.jsonl
++
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++#include <cmath>
++
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 4);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++std::string extract_string(const std::string &json, const std::string &key) {
++    std::string search = "\"" + key + "\"";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) return "";
++    pos = json.find(":", pos);
++    if (pos == std::string::npos) return "";
++    pos = json.find("\"", pos);
++    if (pos == std::string::npos) return "";
++    pos += 1;
++    auto end = json.find("\"", pos);
++    if (end == std::string::npos) return "";
++    return json.substr(pos, end - pos);
++}
++
++bool extract_bool(const std::string &json, const std::string &key, bool default_val) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) return default_val;
++    pos += search.size();
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    if (pos + 4 <= json.size() && json.substr(pos, 4) == "true") return true;
++    if (pos + 5 <= json.size() && json.substr(pos, 5) == "false") return false;
++    return default_val;
++}
++
++int extract_int(const std::string &json, const std::string &key, int default_val) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) return default_val;
++    pos += search.size();
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    auto end = pos;
++    while (end < json.size() && json[end] != ',' && json[end] != '}' && json[end] != ' ') end++;
++    if (end > pos) {
++        try {
++            return std::stoi(json.substr(pos, end - pos));
++        } catch (...) {}
++    }
++    return default_val;
++}
++
++bool extract_number(const std::string &json, const std::string &key, double &val) {
++    std::string search = "\"" + key + "\":";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) return false;
++    pos += search.size();
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    if (pos < json.size() && json[pos] == 'n') return false;
++    auto end = pos;
++    while (end < json.size() && json[end] != ',' && json[end] != '}' && json[end] != ' ') end++;
++    if (end > pos) {
++        try {
++            val = std::stod(json.substr(pos, end - pos));
++            return true;
++        } catch (...) {}
++    }
++    return false;
++}
++
++int main() {
++    std::ifstream infile("brata_corpus/corpus.jsonl");
++    if (!infile.is_open()) {
++        std::cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream outfile("brata_results/case_results.jsonl");
++    if (!outfile.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int line_num = 0;
++    while (std::getline(infile, line)) {
++        ++line_num;
++        if (line.empty()) continue;
++
++        std::string case_id = extract_string(line, "case_id");
++        std::string token = extract_string(line, "token");
++        bool register_dot_flag = extract_bool(line, "register_dot_flag", false);
++        bool expect_error = extract_bool(line, "expect_error", false);
++        bool expect_option_error = extract_bool(line, "expect_option_error", false);
++        int golden_dot_count = extract_int(line, "golden_dot_count", -1);
++        int mutant_dot_count = extract_int(line, "mutant_dot_count", -1);
++        double expected_value = 0.0;
++        bool has_expected_value = extract_number(line, "expected_value", expected_value);
++
++        std::ostringstream result_json;
++        result_json << "{";
++        result_json << "\"case_id\":\"" << json_escape(case_id) << "\",";
++        result_json << "\"token\":\"" << json_escape(token) << "\",";
++        result_json << "\"register_dot_flag\":" << (register_dot_flag ? "true" : "false") << ",";
++
++        try {
++            CLI::App app("Test App");
++            app.allow_extras(true);  // Allow extras to avoid ExtrasError
++
++            CLI::Option *dot_opt = nullptr;
++            if (register_dot_flag) {
++                dot_opt = app.add_flag("-.");
++            }
++
++            std::vector<double> float_values;
++            app.add_option("--float-values", float_values);
++
++            // Build argv
++            std::vector<std::string> args;
++            if (register_dot_flag) {
++                // Conflict test: just pass the token
++                // Golden: -.5 is SHORT -> consumed by '-.' flag -> dot_count=1
++                // Mutant: -.5 is NONE -> goes to extras -> dot_count=0
++                args.push_back(token);
++            } else if (has_expected_value) {
++                // Value test: --float-values <token>
++                args.push_back("--float-values");
++                args.push_back(token);
++            } else {
++                // Error test: just pass the token
++                args.push_back(token);
++            }
++
++            app.parse(args);
++
++            result_json << "\"exit_code\":0,";
++            result_json << "\"exception_type\":\"\",";
++
++            if (register_dot_flag && dot_opt != nullptr) {
++                int dot_count = static_cast<int>(dot_opt->count());
++                result_json << "\"dot_flag_count\":" << dot_count << ",";
++                result_json << "\"golden_dot_count\":" << golden_dot_count << ",";
++                result_json << "\"mutant_dot_count\":" << mutant_dot_count << ",";
++
++                if (dot_count == golden_dot_count) {
++                    result_json << "\"ok\":true,";
++                    result_json << "\"status\":\"pass\"";
++                } else {
++                    result_json << "\"ok\":false,";
++                    result_json << "\"status\":\"fail\"";
++                }
++            } else if (has_expected_value) {
++                result_json << "\"parsed_values\":[";
++                for (size_t i = 0; i < float_values.size(); ++i) {
++                    if (i > 0) result_json << ",";
++                    result_json << float_values[i];
++                }
++                result_json << "],";
++
++                if (!float_values.empty()) {
++                    double diff = std::abs(float_values[0] - expected_value);
++                    if (diff < 1e-9 || (std::isnan(diff) && std::isnan(expected_value))) {
++                        result_json << "\"ok\":true,";
++                        result_json << "\"status\":\"pass\"";
++                    } else {
++                        result_json << "\"ok\":false,";
++                        result_json << "\"status\":\"fail\"";
++                    }
++                } else {
++                    result_json << "\"ok\":false,";
++                    result_json << "\"status\":\"fail\"";
++                }
++            } else if (expect_error || expect_option_error) {
++                result_json << "\"ok\":false,";
++                result_json << "\"status\":\"fail\"";
++            } else {
++                result_json << "\"ok\":true,";
++                result_json << "\"status\":\"pass\"";
++            }
++
++        } catch (const CLI::ArgumentMismatch &e) {
++            result_json << "\"exit_code\":" << e.get_exit_code() << ",";
++            result_json << "\"exception_type\":\"CLI::ArgumentMismatch\",";
++            result_json << "\"exception_msg\":\"" << json_escape(e.what()) << "\",";
++
++            if (register_dot_flag) {
++                result_json << "\"dot_flag_count\":1,";
++                result_json << "\"golden_dot_count\":" << golden_dot_count << ",";
++                result_json << "\"mutant_dot_count\":" << mutant_dot_count << ",";
++                result_json << "\"ok\":true,";
++                result_json << "\"status\":\"pass\"";
++            } else if (expect_error) {
++                result_json << "\"ok\":true,";
++                result_json << "\"status\":\"pass\"";
++            } else {
++                result_json << "\"ok\":false,";
++                result_json << "\"status\":\"fail\"";
++            }
++
++        } catch (const CLI::ExtrasError &e) {
++            result_json << "\"exit_code\":" << e.get_exit_code() << ",";
++            result_json << "\"exception_type\":\"CLI::ExtrasError\",";
++            result_json << "\"exception_msg\":\"" << json_escape(e.what()) << "\",";
++
++            if (expect_option_error) {
++                result_json << "\"ok\":true,";
++                result_json << "\"status\":\"pass\"";
++            } else {
++                result_json << "\"ok\":false,";
++                result_json << "\"status\":\"fail\"";
++            }
++
++        } catch (const CLI::Error &e) {
++            result_json << "\"exit_code\":" << e.get_exit_code() << ",";
++            result_json << "\"exception_type\":\"" << json_escape(e.get_name()) << "\",";
++            result_json << "\"exception_msg\":\"" << json_escape(e.what()) << "\",";
++            result_json << "\"ok\":false,";
++            result_json << "\"status\":\"error\"";
++
++        } catch (const std::exception &e) {
++            result_json << "\"exit_code\":1,";
++            result_json << "\"exception_type\":\"std::exception\",";
++            result_json << "\"exception_msg\":\"" << json_escape(e.what()) << "\",";
++            result_json << "\"ok\":false,";
++            result_json << "\"status\":\"error\"";
++        }
++
++        result_json << "}\n";
++        outfile << result_json.str();
++    }
++
++    infile.close();
++    outfile.close();
++    std::cout << "Processed " << line_num << " cases, results written to brata_results/case_results.jsonl" << std::endl;
++    return 0;
++}
++

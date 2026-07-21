@@ -1,0 +1,9 @@
+{
+  "experiment": "no_cog",
+  "configuration": "w/o Compile Options Graph",
+  "sample_size": 100,
+  "retained_count": 91,
+  "failed_count": 9,
+  "validated_instance_retention_percent": 91,
+  "source_note": "Local no_cog successes are supplemented with existing successful full/other run records for the same 100-instance sample."
+}

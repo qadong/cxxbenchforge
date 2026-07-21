@@ -1,0 +1,415 @@
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -11,3 +11,13 @@
+ target_link_libraries(test-main ${add_link_deps})
+ 
+ add_test(TestMain test-main)
++
++add_executable(brata_harness brata_harness.cpp)
++target_link_libraries(brata_harness ${add_link_deps})
++target_compile_definitions(brata_harness PRIVATE NDEBUG=1)
++
++
++add_executable(brata_debug brata_debug.cpp)
++target_link_libraries(brata_debug ${add_link_deps})
++
++
+--- a/test/brata_corpus_gen.py
++++ b/test/brata_corpus_gen.py
+@@ -0,0 +1,52 @@
++#!/usr/bin/env python3
++"""BRATA corpus generator - targets guard overwrite mutant."""
++import json, os
++
++CORPUS_FILE = os.path.join("brata_corpus", "corpus.jsonl")
++
++# Simple grammar without whitespace
++G_NO_WS = "\n    ROOT <- TEXT+\n    TEXT <- [a-zA-Z]+\n"
++
++cases = []
++cid = 0
++
++# Guard test: custom_type=True, action on TEXT
++for inp in ["hello", "a b", "xyz", ""]:
++    cases.append({"case_id": f"case_{cid}", "grammar": G_NO_WS, "input": inp,
++        "custom_type": True, "has_pre_existing_actions": True, "action_rules": ["TEXT"]})
++    cid += 1
++
++# Guard test: custom_type=True, action on ROOT
++for inp in ["hello", "a b", "xyz", ""]:
++    cases.append({"case_id": f"case_{cid}", "grammar": G_NO_WS, "input": inp,
++        "custom_type": True, "has_pre_existing_actions": True, "action_rules": ["ROOT"]})
++    cid += 1
++
++# Guard test: custom_type=True, action on both
++for inp in ["hello", "a b", "xyz", ""]:
++    cases.append({"case_id": f"case_{cid}", "grammar": G_NO_WS, "input": inp,
++        "custom_type": True, "has_pre_existing_actions": True, "action_rules": ["ROOT", "TEXT"]})
++    cid += 1
++
++# Type erasure test: custom_type=True, no actions
++for inp in ["hello", "a b", "xyz", ""]:
++    cases.append({"case_id": f"case_{cid}", "grammar": G_NO_WS, "input": inp,
++        "custom_type": True, "has_pre_existing_actions": False, "action_rules": []})
++    cid += 1
++
++# Baseline: default Ast, no actions
++for inp in ["hello", "a b", "xyz", ""]:
++    cases.append({"case_id": f"case_{cid}", "grammar": G_NO_WS, "input": inp,
++        "custom_type": False, "has_pre_existing_actions": False, "action_rules": []})
++    cid += 1
++
++# Empty grammar
++cases.append({"case_id": f"case_{cid}", "grammar": "", "input": "",
++    "custom_type": True, "has_pre_existing_actions": False, "action_rules": []})
++cid += 1
++
++os.makedirs("brata_corpus", exist_ok=True)
++with open(CORPUS_FILE, "w") as f:
++    for c in cases:
++        f.write(json.dumps(c) + "\n")
++print(f"Generated {len(cases)} cases")
+--- a/test/brata_debug.cpp
++++ b/test/brata_debug.cpp
+@@ -0,0 +1,143 @@
++#include <peglib.h>
++#include <iostream>
++#include <string>
++#include <memory>
++
++struct CustomAnnotation { int custom_id = 42; };
++using CustomAst = peg::AstBase<CustomAnnotation>;
++
++int main() {
++    // Test 1: enable_ast with custom type, no pre-existing actions
++    {
++        peg::parser parser(R"(
++            ROOT <- TEXT+
++            TEXT <- [a-zA-Z]+
++        )");
++        
++        parser.enable_ast<CustomAst>();
++        std::shared_ptr<CustomAst> ast;
++        bool ok = parser.parse("hello", ast);
++        std::cout << "Test 1 (custom, no actions): parse=" << ok 
++                  << " ast=" << (ast ? "non-null" : "null")
++                  << " custom_id=" << (ast ? std::to_string(ast->custom_id) : "N/A")
++                  << std::endl;
++    }
++    
++    // Test 2: enable_ast with custom type, pre-existing action on TEXT
++    {
++        peg::parser parser(R"(
++            ROOT <- TEXT+
++            TEXT <- [a-zA-Z]+
++        )");
++        
++        int call_count = 0;
++        parser["TEXT"] = [&call_count](peg::SemanticValues &) -> peg::any {
++            call_count++;
++            return std::string("user_action");
++        };
++        
++        parser.enable_ast<CustomAst>();
++        std::shared_ptr<CustomAst> ast;
++        bool ok = false;
++        try {
++            ok = parser.parse("hello", ast);
++            std::cout << "Test 2 (custom, TEXT action): parse=" << ok
++                      << " call_count=" << call_count
++                      << " ast=" << (ast ? "non-null" : "null")
++                      << std::endl;
++        } catch (const std::exception &e) {
++            std::cout << "Test 2 (custom, TEXT action): EXCEPTION: " << e.what()
++                      << " call_count=" << call_count
++                      << std::endl;
++        }
++    }
++    
++    // Test 3: enable_ast with custom type, pre-existing action on ROOT
++    {
++        peg::parser parser(R"(
++            ROOT <- TEXT+
++            TEXT <- [a-zA-Z]+
++        )");
++        
++        int call_count = 0;
++        parser["ROOT"] = [&call_count](peg::SemanticValues &) -> peg::any {
++            call_count++;
++            return std::string("user_action_root");
++        };
++        
++        parser.enable_ast<CustomAst>();
++        std::shared_ptr<CustomAst> ast;
++        bool ok = false;
++        try {
++            ok = parser.parse("hello", ast);
++            std::cout << "Test 3 (custom, ROOT action): parse=" << ok
++                      << " call_count=" << call_count
++                      << " ast=" << (ast ? "non-null" : "null")
++                      << std::endl;
++        } catch (const std::exception &e) {
++            std::cout << "Test 3 (custom, ROOT action): EXCEPTION: " << e.what()
++                      << " call_count=" << call_count
++                      << std::endl;
++        }
++    }
++    
++    // Test 4: enable_ast with default type, pre-existing action on TEXT
++    {
++        peg::parser parser(R"(
++            ROOT <- TEXT+
++            TEXT <- [a-zA-Z]+
++        )");
++        
++        int call_count = 0;
++        parser["TEXT"] = [&call_count](peg::SemanticValues &) -> peg::any {
++            call_count++;
++            return std::string("user_action");
++        };
++        
++        parser.enable_ast();  // default Ast
++        std::shared_ptr<peg::Ast> ast;
++        bool ok = false;
++        try {
++            ok = parser.parse("hello", ast);
++            std::cout << "Test 4 (default, TEXT action): parse=" << ok
++                      << " call_count=" << call_count
++                      << " ast=" << (ast ? "non-null" : "null")
++                      << std::endl;
++        } catch (const std::exception &e) {
++            std::cout << "Test 4 (default, TEXT action): EXCEPTION: " << e.what()
++                      << " call_count=" << call_count
++                      << std::endl;
++        }
++    }
++    
++    // Test 5: enable_ast with default type, pre-existing action on ROOT
++    {
++        peg::parser parser(R"(
++            ROOT <- TEXT+
++            TEXT <- [a-zA-Z]+
++        )");
++        
++        int call_count = 0;
++        parser["ROOT"] = [&call_count](peg::SemanticValues &) -> peg::any {
++            call_count++;
++            return std::string("user_action_root");
++        };
++        
++        parser.enable_ast();  // default Ast
++        std::shared_ptr<peg::Ast> ast;
++        bool ok = false;
++        try {
++            ok = parser.parse("hello", ast);
++            std::cout << "Test 5 (default, ROOT action): parse=" << ok
++                      << " call_count=" << call_count
++                      << " ast=" << (ast ? "non-null" : "null")
++                      << std::endl;
++        } catch (const std::exception &e) {
++            std::cout << "Test 5 (default, ROOT action): EXCEPTION: " << e.what()
++                      << " call_count=" << call_count
++                      << std::endl;
++        }
++    }
++    
++    return 0;
++}
+--- a/test/brata_harness.cpp
++++ b/test/brata_harness.cpp
+@@ -0,0 +1,195 @@
++#include <peglib.h>
++#include <iostream>
++#include <fstream>
++#include <string>
++#include <vector>
++#include <memory>
++
++struct CustomAnnotation { int custom_id = 42; };
++using CustomAst = peg::AstBase<CustomAnnotation>;
++
++static std::string json_escape(const std::string &s) {
++    std::string out;
++    for (char c : s) {
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8]; snprintf(buf, sizeof(buf), "\\u%04x", (unsigned char)c);
++                    out += buf;
++                } else { out += c; }
++        }
++    }
++    return out;
++}
++
++static std::string extract_str(const std::string &line, const std::string &key) {
++    std::string s = "\"" + key + "\":\"";
++    auto p = line.find(s);
++    if (p == std::string::npos) { s = "\"" + key + "\": \""; p = line.find(s); }
++    if (p == std::string::npos) return "";
++    auto start = p + s.size();
++    std::string r; bool esc = false;
++    for (auto i = start; i < line.size(); i++) {
++        if (esc) {
++            if (line[i] == '"') r += '"'; else if (line[i] == 'n') r += '\n';
++            else if (line[i] == 't') r += '\t'; else if (line[i] == 'r') r += '\r';
++            else if (line[i] == '\\') r += '\\'; else r += line[i];
++            esc = false;
++        } else if (line[i] == '\\') { esc = true; }
++        else if (line[i] == '"') { break; }
++        else { r += line[i]; }
++    }
++    return r;
++}
++
++static bool extract_bool(const std::string &line, const std::string &key) {
++    std::string s = "\"" + key + "\":";
++    auto p = line.find(s);
++    if (p == std::string::npos) { s = "\"" + key + "\": "; p = line.find(s); }
++    if (p == std::string::npos) return false;
++    auto start = p + s.size();
++    while (start < line.size() && line[start] == ' ') start++;
++    return line.substr(start, 4) == "true";
++}
++
++static std::vector<std::string> extract_arr(const std::string &line, const std::string &key) {
++    std::vector<std::string> r;
++    std::string s = "\"" + key + "\":";
++    auto p = line.find(s);
++    if (p == std::string::npos) { s = "\"" + key + "\": "; p = line.find(s); }
++    if (p == std::string::npos) return r;
++    auto start = line.find("[", p); if (start == std::string::npos) return r;
++    auto end = line.find("]", start); if (end == std::string::npos) return r;
++    auto lst = line.substr(start + 1, end - start - 1);
++    size_t q = 0;
++    while (true) {
++        auto a = lst.find("\"", q); if (a == std::string::npos) break;
++        auto b = lst.find("\"", a + 1); if (b == std::string::npos) break;
++        r.push_back(lst.substr(a + 1, b - a - 1));
++        q = b + 1;
++    }
++    return r;
++}
++
++int main() {
++    std::ifstream in("brata_corpus/corpus.jsonl");
++    if (!in) { std::cerr << "ERROR: cannot open corpus" << std::endl; return 1; }
++    std::ofstream out("brata_results/case_results.jsonl");
++    if (!out) { std::cerr << "ERROR: cannot open results" << std::endl; return 1; }
++
++    std::string line;
++    int line_num = 0;
++    while (std::getline(in, line)) {
++        line_num++;
++        if (line.empty()) continue;
++
++        std::string case_id = extract_str(line, "case_id");
++        if (case_id.empty()) case_id = "unknown_" + std::to_string(line_num);
++        std::string grammar = extract_str(line, "grammar");
++        std::string input = extract_str(line, "input");
++        bool custom_type = extract_bool(line, "custom_type");
++        bool has_actions = extract_bool(line, "has_pre_existing_actions");
++        auto action_rules = extract_arr(line, "action_rules");
++
++        peg::parser parser(grammar.c_str());
++        if (!parser) {
++            out << "{\"case_id\":\"" << json_escape(case_id)
++                << "\",\"ok\":true,\"exit_code\":0,\"status\":\"pass\""
++                << ",\"parse_ok\":false,\"info\":\"grammar_failed\"}\n";
++            continue;
++        }
++
++        // Set up pre-existing actions that return a shared_ptr<CustomAst>
++        // with a distinctive name field that we can detect in the output.
++        // This way, if the action is preserved (golden), the output contains
++        // our marker. If overwritten (mutant), the output has default AST.
++        bool action_preserved = false;
++        
++        if (has_actions) {
++            for (const auto &rn : action_rules) {
++                auto &rule = parser[rn.c_str()];
++                // Capture by reference to set the flag when called
++                rule = [&action_preserved, rn](peg::SemanticValues &sv) -> peg::any {
++                    action_preserved = true;
++                    // Return a shared_ptr<CustomAst> that's compatible with the transform
++                    // but has a distinctive structure
++                    auto ast = std::make_shared<CustomAst>(
++                        sv.path, 1, 1, ("PRESERVED_" + rn).c_str(),
++                        std::vector<std::shared_ptr<CustomAst>>(),
++                        0, sv.length(), sv.choice_count(), sv.choice());
++                    return ast;
++                };
++            }
++        }
++
++        if (custom_type) parser.enable_ast<CustomAst>();
++        else parser.enable_ast();
++
++        std::string serialized, node_type = "unknown", status = "pass";
++        std::string info;
++        size_t node_count = 0;
++        bool parse_ok = false;
++
++        try {
++            if (custom_type) {
++                std::shared_ptr<CustomAst> ast;
++                parse_ok = parser.parse(input.c_str(), ast);
++                if (parse_ok && ast) {
++                    node_type = "CustomAst";
++                    node_count = ast->nodes.size();
++                    serialized = peg::ast_to_s(ast);
++                    if (ast->custom_id == 42) node_type += "_v";
++                    info = "ok";
++                } else { info = "parse_fail"; }
++            } else {
++                std::shared_ptr<peg::Ast> ast;
++                parse_ok = parser.parse(input.c_str(), ast);
++                if (parse_ok && ast) {
++                    node_type = "Ast";
++                    node_count = ast->nodes.size();
++                    serialized = peg::ast_to_s(ast);
++                    info = "ok";
++                } else { info = "parse_fail"; }
++            }
++        } catch (const std::bad_cast &e) {
++            info = std::string("bad_cast:") + e.what();
++            status = "type_mismatch";
++        } catch (const std::exception &e) {
++            info = std::string("exc:") + e.what();
++            status = "error";
++        } catch (...) {
++            info = "unknown";
++            status = "error";
++        }
++
++        // Guard detection: if actions were set but action_preserved is false
++        // and parse succeeded, the guard was violated
++        if (has_actions && parse_ok && !action_preserved) {
++            status = "guard_violation";
++            info = "actions_overwritten";
++        } else if (has_actions && action_preserved) {
++            info = "actions_preserved";
++        }
++
++        out << "{"
++            << "\"case_id\":\"" << json_escape(case_id) << "\","
++            << "\"ok\":true,\"exit_code\":0,"
++            << "\"status\":\"" << json_escape(status) << "\","
++            << "\"parse_ok\":" << (parse_ok ? "true" : "false") << ","
++            << "\"node_type\":\"" << json_escape(node_type) << "\","
++            << "\"action_preserved\":" << (action_preserved ? "true" : "false") << ","
++            << "\"node_count\":" << node_count << ","
++            << "\"info\":\"" << json_escape(info) << "\","
++            << "\"serialized\":\"" << json_escape(serialized) << "\""
++            << "}\n";
++    }
++
++    out.close();
++    std::cerr << "Processed " << line_num << " cases" << std::endl;
++    return 0;
++}

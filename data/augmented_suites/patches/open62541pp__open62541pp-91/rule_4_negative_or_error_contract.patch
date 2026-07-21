@@ -1,0 +1,526 @@
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -56,6 +56,25 @@
+ include(${PROJECT_SOURCE_DIR}/3rdparty/doctest/scripts/cmake/doctest.cmake)
+ doctest_discover_tests(open62541pp_tests)
+ 
++
++# BRATA replay harness for browseRecursive semantic differential evaluation
++add_executable(
++    brata_replay_harness
++    brata_replay_harness.cpp
++)
++target_link_libraries(
++    brata_replay_harness
++    PRIVATE
++        open62541pp::open62541pp
++        open62541pp_project_options
++)
++target_include_directories(brata_replay_harness PRIVATE ../src)
++set_target_properties(
++    brata_replay_harness
++    PROPERTIES
++        CXX_CLANG_TIDY ""
++)
++
+ if(UAPP_BUILD_TESTS_AUTORUN)
+     add_custom_command(
+         TARGET open62541pp_tests POST_BUILD
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,181 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for browseRecursive semantic differential testing.
++
++Each case specifies a BrowseDescription to be used with services::browseRecursive.
++The replay harness will call browseRecursive with each description and check
++result completeness (size, first element validity, expected node presence).
++"""
++
++import json
++import os
++
++CORPUS_DIR = os.path.join(os.path.dirname(__file__), "..", "brata_corpus")
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++
++def make_case(case_id, node_id_namespace, node_id_identifier, browse_direction,
++              reference_type, include_subtypes, node_class_mask, description):
++    """Create a corpus entry for a browseRecursive call."""
++    return {
++        "case_id": case_id,
++        "description": description,
++        "browse_description": {
++            "nodeId": {
++                "namespaceIndex": node_id_namespace,
++                "identifier": node_id_identifier
++            },
++            "browseDirection": browse_direction,
++            "referenceTypeId": reference_type,
++            "includeSubtypes": include_subtypes,
++            "nodeClassMask": node_class_mask
++        }
++    }
++
++
++def main():
++    os.makedirs(CORPUS_DIR, exist_ok=True)
++
++    cases = []
++
++    # Case 1: Browse Server node for Variable nodes (like original test)
++    cases.append(make_case(
++        "browse_server_variables",
++        0,  # namespace
++        2253,  # UA_NS0ID_SERVER = ObjectId::Server
++        "Forward",  # BrowseDirection
++        "References",  # ReferenceTypeId
++        True,
++        2,  # UA_NODECLASS_VARIABLE = 2
++        "Browse Server node for Variable nodes (standard test case)"
++    ))
++
++    # Case 2: Browse Server node for Object nodes
++    cases.append(make_case(
++        "browse_server_objects",
++        0, 2253,
++        "Forward",
++        "References",
++        True,
++        1,  # UA_NODECLASS_OBJECT = 1
++        "Browse Server node for Object nodes"
++    ))
++
++    # Case 3: Browse Server node with no class mask (all node classes)
++    cases.append(make_case(
++        "browse_server_all_classes",
++        0, 2253,
++        "Forward",
++        "References",
++        True,
++        0,  # UA_NODECLASS_UNSPECIFIED = 0
++        "Browse Server node with no node class filter"
++    ))
++
++    # Case 4: Browse Root node for Variable nodes
++    cases.append(make_case(
++        "browse_root_variables",
++        0, 84,  # UA_NS0ID_ROOTNODE = ObjectId::RootFolder = 84
++        "Forward",
++        "References",
++        True,
++        2,
++        "Browse Root node for Variable nodes"
++    ))
++
++    # Case 5: Browse Objects folder for Variable nodes
++    cases.append(make_case(
++        "browse_objects_variables",
++        0, 85,  # UA_NS0ID_OBJECTSFOLDER = ObjectId::ObjectsFolder = 85
++        "Forward",
++        "References",
++        True,
++        2,
++        "Browse Objects folder for Variable nodes"
++    ))
++
++    # Case 6: Browse Server node with Inverse direction
++    cases.append(make_case(
++        "browse_server_inverse",
++        0, 2253,
++        "Inverse",
++        "References",
++        True,
++        0,
++        "Browse Server node with Inverse direction"
++    ))
++
++    # Case 7: Browse Server_ServerStatus variable (should return empty for Variables)
++    cases.append(make_case(
++        "browse_serverstatus_variables",
++        0, 2256,  # VariableId::Server_ServerStatus = 2256
++        "Forward",
++        "References",
++        True,
++        2,
++        "Browse ServerStatus variable for Variable nodes (may be empty)"
++    ))
++
++    # Case 8: Browse Server node with Organizes reference type only
++    cases.append(make_case(
++        "browse_server_organizes",
++        0, 2253,
++        "Forward",
++        "Organizes",  # ReferenceTypeId::Organizes = 35
++        True,
++        0,
++        "Browse Server node with Organizes reference type only"
++    ))
++
++    # Case 9: Browse Server node with HasComponent reference type
++    cases.append(make_case(
++        "browse_server_hascomponent",
++        0, 2253,
++        "Forward",
++        "HasComponent",  # ReferenceTypeId::HasComponent = 47
++        True,
++        0,
++        "Browse Server node with HasComponent reference type"
++    ))
++
++    # Case 10: Browse Server node for Variable nodes, includeSubtypes=false
++    cases.append(make_case(
++        "browse_server_variables_no_subtypes",
++        0, 2253,
++        "Forward",
++        "References",
++        False,
++        2,
++        "Browse Server node for Variable nodes with includeSubtypes=false"
++    ))
++
++    # Case 11: Browse Types node for ObjectType nodes
++    cases.append(make_case(
++        "browse_types_objecttypes",
++        0, 86,  # UA_NS0ID_TYPESFOLDER = ObjectId::TypesFolder = 86
++        "Forward",
++        "References",
++        True,
++        4,  # UA_NODECLASS_OBJECTTYPE = 4
++        "Browse Types folder for ObjectType nodes"
++    ))
++
++    # Case 12: Browse Server node for Method nodes
++    cases.append(make_case(
++        "browse_server_methods",
++        0, 2253,
++        "Forward",
++        "References",
++        True,
++        8,  # UA_NODECLASS_METHOD = 8
++        "Browse Server node for Method nodes"
++    ))
++
++    with open(CORPUS_FILE, "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} corpus cases to {CORPUS_FILE}")
++
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_replay_harness.cpp
++++ b/tests/brata_replay_harness.cpp
+@@ -0,0 +1,311 @@
++#include <cstdint>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "open62541pp/Server.h"
++#include "open62541pp/services/services.h"
++#include "open62541pp/types/Composed.h"
++#include "open62541pp/types/NodeId.h"
++
++using namespace opcua;
++
++// Simple JSON string escape helper
++static std::string jsonEscape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++        case '"':
++            out += "\\\"";
++            break;
++        case '\\':
++            out += "\\\\";
++            break;
++        case '\n':
++            out += "\\n";
++            break;
++        case '\r':
++            out += "\\r";
++            break;
++        case '\t':
++            out += "\\t";
++            break;
++        default:
++            out += c;
++        }
++    }
++    return out;
++}
++
++struct BrowseDescInput {
++    uint16_t nodeIdNs;
++    uint32_t nodeIdId;
++    std::string browseDirection;  // "Forward" or "Inverse"
++    std::string referenceType;    // e.g. "References", "Organizes", "HasComponent"
++    bool includeSubtypes;
++    uint32_t nodeClassMask;
++};
++
++static BrowseDirection parseDirection(const std::string& dir) {
++    if (dir == "Inverse") return BrowseDirection::Inverse;
++    return BrowseDirection::Forward;
++}
++
++static uint32_t getReferenceTypeId(const std::string& refType) {
++    if (refType == "Organizes") return 35;
++    if (refType == "HasComponent") return 47;
++    if (refType == "HasSubtype") return 45;
++    // Default: References
++    return 31;
++}
++
++static std::string nodeClassMaskToString(uint32_t mask) {
++    switch (mask) {
++    case 0:
++        return "Unspecified";
++    case 1:
++        return "Object";
++    case 2:
++        return "Variable";
++    case 4:
++        return "ObjectType";
++    case 8:
++        return "Method";
++    default:
++        return "Other";
++    }
++}
++
++struct CaseResult {
++    std::string caseId;
++    bool ok;
++    int exitCode;
++    std::string status;
++    std::string exceptionType;
++    std::string exceptionMsg;
++    size_t resultCount;
++    bool firstElementValid;
++    std::string firstElementStr;
++};
++
++static std::string resultToJson(const CaseResult& cr) {
++    std::ostringstream oss;
++    oss << "{";
++    oss << "\"case_id\":\"" << jsonEscape(cr.caseId) << "\",";
++    oss << "\"ok\":" << (cr.ok ? "true" : "false") << ",";
++    oss << "\"exit_code\":" << cr.exitCode << ",";
++    oss << "\"status\":\"" << jsonEscape(cr.status) << "\",";
++    oss << "\"exception_type\":\"" << jsonEscape(cr.exceptionType) << "\",";
++    oss << "\"exception_msg\":\"" << jsonEscape(cr.exceptionMsg) << "\",";
++    oss << "\"numeric_outputs\":{\"result_count\":" << cr.resultCount << "},";
++    oss << "\"serialized_outputs\":{";
++    oss << "\"first_element_valid\":" << (cr.firstElementValid ? "true" : "false") << ",";
++    oss << "\"first_element\":\"" << jsonEscape(cr.firstElementStr) << "\"";
++    oss << "}";
++    oss << "}";
++    return oss.str();
++}
++
++static BrowseDescInput parseCase(const std::string& line) {
++    // Simple JSON field extraction - we know the structure
++    BrowseDescInput input{};
++    input.nodeIdNs = 0;
++    input.nodeIdId = 2253;  // default Server
++    input.browseDirection = "Forward";
++    input.referenceType = "References";
++    input.includeSubtypes = true;
++    input.nodeClassMask = 0;
++
++    // Extract nodeId identifier
++    auto pos = line.find("\"identifier\"");
++    if (pos != std::string::npos) {
++        auto colon = line.find(':', pos);
++        auto end = line.find(',', colon);
++        if (end == std::string::npos) end = line.find('}', colon);
++        if (end != std::string::npos) {
++            std::string val = line.substr(colon + 1, end - colon - 1);
++            // trim spaces
++            while (!val.empty() && val[0] == ' ') val.erase(0, 1);
++            if (!val.empty()) {
++                input.nodeIdId = static_cast<uint32_t>(std::stoul(val));
++            }
++        }
++    }
++
++    // Extract browseDirection
++    pos = line.find("\"browseDirection\"");
++    if (pos != std::string::npos) {
++        auto colon = line.find(':', pos);
++        auto start = line.find('"', colon + 1);
++        if (start != std::string::npos) {
++            auto end = line.find('"', start + 1);
++            if (end != std::string::npos) {
++                input.browseDirection = line.substr(start + 1, end - start - 1);
++            }
++        }
++    }
++
++    // Extract referenceTypeId
++    pos = line.find("\"referenceTypeId\"");
++    if (pos != std::string::npos) {
++        auto colon = line.find(':', pos);
++        auto start = line.find('"', colon + 1);
++        if (start != std::string::npos) {
++            auto end = line.find('"', start + 1);
++            if (end != std::string::npos) {
++                input.referenceType = line.substr(start + 1, end - start - 1);
++            }
++        }
++    }
++
++    // Extract includeSubtypes
++    pos = line.find("\"includeSubtypes\"");
++    if (pos != std::string::npos) {
++        auto colon = line.find(':', pos);
++        auto end = line.find(',', colon);
++        if (end == std::string::npos) end = line.find('}', colon);
++        if (end != std::string::npos) {
++            std::string val = line.substr(colon + 1, end - colon - 1);
++            while (!val.empty() && val[0] == ' ') val.erase(0, 1);
++            input.includeSubtypes = (val == "true");
++        }
++    }
++
++    // Extract nodeClassMask
++    pos = line.find("\"nodeClassMask\"");
++    if (pos != std::string::npos) {
++        auto colon = line.find(':', pos);
++        auto end = line.find(',', colon);
++        if (end == std::string::npos) end = line.find('}', colon);
++        if (end != std::string::npos) {
++            std::string val = line.substr(colon + 1, end - colon - 1);
++            while (!val.empty() && val[0] == ' ') val.erase(0, 1);
++            if (!val.empty()) {
++                input.nodeClassMask = static_cast<uint32_t>(std::stoul(val));
++            }
++        }
++    }
++
++    return input;
++}
++
++static std::string extractCaseId(const std::string& line) {
++    auto pos = line.find("\"case_id\"");
++    if (pos == std::string::npos) return "unknown";
++    auto colon = line.find(':', pos);
++    auto start = line.find('"', colon + 1);
++    if (start == std::string::npos) return "unknown";
++    auto end = line.find('"', start + 1);
++    if (end == std::string::npos) return "unknown";
++    return line.substr(start + 1, end - start - 1);
++}
++
++int main() {
++    // Create a single server for all cases
++    Server server;
++
++    std::ifstream corpusFile("brata_corpus/corpus.jsonl");
++    if (!corpusFile.is_open()) {
++        std::cerr << "ERROR: Could not open brata_corpus/corpus.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::ofstream resultFile("brata_results/case_results.jsonl");
++    if (!resultFile.is_open()) {
++        std::cerr << "ERROR: Could not open brata_results/case_results.jsonl" << std::endl;
++        return 1;
++    }
++
++    std::string line;
++    int caseIndex = 0;
++    while (std::getline(corpusFile, line)) {
++        if (line.empty()) continue;
++
++        std::string caseId = extractCaseId(line);
++        if (caseId == "unknown") {
++            caseId = "case_" + std::to_string(caseIndex);
++        }
++
++        BrowseDescInput input = parseCase(line);
++
++        CaseResult cr;
++        cr.caseId = caseId;
++        cr.exitCode = 0;
++        cr.exceptionType = "";
++        cr.exceptionMsg = "";
++        cr.resultCount = 0;
++        cr.firstElementValid = false;
++        cr.firstElementStr = "";
++
++        try {
++            BrowseDirection dir = parseDirection(input.browseDirection);
++            NodeId refTypeId(0, getReferenceTypeId(input.referenceType));
++
++            BrowseDescription bd(
++                NodeId(input.nodeIdNs, input.nodeIdId),
++                dir,
++                refTypeId,
++                input.includeSubtypes,
++                input.nodeClassMask
++            );
++
++            auto results = services::browseRecursive(server, bd);
++
++            cr.resultCount = results.size();
++
++            // Check first element validity
++            if (!results.empty()) {
++                // The first element should be a valid ExpandedNodeId (not default-constructed)
++                // A default ExpandedNodeId has a null NodeId
++                const auto& first = results[0];
++                const auto& nodeId = first.getNodeId();
++                cr.firstElementValid = !nodeId.isNull();
++                cr.firstElementStr = first.toString();
++            } else {
++                cr.firstElementValid = true;  // trivially valid for empty results
++                cr.firstElementStr = "";
++            }
++
++            // Determine status based on semantic checks
++            // For the mutant (loop starts at 1), the first element will be default/empty
++            // when resultsSize > 0, because results[0] is never swapped with native data
++            bool completenessOk = true;
++            if (!results.empty()) {
++                // The first element MUST be valid (non-null) for any non-empty result
++                // A mutant that skips index 0 will leave results[0] as default-constructed
++                completenessOk = cr.firstElementValid;
++            }
++
++            if (completenessOk) {
++                cr.ok = true;
++                cr.status = "pass";
++            } else {
++                cr.ok = false;
++                cr.status = "fail";
++            }
++
++        } catch (const BadStatus& e) {
++            cr.ok = false;
++            cr.exitCode = 1;
++            cr.status = "error";
++            cr.exceptionType = "BadStatus";
++            cr.exceptionMsg = e.what();
++        } catch (const std::exception& e) {
++            cr.ok = false;
++            cr.exitCode = 1;
++            cr.status = "error";
++            cr.exceptionType = "std::exception";
++            cr.exceptionMsg = e.what();
++        }
++
++        resultFile << resultToJson(cr) << "\n";
++        caseIndex++;
++    }
++
++    resultFile.close();
++    std::cout << "Processed " << caseIndex << " cases" << std::endl;
++    return 0;
++}

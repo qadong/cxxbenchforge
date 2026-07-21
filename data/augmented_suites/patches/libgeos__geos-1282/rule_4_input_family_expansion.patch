@@ -1,0 +1,690 @@
+--- a/tests/brata_corpus_gen.py
++++ b/tests/brata_corpus_gen.py
+@@ -0,0 +1,179 @@
++#!/usr/bin/env python3
++"""Generate corpus.jsonl for CompoundCurve empty-element validation.
++
++Generation mode: input_family_expansion (type_driven)
++We generate CompoundCurve construction attempts with empty SimpleCurve elements
++at various positions, targeting the boundary where validateConstruction must
++reject empty curves at ALL positions (including index 0).
++"""
++
++import json
++import os
++import sys
++
++def make_coord_seq(points_str):
++    """Create a coordinate sequence from a WKT-like point list."""
++    return points_str
++
++def main():
++    corpus_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "brata_corpus")
++    os.makedirs(corpus_dir, exist_ok=True)
++
++    cases = []
++
++    # Each case describes a CompoundCurve construction attempt.
++    # We specify curves as list of (type, coords_or_empty_flag)
++    # type: "LineString" or "CircularString"
++    # coords: list of (x,y) tuples, or "EMPTY" for empty curve
++
++    # --- Boundary family 1: Empty curve at position 0 (first element) ---
++    # This is the case the mutant misses (loop starts at i=1)
++    cases.append({
++        "case_id": "empty_first_element",
++        "description": "CompoundCurve with empty LineString as first element",
++        "curves": [
++            {"type": "LineString", "coords": [], "empty": True},
++            {"type": "LineString", "coords": [(0.0, 0.0), (1.0, 1.0)]},
++        ],
++        "expect_exception": True,
++        "exception_type": "IllegalArgumentException",
++        "boundary_family": "first_element_empty"
++    })
++
++    # --- Boundary family 2: Empty curve at position 0 (CircularString) ---
++    cases.append({
++        "case_id": "empty_first_element_circular",
++        "description": "CompoundCurve with empty CircularString as first element",
++        "curves": [
++            {"type": "CircularString", "coords": [], "empty": True},
++            {"type": "LineString", "coords": [(0.0, 0.0), (1.0, 1.0)]},
++        ],
++        "expect_exception": True,
++        "exception_type": "IllegalArgumentException",
++        "boundary_family": "first_element_empty"
++    })
++
++    # --- Boundary family 3: Empty curve at position 0 with non-empty after ---
++    cases.append({
++        "case_id": "empty_first_with_two_nonempty",
++        "description": "CompoundCurve with empty first, then two non-empty curves",
++        "curves": [
++            {"type": "LineString", "coords": [], "empty": True},
++            {"type": "LineString", "coords": [(0.0, 0.0), (1.0, 1.0)]},
++            {"type": "CircularString", "coords": [(1.0, 1.0), (2.0, 2.0), (3.0, 1.0)]},
++        ],
++        "expect_exception": True,
++        "exception_type": "IllegalArgumentException",
++        "boundary_family": "first_element_empty"
++    })
++
++    # --- Boundary family 4: Empty curve at middle position ---
++    cases.append({
++        "case_id": "empty_middle_element",
++        "description": "CompoundCurve with empty LineString as middle element",
++        "curves": [
++            {"type": "LineString", "coords": [(0.0, 0.0), (1.0, 1.0)]},
++            {"type": "LineString", "coords": [], "empty": True},
++            {"type": "CircularString", "coords": [(1.0, 1.0), (2.0, 2.0), (3.0, 1.0)]},
++        ],
++        "expect_exception": True,
++        "exception_type": "IllegalArgumentException",
++        "boundary_family": "middle_element_empty"
++    })
++
++    # --- Boundary family 5: Empty curve at last position ---
++    cases.append({
++        "case_id": "empty_last_element",
++        "description": "CompoundCurve with empty LineString as last element",
++        "curves": [
++            {"type": "LineString", "coords": [(0.0, 0.0), (1.0, 1.0)]},
++            {"type": "CircularString", "coords": [(1.0, 1.0), (2.0, 2.0), (3.0, 1.0)]},
++            {"type": "LineString", "coords": [], "empty": True},
++        ],
++        "expect_exception": True,
++        "exception_type": "IllegalArgumentException",
++        "boundary_family": "last_element_empty"
++    })
++
++    # --- Boundary family 6: All elements empty ---
++    cases.append({
++        "case_id": "all_elements_empty",
++        "description": "CompoundCurve with all empty elements",
++        "curves": [
++            {"type": "LineString", "coords": [], "empty": True},
++            {"type": "CircularString", "coords": [], "empty": True},
++        ],
++        "expect_exception": True,
++        "exception_type": "IllegalArgumentException",
++        "boundary_family": "all_elements_empty"
++    })
++
++    # --- Boundary family 7: Single empty curve ---
++    cases.append({
++        "case_id": "single_empty_curve",
++        "description": "CompoundCurve with a single empty curve",
++        "curves": [
++            {"type": "LineString", "coords": [], "empty": True},
++        ],
++        "expect_exception": True,
++        "exception_type": "IllegalArgumentException",
++        "boundary_family": "single_empty_curve"
++    })
++
++    # --- Boundary family 8: Multiple empty curves mixed with non-empty ---
++    cases.append({
++        "case_id": "multiple_empty_mixed",
++        "description": "CompoundCurve with multiple empty curves mixed with non-empty",
++        "curves": [
++            {"type": "LineString", "coords": [], "empty": True},
++            {"type": "LineString", "coords": [(0.0, 0.0), (1.0, 1.0)]},
++            {"type": "CircularString", "coords": [], "empty": True},
++            {"type": "LineString", "coords": [(1.0, 1.0), (2.0, 2.0)]},
++        ],
++        "expect_exception": True,
++        "exception_type": "IllegalArgumentException",
++        "boundary_family": "multiple_empty_mixed"
++    })
++
++    # --- Positive cases: valid CompoundCurves (should succeed) ---
++
++    # Valid: single non-empty curve
++    cases.append({
++        "case_id": "valid_single_curve",
++        "description": "Valid CompoundCurve with single non-empty LineString",
++        "curves": [
++            {"type": "LineString", "coords": [(0.0, 0.0), (1.0, 1.0)]},
++        ],
++        "expect_exception": False,
++        "boundary_family": "valid_nominal"
++    })
++
++    # Valid: two contiguous non-empty curves
++    cases.append({
++        "case_id": "valid_two_contiguous",
++        "description": "Valid CompoundCurve with two contiguous non-empty curves",
++        "curves": [
++            {"type": "LineString", "coords": [(0.0, 0.0), (1.0, 1.0)]},
++            {"type": "LineString", "coords": [(1.0, 1.0), (2.0, 2.0)]},
++        ],
++        "expect_exception": False,
++        "boundary_family": "valid_nominal"
++    })
++
++    # Valid: empty CompoundCurve (no curves at all)
++    cases.append({
++        "case_id": "valid_empty_compound",
++        "description": "Valid empty CompoundCurve (no curves)",
++        "curves": [],
++        "expect_exception": False,
++        "boundary_family": "valid_empty"
++    })
++
++    with open(os.path.join(corpus_dir, "corpus.jsonl"), "w") as f:
++        for case in cases:
++            f.write(json.dumps(case) + "\n")
++
++    print(f"Generated {len(cases)} test cases in {corpus_dir}/corpus.jsonl")
++
++if __name__ == "__main__":
++    main()
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,505 @@
++/**********************************************************************
++ *
++ * GEOS - Geometry Engine Open Source
++ * http://geos.osgeo.org
++ *
++ * BRATA replay harness for CompoundCurve empty-element validation.
++ *
++ * Reads corpus.jsonl, attempts to construct CompoundCurve geometries
++ * with empty SimpleCurve elements, and writes case_results.jsonl.
++ *
++ **********************************************************************/
++
++#include <geos/geom/Coordinate.h>
++#include <geos/geom/CoordinateSequence.h>
++#include <geos/geom/GeometryFactory.h>
++#include <geos/geom/CompoundCurve.h>
++#include <geos/geom/LineString.h>
++#include <geos/geom/CircularString.h>
++#include <geos/geom/SimpleCurve.h>
++#include <geos/util/IllegalArgumentException.h>
++#include <geos/util.h>
++
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <memory>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <unistd.h>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <memory>
++#include <sstream>
++#include <string>
++#include <vector>
++
++using namespace geos::geom;
++
++// ------------------------------------------------------------------
++// Minimal JSON escape helper (writes a quoted, escaped JSON string)
++// ------------------------------------------------------------------
++static std::string
++json_escape(const std::string& s)
++{
++    std::ostringstream oss;
++    oss << '"';
++    for (char c : s) {
++        switch (c) {
++            case '"':  oss << "\\\""; break;
++            case '\\': oss << "\\\\"; break;
++            case '\b': oss << "\\b";  break;
++            case '\f': oss << "\\f";  break;
++            case '\n': oss << "\\n";  break;
++            case '\r': oss << "\\r";  break;
++            case '\t': oss << "\\t";  break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x",
++                                  static_cast<unsigned>(c));
++                    oss << buf;
++                } else {
++                    oss << c;
++                }
++        }
++    }
++    oss << '"';
++    return oss.str();
++}
++
++// ------------------------------------------------------------------
++// Read entire file into string
++// ------------------------------------------------------------------
++static std::string
++read_file(const std::string& path)
++{
++    std::ifstream ifs(path);
++    if (!ifs) {
++        return "";
++    }
++    std::ostringstream oss;
++    oss << ifs.rdbuf();
++    return oss.str();
++}
++
++// ------------------------------------------------------------------
++// Simple JSON value extraction helpers (no full parser needed)
++// ------------------------------------------------------------------
++static std::string
++json_extract_string(const std::string& json, const std::string& key)
++{
++    // Find key": "
++    std::string search = "\"" + key + "\": \"";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) {
++        return "";
++    }
++    pos += search.size();
++    std::string result;
++    while (pos < json.size() && json[pos] != '"') {
++        if (json[pos] == '\\' && pos + 1 < json.size()) {
++            pos++;
++            if (json[pos] == '"') result += '"';
++            else if (json[pos] == '\\') result += '\\';
++            else if (json[pos] == 'n') result += '\n';
++            else if (json[pos] == 't') result += '\t';
++            else { result += '\\'; result += json[pos]; }
++        } else {
++            result += json[pos];
++        }
++        pos++;
++    }
++    return result;
++}
++
++static bool
++json_extract_bool(const std::string& json, const std::string& key)
++{
++    std::string search = "\"" + key + "\": ";
++    auto pos = json.find(search);
++    if (pos == std::string::npos) {
++        // try with true/false
++        search = "\"" + key + "\":true";
++        pos = json.find(search);
++        if (pos != std::string::npos) return true;
++        search = "\"" + key + "\":false";
++        pos = json.find(search);
++        if (pos != std::string::npos) return false;
++        search = "\"" + key + "\": true";
++        pos = json.find(search);
++        if (pos != std::string::npos) return true;
++        search = "\"" + key + "\": false";
++        pos = json.find(search);
++        if (pos != std::string::npos) return false;
++        return false;
++    }
++    pos += search.size();
++    while (pos < json.size() && json[pos] == ' ') pos++;
++    if (pos < json.size() && json[pos] == 't') return true;
++    return false;
++}
++
++static std::string
++json_extract_case_id(const std::string& json)
++{
++    return json_extract_string(json, "case_id");
++}
++
++// ------------------------------------------------------------------
++// Build a SimpleCurve from a curve description JSON object
++// ------------------------------------------------------------------
++static std::unique_ptr<SimpleCurve>
++build_curve(const std::string& curve_json, const GeometryFactory& gf)
++{
++    // Determine type
++    std::string type = json_extract_string(curve_json, "type");
++    bool empty = json_extract_bool(curve_json, "empty");
++
++    if (empty) {
++        // Create empty curve
++        if (type == "CircularString") {
++            return gf.createCircularString(false, false);
++        } else {
++            return gf.createLineString(false, false);
++        }
++    }
++
++    // Parse coordinates from "coords" array
++    // Format: [ [x,y], [x,y], ... ]
++    auto coords_pos = curve_json.find("\"coords\"");
++    if (coords_pos == std::string::npos) {
++        // No coords, return empty
++        if (type == "CircularString") {
++            return gf.createCircularString(false, false);
++        } else {
++            return gf.createLineString(false, false);
++        }
++    }
++
++    // Find the array start
++    auto array_start = curve_json.find('[', coords_pos);
++    if (array_start == std::string::npos) {
++        if (type == "CircularString") {
++            return gf.createCircularString(false, false);
++        } else {
++            return gf.createLineString(false, false);
++        }
++    }
++
++    // Parse coordinates
++    std::vector<CoordinateXY> coords;
++    std::string::size_type i = array_start + 1;
++    while (i < curve_json.size()) {
++        // Skip whitespace and commas
++        while (i < curve_json.size() && (curve_json[i] == ' ' || curve_json[i] == ',' ||
++               curve_json[i] == '\n' || curve_json[i] == '\r' || curve_json[i] == '\t')) {
++            i++;
++        }
++        if (i >= curve_json.size() || curve_json[i] == ']') {
++            break;
++        }
++        if (curve_json[i] == '[') {
++            i++;
++            double x = 0, y = 0;
++            // Parse x
++            while (i < curve_json.size() && (curve_json[i] == ' ' || curve_json[i] == '\n' ||
++                   curve_json[i] == '\r' || curve_json[i] == '\t')) i++;
++            char* end = nullptr;
++            x = std::strtod(curve_json.c_str() + i, &end);
++            if (end) i = end - curve_json.c_str();
++            // Skip comma
++            while (i < curve_json.size() && (curve_json[i] == ' ' || curve_json[i] == ',' ||
++                   curve_json[i] == '\n' || curve_json[i] == '\r' || curve_json[i] == '\t')) i++;
++            y = std::strtod(curve_json.c_str() + i, &end);
++            if (end) i = end - curve_json.c_str();
++            coords.push_back(CoordinateXY(x, y));
++            // Skip to end of this sub-array
++            while (i < curve_json.size() && curve_json[i] != ']') i++;
++            if (i < curve_json.size()) i++; // skip ]
++        } else {
++            break;
++        }
++    auto cs = geos::detail::make_unique<CoordinateSequence>(coords.size(), false, false);
++        if (type == "CircularString") {
++            return gf.createCircularString(false, false);
++        } else {
++            return gf.createLineString(false, false);
++        }
++    }
++
++    auto cs = geos::detail::make_unique<CoordinateSequence>(coords.size(), false, false);
++    for (std::size_t j = 0; j < coords.size(); j++) {
++        cs->setAt(coords[j], j);
++    }
++
++    if (type == "CircularString") {
++        return gf.createCircularString(std::move(cs));
++    } else {
++        return gf.createLineString(std::move(cs));
++    }
++}
++
++// ------------------------------------------------------------------
++// Process a single case
++// ------------------------------------------------------------------
++static std::string
++process_case(const std::string& line, const GeometryFactory& gf)
++{
++    std::string case_id = json_extract_case_id(line);
++    bool expect_exception = json_extract_bool(line, "expect_exception");
++
++    // Extract curves array
++    auto curves_pos = line.find("\"curves\"");
++    if (curves_pos == std::string::npos) {
++        // No curves - empty CompoundCurve
++        std::ostringstream result;
++        result << "{"
++               << "\"case_id\": " << json_escape(case_id) << ", "
++               << "\"ok\": true, "
++               << "\"exit_code\": 0, "
++               << "\"status\": \"pass\", "
++               << "\"exception_type\": null, "
++               << "\"exception_msg\": null, "
++               << "\"serialized_outputs\": {\"num_curves\": 0}"
++               << "}";
++        return result.str();
++    }
++
++    // Find array start
++    auto array_start = line.find('[', curves_pos);
++    if (array_start == std::string::npos) {
++        std::ostringstream result;
++        result << "{"
++               << "\"case_id\": " << json_escape(case_id) << ", "
++               << "\"ok\": false, "
++               << "\"exit_code\": 1, "
++               << "\"status\": \"error\", "
++               << "\"exception_type\": \"ParseError\", "
++               << "\"exception_msg\": \"Could not find curves array\""
++               << "}";
++        return result.str();
++    }
++
++    // Extract individual curve objects
++    std::vector<std::string> curve_jsons;
++    int depth = 0;
++    std::string::size_type start = array_start + 1;
++    std::string::size_type obj_start = std::string::npos;
++    for (std::string::size_type i = start; i < line.size(); i++) {
++        if (line[i] == '{') {
++            if (depth == 0) obj_start = i;
++            depth++;
++        } else if (line[i] == '}') {
++            depth--;
++            if (depth == 0 && obj_start != std::string::npos) {
++                curve_jsons.push_back(line.substr(obj_start, i - obj_start + 1));
++                obj_start = std::string::npos;
++            }
++        } else if (line[i] == ']' && depth == 0) {
++            break;
++        }
++    }
++
++    // Build curves
++    std::vector<std::unique_ptr<SimpleCurve>> curves;
++    bool build_ok = true;
++    std::string build_error;
++
++    for (const auto& cj : curve_jsons) {
++        try {
++            auto curve = build_curve(cj, gf);
++            curves.push_back(std::move(curve));
++        } catch (const std::exception& ex) {
++            build_ok = false;
++            build_error = ex.what();
++            break;
++        }
++    }
++
++    if (!build_ok) {
++        std::ostringstream result;
++        result << "{"
++               << "\"case_id\": " << json_escape(case_id) << ", "
++               << "\"ok\": false, "
++               << "\"exit_code\": 1, "
++               << "\"status\": \"error\", "
++               << "\"exception_type\": \"BuildError\", "
++               << "\"exception_msg\": " << json_escape(build_error)
++               << "}";
++        return result.str();
++    }
++
++    // Attempt to create CompoundCurve
++    bool caught_exception = false;
++    std::string exception_type;
++    std::string exception_msg;
++
++    try {
++        auto cc = gf.createCompoundCurve(std::move(curves));
++        // If we get here, construction succeeded
++        if (expect_exception) {
++            // Expected exception but didn't get one - FAIL
++            std::ostringstream result;
++            result << "{"
++                   << "\"case_id\": " << json_escape(case_id) << ", "
++                   << "\"ok\": false, "
++                   << "\"exit_code\": 1, "
++                   << "\"status\": \"fail\", "
++                   << "\"exception_type\": null, "
++                   << "\"exception_msg\": null, "
++                   << "\"serialized_outputs\": {"
++                   << "\"num_curves\": " << cc->getNumCurves() << ", "
++                   << "\"num_points\": " << cc->getNumPoints()
++                   << "}"
++                   << "}";
++            return result.str();
++        } else {
++            // Success as expected - PASS
++            std::ostringstream result;
++            result << "{"
++                   << "\"case_id\": " << json_escape(case_id) << ", "
++                   << "\"ok\": true, "
++                   << "\"exit_code\": 0, "
++                   << "\"status\": \"pass\", "
++                   << "\"exception_type\": null, "
++                   << "\"exception_msg\": null, "
++                   << "\"serialized_outputs\": {"
++                   << "\"num_curves\": " << cc->getNumCurves() << ", "
++                   << "\"num_points\": " << cc->getNumPoints()
++                   << "}"
++                   << "}";
++            return result.str();
++        }
++    } catch (const geos::util::IllegalArgumentException& ex) {
++        caught_exception = true;
++        exception_type = "IllegalArgumentException";
++        exception_msg = ex.what();
++    } catch (const std::exception& ex) {
++        caught_exception = true;
++        exception_type = "std::exception";
++        exception_msg = ex.what();
++    }
++
++    if (caught_exception) {
++        if (expect_exception) {
++            // Expected exception caught - PASS
++            std::ostringstream result;
++            result << "{"
++                   << "\"case_id\": " << json_escape(case_id) << ", "
++                   << "\"ok\": true, "
++                   << "\"exit_code\": 0, "
++                   << "\"status\": \"pass\", "
++                   << "\"exception_type\": " << json_escape(exception_type) << ", "
++                   << "\"exception_msg\": " << json_escape(exception_msg)
++                   << "}";
++            return result.str();
++        } else {
++            // Unexpected exception - FAIL
++            std::ostringstream result;
++            result << "{"
++                   << "\"case_id\": " << json_escape(case_id) << ", "
++                   << "\"ok\": false, "
++                   << "\"exit_code\": 1, "
++                   << "\"status\": \"fail\", "
++                   << "\"exception_type\": " << json_escape(exception_type) << ", "
++                   << "\"exception_msg\": " << json_escape(exception_msg)
++                   << "}";
++            return result.str();
++        }
++    }
++
++    // Should not reach here
++    std::ostringstream result;
++    result << "{"
++           << "\"case_id\": " << json_escape(case_id) << ", "
++           << "\"ok\": false, "
++           << "\"exit_code\": 1, "
++           << "\"status\": \"error\", "
++           << "\"exception_type\": \"InternalError\", "
++           << "\"exception_msg\": \"Unreachable code reached\""
++           << "}";
++    return result.str();
++}
++
++// ------------------------------------------------------------------
++// Main
++// ------------------------------------------------------------------
++int
++main(int argc, char* argv[])
++{
++    // Determine paths
++    std::string repo_root;
++    if (argc > 1) {
++        repo_root = argv[1];
++    } else {
++        // Try to find repo root from cwd
++        char* cwd = getcwd(nullptr, 0);
++        if (cwd) {
++            repo_root = cwd;
++            std::free(cwd);
++        } else {
++            repo_root = ".";
++        }
++    }
++
++    std::string corpus_path = repo_root + "/brata_corpus/corpus.jsonl";
++    std::string results_path = repo_root + "/brata_results/case_results.jsonl";
++
++    // Read corpus
++    std::string corpus_content = read_file(corpus_path);
++    if (corpus_content.empty()) {
++        std::cerr << "ERROR: Could not read corpus from " << corpus_path << std::endl;
++        return 1;
++    }
++
++    // Create results directory
++    std::string results_dir = repo_root + "/brata_results";
++    // Use mkdir via system call (portable enough)
++    std::string mkdir_cmd = "mkdir -p " + results_dir;
++    std::system(mkdir_cmd.c_str());
++
++    // Create GeometryFactory
++    auto gf = GeometryFactory::create();
++
++    // Process each line
++    std::ofstream ofs(results_path);
++    if (!ofs) {
++        std::cerr << "ERROR: Could not open results file: " << results_path << std::endl;
++        return 1;
++    }
++
++    std::istringstream corpus_stream(corpus_content);
++    std::string line;
++    int case_count = 0;
++    while (std::getline(corpus_stream, line)) {
++        // Skip empty lines
++        if (line.empty() || line[0] == '\n' || line[0] == '\r') {
++            continue;
++        }
++        // Trim whitespace
++        auto start_pos = line.find_first_not_of(" \t\r\n");
++        if (start_pos == std::string::npos) continue;
++        if (start_pos > 0) line = line.substr(start_pos);
++
++        std::string result = process_case(line, *gf);
++        ofs << result << "\n";
++        case_count++;
++    }
++
++    ofs.close();
++
++    if (case_count == 0) {
++        std::cerr << "ERROR: No cases processed from corpus" << std::endl;
++        return 1;
++    }
++
++    std::cout << "Processed " << case_count << " cases, results written to "
++              << results_path << std::endl;
++    return 0;
++}

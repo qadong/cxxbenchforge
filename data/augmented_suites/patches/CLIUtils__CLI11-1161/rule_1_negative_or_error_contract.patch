@@ -1,0 +1,299 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,74 @@
++#!/usr/bin/env python3
++"""Generate corpus for BRATA help footer/flag duplication harness.
++
++Each line format: case_id|num_groups|footer_text|help_flag_text
++
++Boundary families targeted:
++- 0, 1, 2, 3, 5, 8 option groups (boundary: 0, 1, multiple)
++- Empty footer (boundary: no footer)
++- Normal footer text (no 'x' to avoid false positives with mutant detection)
++- Custom help flag formats
++"""
++import os
++
++CORPUS_DIR = "brata_corpus"
++CORPUS_FILE = os.path.join(CORPUS_DIR, "corpus.jsonl")
++
++cases = []
++
++# Case 0: No option groups, with footer (baseline)
++cases.append(("case_0", 0, "Report bugs to bugs@example.com", "-h,--help"))
++
++# Case 1: Single option group, with footer (edge: 1 group)
++cases.append(("case_1", 1, "Report bugs to bugs@example.com", "-h,--help"))
++
++# Case 2: Two option groups, with footer (the original issue)
++cases.append(("case_2", 2, "Report bugs to bugs@example.com", "-h,--help"))
++
++# Case 3: Three option groups, with footer
++cases.append(("case_3", 3, "Report bugs to bugs@example.com", "-h,--help"))
++
++# Case 4: Five option groups, with footer (stress test)
++cases.append(("case_4", 5, "Report bugs to bugs@example.com", "-h,--help"))
++
++# Case 5: No option groups, no footer (baseline)
++cases.append(("case_5", 0, "", "-h,--help"))
++
++# Case 6: Two option groups, no footer
++cases.append(("case_6", 2, "", "-h,--help"))
++
++# Case 7: Two option groups, with custom footer text (no 'x')
++cases.append(("case_7", 2, "This is the footer", "-h,--help"))
++
++# Case 8: Two option groups, with unique footer marker (no 'x')
++cases.append(("case_8", 2, "UNIQUE_FOOTER_MARKER_12345", "-h,--help"))
++
++# Case 9: Two option groups, with custom help flag
++cases.append(("case_9", 2, "Report bugs to bugs@example.com", "-?,--help"))
++
++# Case 10: Single option group, custom help flag
++cases.append(("case_10", 1, "Report bugs to bugs@example.com", "-H,--halp"))
++
++# Case 11: No option groups, custom help flag
++cases.append(("case_11", 0, "Report bugs to bugs@example.com", "-H,--halp"))
++
++# Case 12: Three option groups, custom help flag, custom footer
++cases.append(("case_12", 3, "Custom footer text here", "-?,--halp"))
++
++# Case 13: Empty footer, custom help flag, multiple groups
++cases.append(("case_13", 2, "", "-?,--help"))
++
++# Case 14: Footer with special characters (no 'x')
++cases.append(("case_14", 2, "Footer with $pecial chars!", "-h,--help"))
++
++# Case 15: Many groups (8) with footer
++cases.append(("case_15", 8, "Report bugs to bugs@example.com", "-h,--help"))
++
++# Write corpus
++os.makedirs(CORPUS_DIR, exist_ok=True)
++with open(CORPUS_FILE, "w") as f:
++    for case_id, num_groups, footer_text, help_flag in cases:
++        line = f"{case_id}|{num_groups}|{footer_text}|{help_flag}"
++        f.write(line + "\n")
++
++print(f"Generated {len(cases)} cases to {CORPUS_FILE}")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,219 @@
++// BRATA harness for semantic differential evaluation of help footer/flag duplication
++// Tests that footer and help flag appear exactly once in help output even with option groups
++#include "CLI/CLI.hpp"
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <vector>
++#include <cstdlib>
++
++// Simple JSON string escape
++std::string json_escape(const std::string &s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default: out += c;
++        }
++    }
++    return out;
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    std::string serialized_outputs;
++};
++
++std::string make_result_json(const CaseResult &cr) {
++    std::string json = "{";
++    json += "\"case_id\":\"" + json_escape(cr.case_id) + "\",";
++    json += std::string("\"ok\":") + (cr.ok ? "true" : "false") + ",";
++    json += "\"exit_code\":" + std::to_string(cr.exit_code) + ",";
++    json += "\"status\":\"" + json_escape(cr.status) + "\",";
++    json += "\"serialized_outputs\":" + cr.serialized_outputs;
++    json += "}";
++    return json;
++}
++
++// Count occurrences of substring in string
++size_t count_occurrences(const std::string &haystack, const std::string &needle) {
++    size_t count = 0;
++    size_t pos = 0;
++    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
++        ++count;
++        pos += needle.size();
++    }
++    return count;
++}
++
++int main(int argc, char **argv) {
++    if (argc < 2) {
++        std::cerr << "Usage: " << argv[0] << " <corpus_file>" << std::endl;
++        return 1;
++    }
++
++    std::string corpus_path = argv[1];
++    std::ifstream corpus_file(corpus_path);
++    if (!corpus_file.is_open()) {
++        std::cerr << "Cannot open corpus: " << corpus_path << std::endl;
++        return 1;
++    }
++
++    std::vector<CaseResult> results;
++    std::string line;
++
++    while (std::getline(corpus_file, line)) {
++        if (line.empty()) continue;
++
++        // Parse the corpus line - format: case_id|num_groups|footer_text|help_flag_text
++        std::string case_id, footer_text, help_flag_text;
++        int num_groups = 0;
++
++        size_t pos1 = line.find('|');
++        if (pos1 == std::string::npos) continue;
++        case_id = line.substr(0, pos1);
++
++        size_t pos2 = line.find('|', pos1 + 1);
++        if (pos2 == std::string::npos) continue;
++        num_groups = std::stoi(line.substr(pos1 + 1, pos2 - pos1 - 1));
++
++        size_t pos3 = line.find('|', pos2 + 1);
++        if (pos3 == std::string::npos) continue;
++        footer_text = line.substr(pos2 + 1, pos3 - pos2 - 1);
++
++        help_flag_text = line.substr(pos3 + 1);
++
++        CaseResult cr;
++        cr.case_id = case_id;
++
++        try {
++            CLI::App app{"TestApp"};
++
++            // Set footer if non-empty
++            if (!footer_text.empty()) {
++                app.footer(footer_text);
++            }
++
++            // Set custom help flag if non-empty
++            if (!help_flag_text.empty()) {
++                app.set_help_flag(help_flag_text, "Print help and exit");
++            }
++
++            // Add option groups
++            for (int i = 0; i < num_groups; ++i) {
++                std::string group_name = "group-" + std::to_string(i);
++                app.add_option_group(group_name, "");
++            }
++
++            // Get help string
++            std::string help_str = app.help();
++
++            // Count footer occurrences
++            size_t footer_count = 0;
++            if (!footer_text.empty()) {
++                footer_count = count_occurrences(help_str, footer_text);
++            }
++
++            // Count help flag occurrences - search for the short flag name followed by comma
++            std::string help_flag_search;
++            if (!help_flag_text.empty()) {
++                size_t comma_pos = help_flag_text.find(',');
++                if (comma_pos != std::string::npos) {
++                    help_flag_search = help_flag_text.substr(0, comma_pos) + ",";
++                } else {
++                    help_flag_search = help_flag_text;
++                }
++            } else {
++                help_flag_search = "-h,";
++            }
++            size_t help_flag_count = count_occurrences(help_str, help_flag_search);
++
++            // Check for unexpected footer text from option groups.
++            // The mutant (rule_1) sets footer_="x" on each option group.
++            // After streamOutAsParagraph, footer "x" becomes "x \n".
++            // We check for "\nx " which indicates a standalone "x" footer.
++            bool has_extra_footer = false;
++            if (num_groups > 0) {
++                size_t x_pos = help_str.find("\nx ");
++                if (x_pos != std::string::npos) {
++                    has_extra_footer = true;
++                }
++            }
++
++            // Build serialized outputs with all semantic fields
++            std::string serialized = "{";
++            serialized += "\"footer_count\":" + std::to_string(footer_count) + ",";
++            serialized += "\"help_flag_count\":" + std::to_string(help_flag_count) + ",";
++            serialized += std::string("\"has_extra_footer\":") + (has_extra_footer ? "true" : "false") + ",";
++            serialized += "\"help_length\":" + std::to_string(help_str.size());
++            serialized += "}";
++
++            cr.serialized_outputs = serialized;
++
++            // Determine pass/fail based on invariants:
++            // 1. Footer should appear exactly once (if set)
++            // 2. Help flag should appear exactly once
++            // 3. No extra footer text from option groups
++            bool footer_ok = (footer_text.empty()) || (footer_count == 1);
++            bool help_flag_ok = (help_flag_count == 1);
++            bool no_extra_footer = !has_extra_footer;
++
++            if (footer_ok && help_flag_ok && no_extra_footer) {
++                cr.ok = true;
++                cr.exit_code = 0;
++                cr.status = "pass";
++            } else {
++                cr.ok = false;
++                cr.exit_code = 1;
++                cr.status = "fail";
++            }
++
++        } catch (const std::exception &e) {
++            cr.ok = false;
++            cr.exit_code = 1;
++            cr.status = "error";
++            std::string serialized = "{";
++            serialized += "\"exception\":\"" + json_escape(e.what()) + "\"";
++            serialized += "}";
++            cr.serialized_outputs = serialized;
++        }
++
++        results.push_back(cr);
++    }
++
++    // Write results - ALWAYS write the file even if there are failures
++    std::string results_path = "brata_results/case_results.jsonl";
++    std::ofstream results_file(results_path);
++    if (!results_file.is_open()) {
++        std::cerr << "Cannot write results: " << results_path << std::endl;
++        return 1;
++    }
++
++    for (const auto &r : results) {
++        results_file << make_result_json(r) << "\n";
++    }
++
++    results_file.close();
++
++    // Report summary
++    size_t passed = 0, failed = 0, errored = 0;
++    for (const auto &r : results) {
++        if (r.status == "pass") ++passed;
++        else if (r.status == "fail") ++failed;
++        else ++errored;
++    }
++
++    std::cout << "Results: " << passed << " passed, " << failed << " failed, " << errored << " error(s)" << std::endl;
++
++    // Always return 0 so the framework can read the results file
++    return 0;
++}

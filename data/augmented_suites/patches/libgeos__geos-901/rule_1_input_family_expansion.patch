@@ -1,0 +1,855 @@
+--- a/tests/brata_gen_corpus.py
++++ b/tests/brata_gen_corpus.py
+@@ -0,0 +1,275 @@
++#!/usr/bin/env python3
++"""Generate a corpus of MULTIPOINT WKT strings for semantic differential evaluation.
++
++Covers all ordinate type combinations (XY, XYZ, XYM, XYZM) in both
++parenthesized and non-parenthesized forms, plus boundary cases.
++"""
++import json
++import os
++
++def make_nonparen(prefix, points):
++    """Non-parenthesized form: MULTIPOINT [PREFIX] (x y [z [m]], ...)"""
++    pts_str = ", ".join(" ".join(str(v) for v in p) for p in points)
++    if prefix:
++        return f"MULTIPOINT {prefix} ({pts_str})"
++    return f"MULTIPOINT ({pts_str})"
++
++def make_paren(prefix, points):
++    """Parenthesized form: MULTIPOINT [PREFIX] ((x y [z [m]]), ...)"""
++    pts_str = ", ".join("(" + " ".join(str(v) for v in p) + ")" for p in points)
++    if prefix:
++        return f"MULTIPOINT {prefix} ({pts_str})"
++    return f"MULTIPOINT ({pts_str})"
++
++def make_empty(prefix):
++    if prefix:
++        return f"MULTIPOINT {prefix} EMPTY"
++    return "MULTIPOINT EMPTY"
++
++def expected_has_z(prefix):
++    return prefix is not None and "Z" in prefix
++
++def expected_has_m(prefix):
++    return prefix is not None and "M" in prefix
++
++def make_case(case_id, wkt, expected_has_z, expected_has_m, boundary_family):
++    return {
++        "case_id": case_id,
++        "wkt": wkt,
++        "expected_has_z": expected_has_z,
++        "expected_has_m": expected_has_m,
++        "boundary_family": boundary_family
++    }
++
++cases = []
++case_idx = 0
++
++# Ordinate type prefixes
++prefixes = [None, "Z", "M", "ZM"]
++
++# --- Nominal cases: 2-point MULTIPOINT ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(0, 0, 4, 3), (1, 2, 4, 5)]
++    elif has_z:
++        pts = [(0, 0, 4), (1, 2, 4)]
++    elif has_m:
++        pts = [(0, 0, 3), (1, 2, 5)]
++    else:
++        pts = [(0, 0), (1, 2)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "two_point_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "two_point_paren"))
++    case_idx += 1
++
++# --- Single-point MULTIPOINT ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(5, 10, 2, 7)]
++    elif has_z:
++        pts = [(5, 10, 2)]
++    elif has_m:
++        pts = [(5, 10, 7)]
++    else:
++        pts = [(5, 10)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "single_point_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "single_point_paren"))
++    case_idx += 1
++
++# --- Three-point MULTIPOINT ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(0, 0, 1, 2), (3, 4, 5, 6), (7, 8, 9, 10)]
++    elif has_z:
++        pts = [(0, 0, 1), (3, 4, 5), (7, 8, 9)]
++    elif has_m:
++        pts = [(0, 0, 2), (3, 4, 6), (7, 8, 10)]
++    else:
++        pts = [(0, 0), (3, 4), (7, 8)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "three_point_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "three_point_paren"))
++    case_idx += 1
++
++# --- Empty MULTIPOINT ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++    cases.append(make_case(f"case_{case_idx}", make_empty(prefix), has_z, has_m, "empty"))
++    case_idx += 1
++
++# --- Boundary: negative coordinates ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(-10, -20, -1, -2), (30, 40, -3, -4)]
++    elif has_z:
++        pts = [(-10, -20, -1), (30, 40, -3)]
++    elif has_m:
++        pts = [(-10, -20, -2), (30, 40, -4)]
++    else:
++        pts = [(-10, -20), (30, 40)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "negative_coords_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "negative_coords_paren"))
++    case_idx += 1
++
++# --- Boundary: zero coordinates ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(0, 0, 0, 0), (0, 0, 0, 0)]
++    elif has_z:
++        pts = [(0, 0, 0), (0, 0, 0)]
++    elif has_m:
++        pts = [(0, 0, 0), (0, 0, 0)]
++    else:
++        pts = [(0, 0), (0, 0)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "zero_coords_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "zero_coords_paren"))
++    case_idx += 1
++
++# --- Boundary: large coordinate values ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(1e6, 2e6, 3e6, 4e6), (5e6, 6e6, 7e6, 8e6)]
++    elif has_z:
++        pts = [(1e6, 2e6, 3e6), (5e6, 6e6, 7e6)]
++    elif has_m:
++        pts = [(1e6, 2e6, 4e6), (5e6, 6e6, 8e6)]
++    else:
++        pts = [(1e6, 2e6), (5e6, 6e6)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "large_coords_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "large_coords_paren"))
++    case_idx += 1
++
++# --- Boundary: same Z, different M (tests M preservation specifically) ---
++for prefix in ["ZM"]:
++    pts = [(0, 0, 4, 3), (1, 2, 4, 5), (3, 4, 4, 7)]
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), True, True, "same_z_diff_m_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), True, True, "same_z_diff_m_paren"))
++    case_idx += 1
++
++# --- Boundary: same M, different Z (tests Z preservation specifically) ---
++for prefix in ["ZM"]:
++    pts = [(0, 0, 1, 5), (1, 2, 3, 5), (3, 4, 5, 5)]
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), True, True, "diff_z_same_m_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), True, True, "diff_z_same_m_paren"))
++    case_idx += 1
++
++# --- Boundary: repeated coordinate values ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(1, 1, 1, 1), (1, 1, 1, 1)]
++    elif has_z:
++        pts = [(1, 1, 1), (1, 1, 1)]
++    elif has_m:
++        pts = [(1, 1, 1), (1, 1, 1)]
++    else:
++        pts = [(1, 1), (1, 1)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "repeated_coords_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "repeated_coords_paren"))
++    case_idx += 1
++
++# --- Boundary: MULTIPOINT with EMPTY points mixed with real points (parenthesized form only) ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts_str = "(EMPTY, (0 0 4 3), (1 2 4 5))"
++    elif has_z:
++        pts_str = "(EMPTY, (0 0 4), (1 2 4))"
++    elif has_m:
++        pts_str = "(EMPTY, (0 0 3), (1 2 5))"
++    else:
++        pts_str = "(EMPTY, (0 0), (1 2))"
++
++    if prefix:
++        wkt = f"MULTIPOINT {prefix} {pts_str}"
++    else:
++        wkt = f"MULTIPOINT {pts_str}"
++
++    cases.append(make_case(f"case_{case_idx}", wkt, has_z, has_m, "mixed_empty_paren"))
++    case_idx += 1
++
++# --- Boundary: MULTIPOINT with NaN Z or M values ---
++wkt = "MULTIPOINT ZM (0 0 nan 3, 1 2 nan 5)"
++cases.append(make_case(f"case_{case_idx}", wkt, True, True, "nan_z_valid_m_nonparen"))
++case_idx += 1
++
++wkt = "MULTIPOINT ZM (0 0 4 nan, 1 2 4 nan)"
++cases.append(make_case(f"case_{case_idx}", wkt, True, True, "valid_z_nan_m_nonparen"))
++case_idx += 1
++
++# --- The exact issue example ---
++cases.append(make_case(f"case_{case_idx}", "MULTIPOINT ZM (0 0 4 3, 1 2 4 5)", True, True, "issue_example_nonparen"))
++case_idx += 1
++cases.append(make_case(f"case_{case_idx}", "MULTIPOINT ZM ((0 0 4 3), (1 2 4 5))", True, True, "issue_example_paren"))
++case_idx += 1
++
++# --- Additional ZM non-parenthesized cases with distinct M values ---
++# These are the KEY cases for detecting the mutant
++cases.append(make_case(f"case_{case_idx}", "MULTIPOINT ZM (10 20 30 40, 50 60 70 80)", True, True, "zm_distinct_nonparen"))
++case_idx += 1
++cases.append(make_case(f"case_{case_idx}", "MULTIPOINT ZM (1 2 3 4)", True, True, "zm_single_nonparen"))
++case_idx += 1
++cases.append(make_case(f"case_{case_idx}", "MULTIPOINT ZM (1 2 3 4, 5 6 7 8, 9 10 11 12)", True, True, "zm_three_nonparen"))
++case_idx += 1
++
++# --- M-only non-parenthesized cases ---
++cases.append(make_case(f"case_{case_idx}", "MULTIPOINT M (1 2 3, 4 5 6)", False, True, "m_only_nonparen"))
++case_idx += 1
++cases.append(make_case(f"case_{case_idx}", "MULTIPOINT M (1 2 3)", False, True, "m_only_single_nonparen"))
++case_idx += 1
++
++# --- Malformed inputs that should throw ParseException ---
++malformed_cases = [
++    ("MULTIPOINT ZM (0 0 4, 1 2 4 5)", "mixed_dim_nonparen"),
++    ("MULTIPOINT Z (0 0 4 3, 1 2 4 5)", "extra_dim_nonparen"),
++    ("MULTIPOINT M (0 0 4 3, 1 2 4 5)", "extra_dim_m_nonparen"),
++]
++
++for wkt, fam in malformed_cases:
++    cases.append(make_case(f"case_{case_idx}", wkt, None, None, f"malformed_{fam}"))
++    case_idx += 1
++
++# Write corpus
++os.makedirs("/home/geos/brata_corpus", exist_ok=True)
++with open("/home/geos/brata_corpus/corpus.jsonl", "w") as f:
++    for c in cases:
++        f.write(json.dumps(c) + "\n")
++
++print(f"Generated {len(cases)} corpus cases")
+--- a/tests/brata_harness.cpp
++++ b/tests/brata_harness.cpp
+@@ -0,0 +1,308 @@
++/**
++ * BRATA Harness for MULTIPOINT ZM WKT round-trip semantic differential evaluation.
++ *
++ * Reads corpus.jsonl, parses each WKT MULTIPOINT string, checks hasZ()/hasM()
++ * and round-trips through WKTWriter, then writes case_results.jsonl.
++ *
++ * Uses only public GEOS C++ API available in the base image.
++ */
++#include <geos/io/WKTReader.h>
++#include <geos/io/WKTWriter.h>
++#include <geos/geom/Geometry.h>
++#include <geos/geom/Point.h>
++#include <geos/geom/MultiPoint.h>
++#include <geos/geom/CoordinateSequence.h>
++#include <geos/geom/PrecisionModel.h>
++#include <geos/geom/GeometryFactory.h>
++#include <geos/io/ParseException.h>
++#include <geos/util/GEOSException.h>
++
++#include <iostream>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <memory>
++#include <vector>
++#include <cstring>
++#include <cmath>
++#include <cctype>
++#include <algorithm>
++
++// Simple JSON string escape
++static std::string json_escape(const std::string& s) {
++    std::string out;
++    out.reserve(s.size() + 2);
++    for (char c : s) {
++        switch (c) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    out += buf;
++                } else {
++                    out += c;
++                }
++        }
++    }
++    return out;
++}
++
++// Write a JSON string value
++static void write_json_string(std::ostream& os, const std::string& s) {
++    os << '"' << json_escape(s) << '"';
++}
++
++// Write a JSON boolean
++static void write_json_bool(std::ostream& os, bool v) {
++    os << (v ? "true" : "false");
++}
++
++struct CaseResult {
++    std::string case_id;
++    bool ok;
++    int exit_code;
++    std::string status;
++    bool hasZ;
++    bool hasM;
++    int num_points;
++    int coord_dim;
++    std::string wkt_output;
++    bool wkt_has_ZM;
++    bool wkt_has_Z_only;
++    bool wkt_has_M_only;
++    double first_z;
++    double first_m;
++    std::string exception_type;
++    std::string exception_msg;
++};
++
++static void write_result(std::ostream& os, const CaseResult& r) {
++    os << "{";
++    os << "\"case_id\":"; write_json_string(os, r.case_id); os << ",";
++    os << "\"ok\":"; write_json_bool(os, r.ok); os << ",";
++    os << "\"exit_code\":" << r.exit_code << ",";
++    os << "\"status\":"; write_json_string(os, r.status); os << ",";
++    os << "\"hasZ\":"; write_json_bool(os, r.hasZ); os << ",";
++    os << "\"hasM\":"; write_json_bool(os, r.hasM); os << ",";
++    os << "\"num_points\":" << r.num_points << ",";
++    os << "\"coord_dim\":" << r.coord_dim << ",";
++    os << "\"wkt_output\":"; write_json_string(os, r.wkt_output); os << ",";
++    os << "\"wkt_has_ZM\":"; write_json_bool(os, r.wkt_has_ZM); os << ",";
++    os << "\"wkt_has_Z_only\":"; write_json_bool(os, r.wkt_has_Z_only); os << ",";
++    os << "\"wkt_has_M_only\":"; write_json_bool(os, r.wkt_has_M_only); os << ",";
++    os << "\"first_z\":" << r.first_z << ",";
++    os << "\"first_m\":" << r.first_m << ",";
++    os << "\"exception_type\":"; write_json_string(os, r.exception_type); os << ",";
++    os << "\"exception_msg\":"; write_json_string(os, r.exception_msg);
++    os << "}\n";
++}
++
++// Trim whitespace from both ends
++static std::string trim(const std::string& s) {
++    size_t start = 0;
++    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n'))
++        start++;
++    if (start == s.size()) return "";
++    size_t end = s.size() - 1;
++    while (end > start && (s[end] == ' ' || s[end] == '\t' || s[end] == '\r' || s[end] == '\n'))
++        end--;
++    return s.substr(start, end - start + 1);
++}
++
++int main() {
++    std::ifstream corpus("/home/geos/brata_corpus/corpus.jsonl");
++    if (!corpus.is_open()) {
++        std::cerr << "ERROR: Could not open corpus file" << std::endl;
++        return 1;
++    }
++
++    std::ofstream results("/home/geos/brata_results/case_results.jsonl");
++    if (!results.is_open()) {
++        std::cerr << "ERROR: Could not open results file" << std::endl;
++        return 1;
++    }
++
++    // Create shared factory and reader/writer
++    geos::geom::PrecisionModel pm(1.0);
++    auto gf = geos::geom::GeometryFactory::create(&pm);
++    geos::io::WKTReader reader(gf.get());
++    geos::io::WKTWriter writer;
++    writer.setOutputDimension(4);
++    writer.setTrim(true);
++
++    std::string line;
++    int line_num = 0;
++    int pass_count = 0;
++    int fail_count = 0;
++    int error_count = 0;
++
++    while (std::getline(corpus, line)) {
++        line = trim(line);
++        if (line.empty()) continue;
++
++        line_num++;
++
++        // Simple JSON parsing: extract case_id and wkt
++        std::string case_id = "unknown";
++        std::string wkt = "";
++
++        auto cid_pos = line.find("\"case_id\"");
++        if (cid_pos != std::string::npos) {
++            auto colon_pos = line.find(':', cid_pos + 9);
++            if (colon_pos != std::string::npos) {
++                auto start_q = line.find('"', colon_pos + 1);
++                if (start_q != std::string::npos) {
++                    auto end_q = line.find('"', start_q + 1);
++                    if (end_q != std::string::npos) {
++                        case_id = line.substr(start_q + 1, end_q - start_q - 1);
++                    }
++                }
++            }
++        }
++
++        auto wkt_pos = line.find("\"wkt\"");
++        if (wkt_pos != std::string::npos) {
++            auto colon_pos = line.find(':', wkt_pos + 5);
++            if (colon_pos != std::string::npos) {
++                auto start_q = line.find('"', colon_pos + 1);
++                if (start_q != std::string::npos) {
++                    auto end_q = start_q + 1;
++                    while (end_q < line.size()) {
++                        if (line[end_q] == '\\') {
++                            end_q += 2;
++                        } else if (line[end_q] == '"') {
++                            break;
++                        } else {
++                            end_q++;
++                        }
++                    }
++                    if (end_q < line.size()) {
++                        wkt = line.substr(start_q + 1, end_q - start_q - 1);
++                        std::string unescaped;
++                        for (size_t i = 0; i < wkt.size(); i++) {
++                            if (wkt[i] == '\\' && i + 1 < wkt.size()) {
++                                switch (wkt[i+1]) {
++                                    case '"': unescaped += '"'; i++; break;
++                                    case '\\': unescaped += '\\'; i++; break;
++                                    case 'n': unescaped += '\n'; i++; break;
++                                    case 't': unescaped += '\t'; i++; break;
++                                    default: unescaped += wkt[i];
++                                }
++                            } else {
++                                unescaped += wkt[i];
++                            }
++                        }
++                        wkt = unescaped;
++                    }
++                }
++            }
++        }
++
++        CaseResult result;
++        result.case_id = case_id;
++        result.exit_code = 0;
++        result.hasZ = false;
++        result.hasM = false;
++        result.num_points = 0;
++        result.coord_dim = 0;
++        result.wkt_output = "";
++        result.wkt_has_ZM = false;
++        result.wkt_has_Z_only = false;
++        result.wkt_has_M_only = false;
++        result.first_z = 0.0;
++        result.first_m = 0.0;
++        result.exception_type = "";
++        result.exception_msg = "";
++
++        try {
++            auto geom = reader.read(wkt);
++            result.hasZ = geom->hasZ();
++            result.hasM = geom->hasM();
++            result.num_points = static_cast<int>(geom->getNumPoints());
++            result.coord_dim = geom->getCoordinateDimension();
++
++            // Get first point's Z and M from the geometry's coordinate sequence
++            auto coords = geom->getCoordinates();
++            if (coords && coords->getSize() > 0) {
++                result.first_z = coords->getOrdinate(0, geos::geom::CoordinateSequence::Z);
++                result.first_m = coords->getOrdinate(0, geos::geom::CoordinateSequence::M);
++            }
++
++            // Round-trip through WKTWriter
++            std::string wkt_out = writer.write(geom.get());
++            result.wkt_output = wkt_out;
++
++            // Analyze WKT output for dimension keywords
++            // Look for "ZM", " Z ", " M " patterns in the WKT
++            std::string upper = wkt_out;
++            for (auto& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
++            
++            // Check for ZM keyword (e.g., "MULTIPOINT ZM (...)")
++            result.wkt_has_ZM = (upper.find(" ZM ") != std::string::npos) || 
++                                (upper.find("MULTIPOINT ZM") != std::string::npos) ||
++                                (upper.find("MULTIPOINTZM") != std::string::npos);
++            
++            // Check for Z-only keyword (e.g., "MULTIPOINT Z (...)")
++            result.wkt_has_Z_only = !result.wkt_has_ZM && (
++                (upper.find(" Z ") != std::string::npos && upper.find(" ZM ") == std::string::npos) ||
++                (upper.find("MULTIPOINT Z ") != std::string::npos) ||
++                (upper.find("MULTIPOINTZ ") != std::string::npos));
++            
++            // Check for M-only keyword (e.g., "MULTIPOINT M (...)")
++            result.wkt_has_M_only = !result.wkt_has_ZM && (
++                (upper.find(" M ") != std::string::npos) ||
++                (upper.find("MULTIPOINT M ") != std::string::npos) ||
++                (upper.find("MULTIPOINTM ") != std::string::npos));
++
++            result.ok = true;
++            result.status = "pass";
++            result.exit_code = 0;
++            pass_count++;
++
++        } catch (const geos::io::ParseException& e) {
++            result.ok = false;
++            result.status = "fail";
++            result.exit_code = 1;
++            result.exception_type = "ParseException";
++            result.exception_msg = e.what();
++            fail_count++;
++        } catch (const geos::util::GEOSException& e) {
++            result.ok = false;
++            result.status = "error";
++            result.exit_code = 1;
++            result.exception_type = "GEOSException";
++            result.exception_msg = e.what();
++            error_count++;
++        } catch (const std::exception& e) {
++            result.ok = false;
++            result.status = "error";
++            result.exit_code = 1;
++            result.exception_type = "Exception";
++            result.exception_msg = e.what();
++            error_count++;
++        } catch (...) {
++            result.ok = false;
++            result.status = "error";
++            result.exit_code = 1;
++            result.exception_type = "Unknown";
++            result.exception_msg = "unknown exception";
++            error_count++;
++        }
++        write_result(results, result);
++    }
++
++    results.close();
++    corpus.close();
++
++    std::cerr << "Processed " << line_num << " cases: "
++              << pass_count << " pass, "
++              << fail_count << " fail, "
++              << error_count << " error" << std::endl;
++
++    return 0;
++}
+--- a/tests/unit/brata_gen_corpus.py
++++ b/tests/unit/brata_gen_corpus.py
+@@ -0,0 +1,263 @@
++#!/usr/bin/env python3
++"""Generate a corpus of MULTIPOINT WKT strings for semantic differential evaluation.
++
++Covers all ordinate type combinations (XY, XYZ, XYM, XYZM) in both
++parenthesized and non-parenthesized forms, plus boundary cases.
++"""
++import json
++import os
++
++def make_nonparen(prefix, points):
++    """Non-parenthesized form: MULTIPOINT [PREFIX] (x y [z [m]], ...)"""
++    pts_str = ", ".join(" ".join(str(v) for v in p) for p in points)
++    if prefix:
++        return f"MULTIPOINT {prefix} ({pts_str})"
++    return f"MULTIPOINT ({pts_str})"
++
++def make_paren(prefix, points):
++    """Parenthesized form: MULTIPOINT [PREFIX] ((x y [z [m]]), ...)"""
++    pts_str = ", ".join("(" + " ".join(str(v) for v in p) + ")" for p in points)
++    if prefix:
++        return f"MULTIPOINT {prefix} ({pts_str})"
++    return f"MULTIPOINT ({pts_str})"
++
++def make_empty(prefix):
++    if prefix:
++        return f"MULTIPOINT {prefix} EMPTY"
++    return "MULTIPOINT EMPTY"
++
++def expected_has_z(prefix):
++    return prefix is not None and "Z" in prefix
++
++def expected_has_m(prefix):
++    return prefix is not None and "M" in prefix
++
++def make_case(case_id, wkt, expected_has_z, expected_has_m, boundary_family):
++    return {
++        "case_id": case_id,
++        "wkt": wkt,
++        "expected_has_z": expected_has_z,
++        "expected_has_m": expected_has_m,
++        "boundary_family": boundary_family
++    }
++
++cases = []
++case_idx = 0
++
++# Ordinate type prefixes
++prefixes = [None, "Z", "M", "ZM"]
++
++# --- Nominal cases: 2-point MULTIPOINT ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    # Non-parenthesized form
++    if has_z and has_m:
++        pts = [(0, 0, 4, 3), (1, 2, 4, 5)]
++    elif has_z:
++        pts = [(0, 0, 4), (1, 2, 4)]
++    elif has_m:
++        pts = [(0, 0, 3), (1, 2, 5)]
++    else:
++        pts = [(0, 0), (1, 2)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "two_point_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "two_point_paren"))
++    case_idx += 1
++
++# --- Single-point MULTIPOINT ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(5, 10, 2, 7)]
++    elif has_z:
++        pts = [(5, 10, 2)]
++    elif has_m:
++        pts = [(5, 10, 7)]
++    else:
++        pts = [(5, 10)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "single_point_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "single_point_paren"))
++    case_idx += 1
++
++# --- Three-point MULTIPOINT ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(0, 0, 1, 2), (3, 4, 5, 6), (7, 8, 9, 10)]
++    elif has_z:
++        pts = [(0, 0, 1), (3, 4, 5), (7, 8, 9)]
++    elif has_m:
++        pts = [(0, 0, 2), (3, 4, 6), (7, 8, 10)]
++    else:
++        pts = [(0, 0), (3, 4), (7, 8)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "three_point_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "three_point_paren"))
++    case_idx += 1
++
++# --- Empty MULTIPOINT ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++    cases.append(make_case(f"case_{case_idx}", make_empty(prefix), has_z, has_m, "empty"))
++    case_idx += 1
++
++# --- Boundary: negative coordinates ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(-10, -20, -1, -2), (30, 40, -3, -4)]
++    elif has_z:
++        pts = [(-10, -20, -1), (30, 40, -3)]
++    elif has_m:
++        pts = [(-10, -20, -2), (30, 40, -4)]
++    else:
++        pts = [(-10, -20), (30, 40)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "negative_coords_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "negative_coords_paren"))
++    case_idx += 1
++
++# --- Boundary: zero coordinates ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(0, 0, 0, 0), (0, 0, 0, 0)]
++    elif has_z:
++        pts = [(0, 0, 0), (0, 0, 0)]
++    elif has_m:
++        pts = [(0, 0, 0), (0, 0, 0)]
++    else:
++        pts = [(0, 0), (0, 0)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "zero_coords_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "zero_coords_paren"))
++    case_idx += 1
++
++# --- Boundary: large coordinate values ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(1e6, 2e6, 3e6, 4e6), (5e6, 6e6, 7e6, 8e6)]
++    elif has_z:
++        pts = [(1e6, 2e6, 3e6), (5e6, 6e6, 7e6)]
++    elif has_m:
++        pts = [(1e6, 2e6, 4e6), (5e6, 6e6, 8e6)]
++    else:
++        pts = [(1e6, 2e6), (5e6, 6e6)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "large_coords_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "large_coords_paren"))
++    case_idx += 1
++
++# --- Boundary: same Z, different M (tests M preservation specifically) ---
++for prefix in ["ZM"]:
++    pts = [(0, 0, 4, 3), (1, 2, 4, 5), (3, 4, 4, 7)]
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), True, True, "same_z_diff_m_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), True, True, "same_z_diff_m_paren"))
++    case_idx += 1
++
++# --- Boundary: same M, different Z (tests Z preservation specifically) ---
++for prefix in ["ZM"]:
++    pts = [(0, 0, 1, 5), (1, 2, 3, 5), (3, 4, 5, 5)]
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), True, True, "diff_z_same_m_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), True, True, "diff_z_same_m_paren"))
++    case_idx += 1
++
++# --- Boundary: repeated coordinate values ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts = [(1, 1, 1, 1), (1, 1, 1, 1)]
++    elif has_z:
++        pts = [(1, 1, 1), (1, 1, 1)]
++    elif has_m:
++        pts = [(1, 1, 1), (1, 1, 1)]
++    else:
++        pts = [(1, 1), (1, 1)]
++
++    cases.append(make_case(f"case_{case_idx}", make_nonparen(prefix, pts), has_z, has_m, "repeated_coords_nonparen"))
++    case_idx += 1
++    cases.append(make_case(f"case_{case_idx}", make_paren(prefix, pts), has_z, has_m, "repeated_coords_paren"))
++    case_idx += 1
++
++# --- Boundary: MULTIPOINT with EMPTY points mixed with real points (parenthesized form only) ---
++for prefix in prefixes:
++    has_z = expected_has_z(prefix)
++    has_m = expected_has_m(prefix)
++
++    if has_z and has_m:
++        pts_str = "(EMPTY, (0 0 4 3), (1 2 4 5))"
++    elif has_z:
++        pts_str = "(EMPTY, (0 0 4), (1 2 4))"
++    elif has_m:
++        pts_str = "(EMPTY, (0 0 3), (1 2 5))"
++    else:
++        pts_str = "(EMPTY, (0 0), (1 2))"
++
++    if prefix:
++        wkt = f"MULTIPOINT {prefix} {pts_str}"
++    else:
++        wkt = f"MULTIPOINT {pts_str}"
++
++    cases.append(make_case(f"case_{case_idx}", wkt, has_z, has_m, "mixed_empty_paren"))
++    case_idx += 1
++
++# --- Boundary: MULTIPOINT with NaN Z or M values ---
++# NaN Z, valid M
++wkt = "MULTIPOINT ZM (0 0 nan 3, 1 2 nan 5)"
++cases.append(make_case(f"case_{case_idx}", wkt, True, True, "nan_z_valid_m_nonparen"))
++case_idx += 1
++
++# Valid Z, NaN M
++wkt = "MULTIPOINT ZM (0 0 4 nan, 1 2 4 nan)"
++cases.append(make_case(f"case_{case_idx}", wkt, True, True, "valid_z_nan_m_nonparen"))
++case_idx += 1
++
++# --- Boundary: The exact issue example ---
++cases.append(make_case(f"case_{case_idx}", "MULTIPOINT ZM (0 0 4 3, 1 2 4 5)", True, True, "issue_example_nonparen"))
++case_idx += 1
++cases.append(make_case(f"case_{case_idx}", "MULTIPOINT ZM ((0 0 4 3), (1 2 4 5))", True, True, "issue_example_paren"))
++case_idx += 1
++
++# --- Boundary: Malformed inputs that should throw ParseException ---
++malformed_cases = [
++    ("MULTIPOINT ZM (0 0 4, 1 2 4 5)", "mixed_dim_nonparen"),
++    ("MULTIPOINT Z (0 0 4 3, 1 2 4 5)", "extra_dim_nonparen"),
++    ("MULTIPOINT M (0 0 4 3, 1 2 4 5)", "extra_dim_m_nonparen"),
++]
++
++for wkt, fam in malformed_cases:
++    cases.append(make_case(f"case_{case_idx}", wkt, None, None, f"malformed_{fam}"))
++    case_idx += 1
++
++# Write corpus
++os.makedirs("/home/geos/brata_corpus", exist_ok=True)
++with open("/home/geos/brata_corpus/corpus.jsonl", "w") as f:
++    for c in cases:
++        f.write(json.dumps(c) + "\n")
++
++print(f"Generated {len(cases)} corpus cases")
